@@ -210,6 +210,77 @@ func TestApplyEpicsCarriedSourceIsPrunedWhileRunning(t *testing.T) {
 	}
 }
 
+// A rescan that re-mints a phase row must carry the blocked fingerprint (0092) with
+// the rest of the run's state. run_state='blocked' IS carried, so a dropped
+// fingerprint leaves a row that says "blocked" with nothing to compare against:
+// phaserun's re-run guard reads a NULL fingerprint as "never blocked" and admits
+// the very re-run it exists to refuse — after nothing more than an archive or a
+// doc rename.
+func TestRescanCarriesFingerprint(t *testing.T) {
+	db := carryFixture(t)
+	const (
+		oldPath = "/ws/p/workspace/working/2026/09/27/epic/plan/phase-2-contracts.md"
+		newPath = "/ws/p/workspace/archive/2026/09/27/epic/plan/phase-2-contracts.md"
+		fp      = "9f2c1e0b7a6d5c4b3a291807f6e5d4c3b2a1908f7e6d5c4b3a2918070f1e2d3c"
+		reason  = "contracts exist only on the unmerged swarm/phase-26498"
+	)
+	seedPhase(t, db, 2, "Phase 2", oldPath, "blocked", "uuid-2", "swarm/phase-26499")
+	mustExec(t, db, `UPDATE epic_phases
+		   SET run_blocked_fingerprint=?, run_error=?, run_ended_at='2026-09-27T09:00:00Z',
+		       run_start_point='abc1234'
+		 WHERE doc_path=?`, fp, reason, oldPath)
+	// A phase that never blocked has no fingerprint, and must not gain one.
+	seedPhase(t, db, 1, "Phase 1", "/ws/p/workspace/working/2026/09/27/epic/plan/phase-1-schema.md", "done", "uuid-1", "swarm/phase-26498")
+
+	applyPhases(t, db, []epicPhase{
+		phase(1, "Phase 1", "/ws/p/workspace/archive/2026/09/27/epic/plan/phase-1-schema.md"),
+		phase(2, "Phase 2", newPath),
+	})
+
+	var (
+		state                           string
+		got, runErr, endedAt, startedOn sql.NullString
+	)
+	if err := db.QueryRow(`SELECT run_state, run_blocked_fingerprint, run_error, run_ended_at, run_start_point
+		  FROM epic_phases WHERE workspace_task_id=? AND doc_path=?`, carryTaskID, newPath).
+		Scan(&state, &got, &runErr, &endedAt, &startedOn); err != nil {
+		t.Fatalf("re-minted row: %v", err)
+	}
+	if state != "blocked" {
+		t.Fatalf("run_state = %q, want blocked (test premise: the run state is carried)", state)
+	}
+	if got.String != fp {
+		t.Errorf("run_blocked_fingerprint = %v, want %s — without it the guard forgets this block", got, fp)
+	}
+	// The three columns the guard reads BESIDE the fingerprint travel with it.
+	if runErr.String != reason || endedAt.String != "2026-09-27T09:00:00Z" || startedOn.String != "abc1234" {
+		t.Errorf("carried run_error=%q run_ended_at=%q run_start_point=%q, want all three intact",
+			runErr.String, endedAt.String, startedOn.String)
+	}
+	// The source rows are gone — exactly one row holds the fingerprint.
+	if n := count(t, db, `SELECT COUNT(*) FROM epic_phases WHERE run_blocked_fingerprint=?`, fp); n != 1 {
+		t.Errorf("rows holding the fingerprint = %d, want 1", n)
+	}
+	if n := count(t, db, `SELECT COUNT(*) FROM epic_phases WHERE workspace_task_id=? AND run_state='done'
+		AND run_blocked_fingerprint IS NOT NULL`, carryTaskID); n != 0 {
+		t.Errorf("a phase that never blocked gained a fingerprint across the rename (%d row(s))", n)
+	}
+
+	// A rescan that renames nothing leaves the fingerprint where it is: the upsert
+	// of an existing row must not touch a daemon-owned column.
+	applyPhases(t, db, []epicPhase{
+		phase(1, "Phase 1", "/ws/p/workspace/archive/2026/09/27/epic/plan/phase-1-schema.md"),
+		phase(2, "Phase 2 — renamed title", newPath),
+	})
+	if err := db.QueryRow(`SELECT run_blocked_fingerprint FROM epic_phases WHERE workspace_task_id=? AND doc_path=?`,
+		carryTaskID, newPath).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.String != fp {
+		t.Errorf("run_blocked_fingerprint after a plain rescan = %v, want it untouched", got)
+	}
+}
+
 // THE archive regression (task 554): `agent-work.sh archive` moves the task dir from
 // workspace/working/… to workspace/archive/…, which changes every phase doc_path while
 // the workspace task id stays put. The carry handed the run columns to the new rows but
@@ -260,5 +331,68 @@ func TestApplyEpicsCarryKeepsEffortAndActuals(t *testing.T) {
 		if n := count(t, db, `SELECT COUNT(*) FROM `+table+` WHERE phase_id=?`, oldID); n != 0 {
 			t.Errorf("%s rows still on the old phase id = %d, want 0", table, n)
 		}
+	}
+}
+
+// The landing lifecycle (0103) is daemon-owned run state like run_branch: a phase doc
+// rename (plan regeneration, an archive move) must hand all eight columns to the
+// replacement row. Dropped, a pr_open phase reads as "ready to land" again and a second
+// land opens a second change request for the same branch.
+func TestApplyEpicsCarriesLandingAcrossRename(t *testing.T) {
+	db := carryFixture(t)
+	const (
+		oldPath = "/ws/p/workspace/working/2026/10/09/epic/plan/phase-1-api.md"
+		newPath = "/ws/p/workspace/working/2026/10/09/epic/plan/phase-1-api-v2.md"
+		prURL   = "https://github.com/acme/repo/pull/42"
+	)
+	seedPhase(t, db, 1, "Phase 1", oldPath, "done", "uuid-1", "swarm/phase-1")
+	mustExec(t, db, `UPDATE epic_phases
+		   SET landing_state='pr_open', pr_url=?, pr_number=42, pr_provider='github',
+		       pr_status='open', pr_checked_at='2026-10-09T10:05:00Z',
+		       landed_at='2026-10-09T10:00:00Z', landing_error='previous attempt: push rejected'
+		 WHERE doc_path=?`, prURL, oldPath)
+	// A landing-only row (run state cleared) must still count as state worth carrying.
+	seedPhase(t, db, 2, "Phase 2", "/plan/phase-2-old.md", "idle", "", "")
+	mustExec(t, db, `UPDATE epic_phases SET landing_state='pushed', landed_at='2026-10-09T11:00:00Z'
+		 WHERE doc_path='/plan/phase-2-old.md'`)
+
+	applyPhases(t, db, []epicPhase{phase(1, "Phase 1", newPath), phase(2, "Phase 2", "/plan/phase-2-new.md")})
+
+	var (
+		state                                        string
+		url, provider, status, checked, landed, lerr sql.NullString
+		num                                          sql.NullInt64
+	)
+	if err := db.QueryRow(`SELECT landing_state, pr_url, pr_number, pr_provider, pr_status,
+		       pr_checked_at, landed_at, landing_error
+		  FROM epic_phases WHERE workspace_task_id=? AND doc_path=?`, carryTaskID, newPath).
+		Scan(&state, &url, &num, &provider, &status, &checked, &landed, &lerr); err != nil {
+		t.Fatalf("renamed row: %v", err)
+	}
+	if state != "pr_open" {
+		t.Errorf("landing_state = %q, want pr_open — a reset would let a second land open a second PR", state)
+	}
+	if url.String != prURL || !num.Valid || num.Int64 != 42 || provider.String != "github" {
+		t.Errorf("pr_url=%v pr_number=%v pr_provider=%v, want %s / 42 / github", url, num, provider, prURL)
+	}
+	if status.String != "open" || checked.String != "2026-10-09T10:05:00Z" {
+		t.Errorf("pr_status=%v pr_checked_at=%v, want open / 2026-10-09T10:05:00Z", status, checked)
+	}
+	if landed.String != "2026-10-09T10:00:00Z" || lerr.String != "previous attempt: push rejected" {
+		t.Errorf("landed_at=%v landing_error=%v, want both carried", landed, lerr)
+	}
+	if n := count(t, db, `SELECT COUNT(*) FROM epic_phases WHERE pr_url=?`, prURL); n != 1 {
+		t.Errorf("rows holding the PR url = %d, want 1 (source pruned)", n)
+	}
+
+	var state2 string
+	var landed2 sql.NullString
+	if err := db.QueryRow(`SELECT landing_state, landed_at FROM epic_phases
+		 WHERE workspace_task_id=? AND doc_path='/plan/phase-2-new.md'`, carryTaskID).
+		Scan(&state2, &landed2); err != nil {
+		t.Fatalf("renamed phase 2: %v", err)
+	}
+	if state2 != "pushed" || landed2.String != "2026-10-09T11:00:00Z" {
+		t.Errorf("landing-only row after rename = %q/%v, want pushed / 2026-10-09T11:00:00Z", state2, landed2)
 	}
 }

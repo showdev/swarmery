@@ -1,0 +1,4687 @@
+msgid ""
+msgstr ""
+"POT-Creation-Date: 2026-10-10 08:32+0300\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"X-Generator: @lingui/cli\n"
+"Language: en\n"
+"Project-Id-Version: \n"
+"Report-Msgid-Bugs-To: \n"
+"PO-Revision-Date: \n"
+"Last-Translator: \n"
+"Language-Team: \n"
+"Plural-Forms: \n"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid " — agent {agent}"
+msgstr " — agent {agent}"
+
+#: src/pages/plans/PlanSessions.tsx
+msgid " · live"
+msgstr " · live"
+
+#: src/pages/plans/PlanSessions.tsx
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "—"
+msgstr "—"
+
+#: src/pages/plans/runsModel.ts
+msgid "— {done}/{total} criteria checked."
+msgstr "— {done}/{total} criteria checked."
+
+#: src/pages/plans/runsModel.ts
+msgid "— {label}."
+msgstr "— {label}."
+
+#: src/pages/plans/runsModel.ts
+msgid "— every criterion is checked."
+msgstr "— every criterion is checked."
+
+#: src/pages/PlanningMode.tsx
+msgid "— nothing is written until you approve the diff."
+msgstr "— nothing is written until you approve the diff."
+
+#: src/pages/plans/runsModel.ts
+msgid "— the executor is working on this phase."
+msgstr "— the executor is working on this phase."
+
+#: src/pages/plans/runsModel.ts
+msgid "— this phase starts when the previous one lands."
+msgstr "— this phase starts when the previous one lands."
+
+#: src/pages/PlanningMode.tsx
+msgid "— tracked as <0>{planId}</0>"
+msgstr "— tracked as <0>{planId}</0>"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "· on phase {working}"
+msgstr "· on phase {working}"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "· preparing — no phase started yet"
+msgstr "· preparing — no phase started yet"
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "({before} before)"
+msgstr "({before} before)"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "({offCount} not in the plan)"
+msgstr "({offCount} not in the plan)"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "(no kind)"
+msgstr "(no kind)"
+
+#: src/pages/PlanningMode.tsx
+msgid "(no reply text)"
+msgstr "(no reply text)"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "(post hoc — excluded from calibration)"
+msgstr "(post hoc — excluded from calibration)"
+
+#: src/pages/planning/HistoryDrawer.tsx
+msgid "(question could not be parsed)"
+msgstr "(question could not be parsed)"
+
+#. placeholder {0}: added.length
+#: src/pages/plans/forecastStoryModel.ts
+msgid "{0, plural, one {— {posterior} it added # more area ({names})} few {— {posterior} it added # more areas ({names})} many {— {posterior} it added # more areas ({names})} other {— {posterior} it added # more areas ({names})}}"
+msgstr "{0, plural, one {— {posterior} it added # more area ({names})} few {— {posterior} it added # more areas ({names})} many {— {posterior} it added # more areas ({names})} other {— {posterior} it added # more areas ({names})}}"
+
+#. placeholder {0}: p.checkboxesTotal
+#. placeholder {0}: phase.checkboxesTotal
+#: src/pages/plans/PhaseCard.tsx
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "{0, plural, one {{done} of # criterion} few {{done} of # criteria} many {{done} of # criteria} other {{done} of # criteria}}"
+msgstr "{0, plural, one {{done} of # criterion} few {{done} of # criteria} many {{done} of # criteria} other {{done} of # criteria}}"
+
+#. placeholder {0}: phase.checkboxesTotal
+#: src/pages/plans/PhasePanel.tsx
+msgid "{0, plural, one {{done}/# criterion} few {{done}/# criteria} many {{done}/# criteria} other {{done}/# criteria}}"
+msgstr "{0, plural, one {{done}/# criterion} few {{done}/# criteria} many {{done}/# criteria} other {{done}/# criteria}}"
+
+#. placeholder {0}: epic.phases.length
+#: src/pages/plans/planModel.ts
+msgid "{0, plural, one {{landed} of # phase landed} few {{landed} of # phases landed} many {{landed} of # phases landed} other {{landed} of # phases landed}}"
+msgstr "{0, plural, one {{landed} of # phase landed} few {{landed} of # phases landed} many {{landed} of # phases landed} other {{landed} of # phases landed}}"
+
+#. placeholder {0}: p.checkboxesTotal
+#: src/pages/plans/forecastStoryModel.ts
+msgid "{0, plural, one {{ticked} of the # criterion ticked} few {{ticked} of the # criteria ticked} many {{ticked} of the # criteria ticked} other {{ticked} of the # criteria ticked}}"
+msgstr "{0, plural, one {{ticked} of the # criterion ticked} few {{ticked} of the # criteria ticked} many {{ticked} of the # criteria ticked} other {{ticked} of the # criteria ticked}}"
+
+#. placeholder {0}: f.blocked
+#. placeholder {0}: f?.blocked ?? 0
+#: src/pages/plans/guardDecisionView.ts
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "{0, plural, one {# blocked attempt} few {# blocked attempts} many {# blocked attempts} other {# blocked attempts}}"
+msgstr "{0, plural, one {# blocked attempt} few {# blocked attempts} many {# blocked attempts} other {# blocked attempts}}"
+
+#. placeholder {0}: story.guardBlocks
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "{0, plural, one {# guard refusal} few {# guard refusals} many {# guard refusals} other {# guard refusals}}"
+msgstr "{0, plural, one {# guard refusal} few {# guard refusals} many {# guard refusals} other {# guard refusals}}"
+
+#. placeholder {0}: checks.reviewFindings
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "{0, plural, one {# open finding} few {# open findings} many {# open findings} other {# open findings}}"
+msgstr "{0, plural, one {# open finding} few {# open findings} many {# open findings} other {# open findings}}"
+
+#. placeholder {0}: f.changed.length
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "{0, plural, one {# protected file changed} few {# protected files changed} many {# protected files changed} other {# protected files changed}}"
+msgstr "{0, plural, one {# protected file changed} few {# protected files changed} many {# protected files changed} other {# protected files changed}}"
+
+#. placeholder {0}: runs.length
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "{0, plural, one {# run ▸} few {# runs ▸} many {# runs ▸} other {# runs ▸}}"
+msgstr "{0, plural, one {# run ▸} few {# runs ▸} many {# runs ▸} other {# runs ▸}}"
+
+#. placeholder {0}: p.checkboxesTotal
+#: src/pages/plans/forecastStoryModel.ts
+msgid "{0, plural, one {none of the # criterion ticked} few {none of the # criteria ticked} many {none of the # criteria ticked} other {none of the # criteria ticked}}"
+msgstr "{0, plural, one {none of the # criterion ticked} few {none of the # criteria ticked} many {none of the # criteria ticked} other {none of the # criteria ticked}}"
+
+#. placeholder {0}: view.totalCount
+#: src/pages/plans/PlanSessions.tsx
+msgid "{0, plural, one {session scope: all # session of the plan} few {session scope: all # sessions of the plan} many {session scope: all # sessions of the plan} other {session scope: all # sessions of the plan}}"
+msgstr "{0, plural, one {session scope: all # session of the plan} few {session scope: all # sessions of the plan} many {session scope: all # sessions of the plan} other {session scope: all # sessions of the plan}}"
+
+#. placeholder {0}: view.totalCount
+#: src/pages/plans/PlanSessions.tsx
+msgid "{0, plural, one {session scope: phase {seqLabel} only, {phaseCount} of # session} few {session scope: phase {seqLabel} only, {phaseCount} of # sessions} many {session scope: phase {seqLabel} only, {phaseCount} of # sessions} other {session scope: phase {seqLabel} only, {phaseCount} of # sessions}}"
+msgstr "{0, plural, one {session scope: phase {seqLabel} only, {phaseCount} of # session} few {session scope: phase {seqLabel} only, {phaseCount} of # sessions} many {session scope: phase {seqLabel} only, {phaseCount} of # sessions} other {session scope: phase {seqLabel} only, {phaseCount} of # sessions}}"
+
+#. placeholder {0}: d.actualAreas.length
+#: src/pages/plans/forecastStoryModel.ts
+msgid "{0, plural, one {touched # area{offNote}} few {touched # areas{offNote}} many {touched # areas{offNote}} other {touched # areas{offNote}}}"
+msgstr "{0, plural, one {touched # area{offNote}} few {touched # areas{offNote}} many {touched # areas{offNote}} other {touched # areas{offNote}}}"
+
+#. placeholder {0}: f.changed.length
+#: src/pages/plans/guardDecisionView.ts
+msgid "{0, plural, one {touched # protected file} few {touched # protected files} many {touched # protected files} other {touched # protected files}}"
+msgstr "{0, plural, one {touched # protected file} few {touched # protected files} many {touched # protected files} other {touched # protected files}}"
+
+#. placeholder {0}: epic.rollup.done
+#. placeholder {1}: epic.rollup.total
+#: src/pages/plans/PlanHeader.tsx
+msgid "{0}/{1} criteria"
+msgstr "{0}/{1} criteria"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "{ahead, plural, one {# unlanded commit} few {# unlanded commits} many {# unlanded commits} other {# unlanded commits}}"
+msgstr "{ahead, plural, one {# unlanded commit} few {# unlanded commits} many {# unlanded commits} other {# unlanded commits}}"
+
+#: src/pages/Board.tsx
+msgid "{archivedCount} archived"
+msgstr "{archivedCount} archived"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "{back, plural, one {came back once} few {came back # times} many {came back # times} other {came back # times}}"
+msgstr "{back, plural, one {came back once} few {came back # times} many {came back # times} other {came back # times}}"
+
+#: src/pages/plans/GuardBadge.tsx
+msgid "{blocked, plural, one {# blocked attempt} few {# blocked attempts} many {# blocked attempts} other {# blocked attempts}}"
+msgstr "{blocked, plural, one {# blocked attempt} few {# blocked attempts} many {# blocked attempts} other {# blocked attempts}}"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "{branch} has {commits}"
+msgstr "{branch} has {commits}"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "{branch} has unlanded changes"
+msgstr "{branch} has unlanded changes"
+
+#: src/pages/plans/WorkaroundHits.tsx
+msgid "{capped} more past the per-session cap — counted, not stored."
+msgstr "{capped} more past the per-session cap — counted, not stored."
+
+#: src/pages/plans/GuardBadge.tsx
+msgid "{changedCount, plural, one {# protected file changed} few {# protected files changed} many {# protected files changed} other {# protected files changed}}"
+msgstr "{changedCount, plural, one {# protected file changed} few {# protected files changed} many {# protected files changed} other {# protected files changed}}"
+
+#: src/pages/plans/landingModel.ts
+msgid "{changeShort} open"
+msgstr "{changeShort} open"
+
+#: src/pages/plans/DepsUnmergedActions.tsx
+msgid "{changeShort} opened"
+msgstr "{changeShort} opened"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "{commitsAhead, plural, one {# commit will be lost.} few {# commits will be lost.} many {# commits will be lost.} other {# commits will be lost.}}"
+msgstr "{commitsAhead, plural, one {# commit will be lost.} few {# commits will be lost.} many {# commits will be lost.} other {# commits will be lost.}}"
+
+#: src/pages/plans/OrphanBranches.tsx
+msgid "{commitsAhead, plural, one {# commit} few {# commits} many {# commits} other {# commits}}"
+msgstr "{commitsAhead, plural, one {# commit} few {# commits} many {# commits} other {# commits}}"
+
+#: src/pages/plans/TerminalBadge.tsx
+msgid "{count, plural, one {{label}: {subject} is open in # session — {listing}} few {{label}: {subject} is open in # sessions — {listing}} many {{label}: {subject} is open in # sessions — {listing}} other {{label}: {subject} is open in # sessions — {listing}}}"
+msgstr "{count, plural, one {{label}: {subject} is open in # session — {listing}} few {{label}: {subject} is open in # sessions — {listing}} many {{label}: {subject} is open in # sessions — {listing}} other {{label}: {subject} is open in # sessions — {listing}}}"
+
+#: src/pages/plans/planModel.ts
+msgid "{count, plural, one {# decision} few {# decisions} many {# decisions} other {# decisions}}"
+msgstr "{count, plural, one {# decision} few {# decisions} many {# decisions} other {# decisions}}"
+
+#: src/pages/plans/planModel.ts
+msgid "{count, plural, one {# guard stop} few {# guard stops} many {# guard stops} other {# guard stops}}"
+msgstr "{count, plural, one {# guard stop} few {# guard stops} many {# guard stops} other {# guard stops}}"
+
+#: src/pages/plans/planModel.ts
+msgid "{count, plural, one {# manual check} few {# manual checks} many {# manual checks} other {# manual checks}}"
+msgstr "{count, plural, one {# manual check} few {# manual checks} many {# manual checks} other {# manual checks}}"
+
+#: src/pages/Playbooks.tsx
+msgid "{count, plural, one {# stage} few {# stages} many {# stages} other {# stages}}"
+msgstr "{count, plural, one {# stage} few {# stages} many {# stages} other {# stages}}"
+
+#: src/pages/plans/planModel.ts
+msgid "{count} blocked"
+msgstr "{count} blocked"
+
+#: src/pages/plans/planModel.ts
+msgid "{count} failed"
+msgstr "{count} failed"
+
+#: src/pages/plans/planModel.ts
+msgid "{count} in progress"
+msgstr "{count} in progress"
+
+#: src/pages/plans/planModel.ts
+msgid "{count} landed"
+msgstr "{count} landed"
+
+#: src/pages/plans/planModel.ts
+msgid "{count} not started"
+msgstr "{count} not started"
+
+#: src/pages/plans/planModel.ts
+msgid "{count} running"
+msgstr "{count} running"
+
+#: src/pages/Routines.tsx
+msgid "{day} at {time}"
+msgstr "{day} at {time}"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "{docCount, plural, one {# doc} few {# docs} many {# docs} other {# docs}}"
+msgstr "{docCount, plural, one {# doc} few {# docs} many {# docs} other {# docs}}"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "{docCount, plural, one {# plan doc will change on disk: {docs}. This is the one irreversible step.} few {# plan docs will change on disk: {docs}. This is the one irreversible step.} many {# plan docs will change on disk: {docs}. This is the one irreversible step.} other {# plan docs will change on disk: {docs}. This is the one irreversible step.}}"
+msgstr "{docCount, plural, one {# plan doc will change on disk: {docs}. This is the one irreversible step.} few {# plan docs will change on disk: {docs}. This is the one irreversible step.} many {# plan docs will change on disk: {docs}. This is the one irreversible step.} other {# plan docs will change on disk: {docs}. This is the one irreversible step.}}"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "{done} of {total} checkboxes done"
+msgstr "{done} of {total} checkboxes done"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "{done} of {total} criteria ticked"
+msgstr "{done} of {total} criteria ticked"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "{done} of {total} criteria ticked · {manualOpen} [MANUAL] wait on you"
+msgstr "{done} of {total} criteria ticked · {manualOpen} [MANUAL] wait on you"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "{done}/{total} acceptance criteria met · full list on the Criteria tab"
+msgstr "{done}/{total} acceptance criteria met · full list on the Criteria tab"
+
+#: src/pages/Board.tsx
+msgid "{doneCount} done"
+msgstr "{doneCount} done"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "{first} → fell back to {last}"
+msgstr "{first} → fell back to {last}"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "{from} → {docPath} (rename)"
+msgstr "{from} → {docPath} (rename)"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "{hours} h"
+msgstr "{hours} h"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "{hours} h {minutes} min"
+msgstr "{hours} h {minutes} min"
+
+#: src/pages/Board.tsx
+msgid "{label} (no cards)"
+msgstr "{label} (no cards)"
+
+#: src/pages/plans/TerminalBadge.tsx
+msgid "{label}: {subject} is open in session {shortId} ({liveNote})"
+msgstr "{label}: {subject} is open in session {shortId} ({liveNote})"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "{m, plural, one {# minute} few {# minutes} many {# minutes} other {# minutes}}"
+msgstr "{m, plural, one {# minute} few {# minutes} many {# minutes} other {# minutes}}"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "{manual, plural, one {# criterion [MANUAL] — only you can close it} few {# criteria [MANUAL] — only you can close them} many {# criteria [MANUAL] — only you can close them} other {# criteria [MANUAL] — only you can close them}}"
+msgstr "{manual, plural, one {# criterion [MANUAL] — only you can close it} few {# criteria [MANUAL] — only you can close them} many {# criteria [MANUAL] — only you can close them} other {# criteria [MANUAL] — only you can close them}}"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "{manualOpen, plural, one {# manual check only you can close} few {# manual checks only you can close} many {# manual checks only you can close} other {# manual checks only you can close}}"
+msgstr "{manualOpen, plural, one {# manual check only you can close} few {# manual checks only you can close} many {# manual checks only you can close} other {# manual checks only you can close}}"
+
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "{manualOpen, plural, one {# manual check open} few {# manual checks open} many {# manual checks open} other {# manual checks open}}"
+msgstr "{manualOpen, plural, one {# manual check open} few {# manual checks open} many {# manual checks open} other {# manual checks open}}"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "{n, plural, one {# access step left} few {# access steps left} many {# access steps left} other {# access steps left}}"
+msgstr "{n, plural, one {# access step left} few {# access steps left} many {# access steps left} other {# access steps left}}"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "{n, plural, one {# manual check is left} few {# manual checks are left} many {# manual checks are left} other {# manual checks are left}}"
+msgstr "{n, plural, one {# manual check is left} few {# manual checks are left} many {# manual checks are left} other {# manual checks are left}}"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "{n, plural, one {# review round} few {# review rounds} many {# review rounds} other {# review rounds}}"
+msgstr "{n, plural, one {# review round} few {# review rounds} many {# review rounds} other {# review rounds}}"
+
+#: src/pages/plans/planModel.ts
+msgid "{needs, plural, one {# needs you} few {# need you} many {# need you} other {# need you}}"
+msgstr "{needs, plural, one {# needs you} few {# need you} many {# need you} other {# need you}}"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "{needs, plural, one {# phase waits on a decision from you} few {# phases wait on a decision from you} many {# phases wait on a decision from you} other {# phases wait on a decision from you}}"
+msgstr "{needs, plural, one {# phase waits on a decision from you} few {# phases wait on a decision from you} many {# phases wait on a decision from you} other {# phases wait on a decision from you}}"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "{note}. The run is paused until you answer."
+msgstr "{note}. The run is paused until you answer."
+
+#: src/pages/plans/PlanList.tsx
+msgid "{phases, plural, one {# phase needs you} few {# phases need you} many {# phases need you} other {# phases need you}}"
+msgstr "{phases, plural, one {# phase needs you} few {# phases need you} many {# phases need you} other {# phases need you}}"
+
+#: src/pages/plans/PlanList.tsx
+msgid "{plans, plural, one {# plan} few {# plans} many {# plans} other {# plans}}"
+msgstr "{plans, plural, one {# plan} few {# plans} many {# plans} other {# plans}}"
+
+#: src/pages/plans/ForecastStory.tsx
+msgid "{prior} vs {posterior}"
+msgstr "{prior} vs {posterior}"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "{rest, plural, one {+# more} few {+# more} many {+# more} other {+# more}}"
+msgstr "{rest, plural, one {+# more} few {+# more} many {+# more} other {+# more}}"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "{s, plural, one {# second} few {# seconds} many {# seconds} other {# seconds}}"
+msgstr "{s, plural, one {# second} few {# seconds} many {# seconds} other {# seconds}}"
+
+#: src/pages/plans/PlanBarPhases.tsx
+#: src/pages/plans/PlanHeader.tsx
+msgid "{seq} · {name} · {word}"
+msgstr "{seq} · {name} · {word}"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "{size} phase"
+msgstr "{size} phase"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "{stagedCount, plural, one {# revision staged · review →} few {# revisions staged · review →} many {# revisions staged · review →} other {# revisions staged · review →}}"
+msgstr "{stagedCount, plural, one {# revision staged · review →} few {# revisions staged · review →} many {# revisions staged · review →} other {# revisions staged · review →}}"
+
+#: src/pages/PlanningMode.tsx
+msgid "{stagedDocCount, plural, one {# plan doc staged as a diff — review it per file, then Apply or Reject. Nothing has been written yet.} few {# plan docs staged as a diff — review it per file, then Apply or Reject. Nothing has been written yet.} many {# plan docs staged as a diff — review it per file, then Apply or Reject. Nothing has been written yet.} other {# plan docs staged as a diff — review it per file, then Apply or Reject. Nothing has been written yet.}}"
+msgstr "{stagedDocCount, plural, one {# plan doc staged as a diff — review it per file, then Apply or Reject. Nothing has been written yet.} few {# plan docs staged as a diff — review it per file, then Apply or Reject. Nothing has been written yet.} many {# plan docs staged as a diff — review it per file, then Apply or Reject. Nothing has been written yet.} other {# plan docs staged as a diff — review it per file, then Apply or Reject. Nothing has been written yet.}}"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "{summary} — click for forecast vs actual"
+msgstr "{summary} — click for forecast vs actual"
+
+#: src/pages/plans/ForecastStory.tsx
+msgid "{surpriseTerm} {index} · nothing gates on this"
+msgstr "{surpriseTerm} {index} · nothing gates on this"
+
+#: src/pages/plans/plansTarget.ts
+msgid "{tab} · Phase {seq} — {title} · {tail}"
+msgstr "{tab} · Phase {seq} — {title} · {tail}"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "{title} — plan details"
+msgstr "{title} — plan details"
+
+#: src/pages/plans/plansTarget.ts
+msgid "{title} · Plans · {tail}"
+msgstr "{title} · Plans · {tail}"
+
+#: src/pages/Board.tsx
+msgid "{title} lane"
+msgstr "{title} lane"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "{title}: {count} findings"
+msgstr "{title}: {count} findings"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "{total} · {landed} landed"
+msgstr "{total} · {landed} landed"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "{turns, plural, one {{model} (# turn)} few {{model} (# turns)} many {{model} (# turns)} other {{model} (# turns)}}"
+msgstr "{turns, plural, one {{model} (# turn)} few {{model} (# turns)} many {{model} (# turns)} other {{model} (# turns)}}"
+
+#. placeholder {0}: p.name
+#: src/pages/plans/runsModel.ts
+msgid "#{seq} {0}"
+msgstr "#{seq} {0}"
+
+#: src/pages/plans/PhasePanel.tsx
+msgid "← all phases"
+msgstr "← all phases"
+
+#: src/pages/plans/PhaseLedger.tsx
+#: src/pages/plans/phaseStateCopy.ts
+msgid "↻ retry"
+msgstr "↻ retry"
+
+#. placeholder {0}: fmtSpent(spent)
+#: src/pages/plans/PlanHeader.tsx
+msgid "<0>{0}</0> spent"
+msgstr "<0>{0}</0> spent"
+
+#: src/pages/Board.tsx
+msgid "<0>{amnestyEligible}</0> {amnestyEligible, plural, one {captured card in Triage has} few {captured cards in Triage have} many {captured cards in Triage have} other {captured cards in Triage have}} passed the auto-archive date."
+msgstr "<0>{amnestyEligible}</0> {amnestyEligible, plural, one {captured card in Triage has} few {captured cards in Triage have} many {captured cards in Triage have} other {captured cards in Triage have}} passed the auto-archive date."
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "▶ resume"
+msgstr "▶ resume"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "▶ resume plan"
+msgstr "▶ resume plan"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "▶ retry"
+msgstr "▶ retry"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "▶ retry plan"
+msgstr "▶ retry plan"
+
+#: src/pages/plans/PhaseLedger.tsx
+#: src/pages/plans/phaseStateCopy.ts
+#: src/pages/plans/PlanHeader.tsx
+msgid "▶ run"
+msgstr "▶ run"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "▶ Run"
+msgstr "▶ Run"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "▶ run plan"
+msgstr "▶ run plan"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "▶ run this phase now"
+msgstr "▶ run this phase now"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "✓ report"
+msgstr "✓ report"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "✓ summary"
+msgstr "✓ summary"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "❐ README"
+msgstr "❐ README"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "❚❚ pause"
+msgstr "❚❚ pause"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "❚❚ pause plan"
+msgstr "❚❚ pause plan"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "30 to 90 min"
+msgstr "30 to 90 min"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "90 min to 4 h"
+msgstr "90 min to 4 h"
+
+#. placeholder {0}: terms.change
+#: src/pages/plans/phaseStateCopy.ts
+msgid "A {0} is open"
+msgstr "A {0} is open"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "A decision is open"
+msgstr "A decision is open"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "a file changed since staging — reload before applying"
+msgstr "a file changed since staging — reload before applying"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "a file is stale — reload the review first"
+msgstr "a file is stale — reload the review first"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "a large"
+msgstr "a large"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "A lesson can be drawn from the report’s Where reality diverged paragraph."
+msgstr "A lesson can be drawn from the report’s Where reality diverged paragraph."
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "a medium"
+msgstr "a medium"
+
+#: src/pages/plans/usePhaseDecisionAnswer.ts
+msgid "a note for the agent (optional)"
+msgstr "a note for the agent (optional)"
+
+#: src/pages/plans/VerifyVerdictChip.tsx
+msgid "a read-only verifier confirmed this phase’s acceptance criteria"
+msgstr "a read-only verifier confirmed this phase’s acceptance criteria"
+
+#: src/pages/plans/VerifyVerdictChip.tsx
+msgid "a read-only verifier could NOT confirm the ticked criteria — open the run diagnosis"
+msgstr "a read-only verifier could NOT confirm the ticked criteria — open the run diagnosis"
+
+#: src/pages/planning/ReviseModal.tsx
+msgid "A revise wizard interviews you against <0>{planTitle}</0> and stages its changes as a diff — nothing is written until you approve it."
+msgstr "A revise wizard interviews you against <0>{planTitle}</0> and stages its changes as a diff — nothing is written until you approve it."
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "a run owns the plan docs — revise once it finishes"
+msgstr "a run owns the plan docs — revise once it finishes"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "a small"
+msgstr "a small"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "a test that existed before the run was deleted or weakened"
+msgstr "a test that existed before the run was deleted or weakened"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+#: src/pages/plans/PhaseLedger.tsx
+msgid "a whole-plan run is executing this plan"
+msgstr "a whole-plan run is executing this plan"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Accept as is"
+msgstr "Accept as is"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "accept the inconclusive grade without a re-grade — you give the reason; it is not a passing verdict"
+msgstr "accept the inconclusive grade without a re-grade — you give the reason; it is not a passing verdict"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "Accept without verdict"
+msgstr "Accept without verdict"
+
+#: src/pages/planning/RunningPlanPanel.tsx
+msgid "acceptance criteria"
+msgstr "acceptance criteria"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "accepting…"
+msgstr "accepting…"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "access missing"
+msgstr "access missing"
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "access steps"
+msgstr "access steps"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "action"
+msgstr "action"
+
+#: src/pages/plans/PlanList.tsx
+#: src/pages/plans/plansTarget.ts
+msgid "active"
+msgstr "active"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "active · {ago} ago"
+msgstr "active · {ago} ago"
+
+#: src/pages/Routines.tsx
+msgid "Add at least one step."
+msgstr "Add at least one step."
+
+#: src/pages/Routines.tsx
+msgid "add step"
+msgstr "add step"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "advisory, never a gate"
+msgstr "advisory, never a gate"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "agent"
+msgstr "agent"
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "agent's full report"
+msgstr "agent's full report"
+
+#: src/pages/plans/PlanSessions.tsx
+msgid "all ({totalCount})"
+msgstr "all ({totalCount})"
+
+#: src/pages/plans/planModel.ts
+msgid "all landed"
+msgstr "all landed"
+
+#: src/pages/plans/EpicDetail.tsx
+msgid "all phases"
+msgstr "all phases"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Allow · add to scope"
+msgstr "Allow · add to scope"
+
+#: src/pages/plans/guardDecisionView.ts
+msgid "allow releases: {pathList}"
+msgstr "allow releases: {pathList}"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "already landed"
+msgstr "already landed"
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "Already merged"
+msgstr "Already merged"
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "An agent is working on this phase now."
+msgstr "An agent is working on this phase now."
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "an extra-large"
+msgstr "an extra-large"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "an extra-small"
+msgstr "an extra-small"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "an unmeasured time"
+msgstr "an unmeasured time"
+
+#: src/pages/plans/PhaseLedger.tsx
+#: src/pages/plans/phaseStateCopy.ts
+msgid "answer"
+msgstr "answer"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Answer"
+msgstr "Answer"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "Answer and rerun"
+msgstr "Answer and rerun"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "answer in planning"
+msgstr "answer in planning"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "Answer in planning"
+msgstr "Answer in planning"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "answer it"
+msgstr "answer it"
+
+#: src/pages/plans/PhaseCard.tsx
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "answer it →"
+msgstr "answer it →"
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "answer it ↑"
+msgstr "answer it ↑"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "answer it in Needs you →"
+msgstr "answer it in Needs you →"
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "Answer otherwise"
+msgstr "Answer otherwise"
+
+#: src/pages/PlanningMode.tsx
+msgid "answer the planner"
+msgstr "answer the planner"
+
+#: src/pages/PlanningMode.tsx
+msgid "answer the planner…"
+msgstr "answer the planner…"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Answered — no free run slot right now, run it later."
+msgstr "Answered — no free run slot right now, run it later."
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Answered — nothing to rerun: the answer leaves no run to make."
+msgstr "Answered — nothing to rerun: the answer leaves no run to make."
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Answered — phase runs are not attached here; run it by hand."
+msgstr "Answered — phase runs are not attached here; run it by hand."
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Answered — the account's quota is low, run it later."
+msgstr "Answered — the account's quota is low, run it later."
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Answered — the doc has not changed since the run stopped, so no run started."
+msgstr "Answered — the doc has not changed since the run stopped, so no run started."
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Answered — the phase still waits on another phase, so no run started."
+msgstr "Answered — the phase still waits on another phase, so no run started."
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Answered — the phase's state could not be read; run it by hand."
+msgstr "Answered — the phase's state could not be read; run it by hand."
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Answered — the run did not start: {why}"
+msgstr "Answered — the run did not start: {why}"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Answered — the run did not start."
+msgstr "Answered — the run did not start."
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "answering…"
+msgstr "answering…"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "applied"
+msgstr "applied"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "Apply"
+msgstr "Apply"
+
+#: src/pages/planning/RefineModal.tsx
+msgid "Apply refinement"
+msgstr "Apply refinement"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "Apply revision"
+msgstr "Apply revision"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "Apply this revision?"
+msgstr "Apply this revision?"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "applying…"
+msgstr "applying…"
+
+#: src/pages/plans/LandingStatus.tsx
+msgid "approved"
+msgstr "approved"
+
+#: src/pages/Board.tsx
+msgid "Archive <0>{amnestyMatched}</0> {amnestyMatched, plural, one {captured card} few {captured cards} many {captured cards} other {captured cards}}? They stay findable in Archived."
+msgstr "Archive <0>{amnestyMatched}</0> {amnestyMatched, plural, one {captured card} few {captured cards} many {captured cards} other {captured cards}}? They stay findable in Archived."
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "Archive plan"
+msgstr "Archive plan"
+
+#: src/pages/Board.tsx
+msgid "Archive them"
+msgstr "Archive them"
+
+#: src/pages/Plans.tsx
+msgid "Archive this plan? The task folder moves to the archive/ zone."
+msgstr "Archive this plan? The task folder moves to the archive/ zone."
+
+#: src/pages/plans/PlanHeader.tsx
+#: src/pages/plans/PlanList.tsx
+#: src/pages/plans/plansTarget.ts
+msgid "archived"
+msgstr "archived"
+
+#: src/pages/Board.tsx
+msgid "Archived"
+msgstr "Archived"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "archived · shown under Archived in the list; nothing runs"
+msgstr "archived · shown under Archived in the list; nothing runs"
+
+#: src/pages/Board.tsx
+msgid "archiving…"
+msgstr "archiving…"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "areas"
+msgstr "areas"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "areas added: {areasAdded}"
+msgstr "areas added: {areasAdded}"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "areas dropped: {areasDropped}"
+msgstr "areas dropped: {areasDropped}"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "as {outcome}"
+msgstr "as {outcome}"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "as forecast"
+msgstr "as forecast"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "ask the code host now for this branch's {changeShort}"
+msgstr "ask the code host now for this branch's {changeShort}"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "at phase {blockedAt}"
+msgstr "at phase {blockedAt}"
+
+#. placeholder {0}: String(n)
+#: src/pages/plans/runsModel.ts
+msgid "Attempt {0}"
+msgstr "Attempt {0}"
+
+#: src/pages/plans/runsModel.ts
+msgid "Attempt 1"
+msgstr "Attempt 1"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+#: src/pages/plans/PlanRunControls.tsx
+msgid "auto"
+msgstr "auto"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "auto criteria are checked by the verifier · [MANUAL] only you can tick · [LAND] closes on landing"
+msgstr "auto criteria are checked by the verifier · [MANUAL] only you can tick · [LAND] closes on landing"
+
+#: src/pages/planning/RunningPlanPanel.tsx
+msgid "Back"
+msgstr "Back"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "back in the list; runs and history stayed"
+msgstr "back in the list; runs and history stayed"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "back to agent"
+msgstr "back to agent"
+
+#: src/pages/plans/PlanBar.tsx
+msgid "back to the phase list"
+msgstr "back to the phase list"
+
+#: src/pages/plans/EpicDetail.tsx
+msgid "back to the phase list (Esc)"
+msgstr "back to the phase list (Esc)"
+
+#: src/pages/plans/PhasePanel.tsx
+msgid "back to the plan (Esc)"
+msgstr "back to the plan (Esc)"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "backfilled"
+msgstr "backfilled"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "bands & outcome"
+msgstr "bands & outcome"
+
+#: src/pages/plans/ImplicitDecisions.tsx
+msgid "Behaviour the phase document left open and the change settled. Marked: the reviewer found it, the executor did not declare it. A place to read, not a verdict."
+msgstr "Behaviour the phase document left open and the change settled. Marked: the reviewer found it, the executor did not declare it. A place to read, not a verdict."
+
+#: src/pages/plans/graderInputs.ts
+msgid "Blast radius"
+msgstr "Blast radius"
+
+#: src/pages/plans/phaseChips.tsx
+#: src/pages/plans/planModel.ts
+msgid "blocked"
+msgstr "blocked"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "blocked · the reason is in the phase doc's Status line"
+msgstr "blocked · the reason is in the phase doc's Status line"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "blocked · why"
+msgstr "blocked · why"
+
+#: src/pages/Board.tsx
+#: src/pages/plans/PlansPlace.tsx
+msgid "Board"
+msgstr "Board"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "board card {card}"
+msgstr "board card {card}"
+
+#: src/pages/Routines.tsx
+msgid "board column (default: triage)"
+msgstr "board column (default: triage)"
+
+#: src/pages/Board.tsx
+msgid "board view"
+msgstr "board view"
+
+#: src/pages/Board.tsx
+msgid "board…"
+msgstr "board…"
+
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "Branch"
+msgstr "Branch"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "branch conflict"
+msgstr "branch conflict"
+
+#: src/pages/Routines.tsx
+msgid "busy — already running"
+msgstr "busy — already running"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "by {decidedBy}"
+msgstr "by {decidedBy}"
+
+#: src/pages/Board.tsx
+#: src/pages/PlanningMode.tsx
+#: src/pages/plans/PhaseReopens.tsx
+#: src/pages/plans/PlanRunControls.tsx
+msgid "cancel"
+msgstr "cancel"
+
+#: src/pages/planning/RefineModal.tsx
+#: src/pages/planning/ReviseModal.tsx
+#: src/pages/planning/RevisionReview.tsx
+#: src/pages/plans/OrphanBranches.tsx
+#: src/pages/plans/PhaseDetailPanel.tsx
+#: src/pages/plans/PhaseStateBlock.tsx
+#: src/pages/plans/PlanRunControls.tsx
+#: src/pages/plans/SkipPhaseButton.tsx
+#: src/pages/Routines.tsx
+msgid "Cancel"
+msgstr "Cancel"
+
+#: src/pages/plans/PlanList.tsx
+msgid "card"
+msgstr "card"
+
+#: src/pages/Routines.tsx
+msgid "Catch-up"
+msgstr "Catch-up"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "caught by"
+msgstr "caught by"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "caught by {gate}"
+msgstr "caught by {gate}"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "caught by nobody"
+msgstr "caught by nobody"
+
+#: src/pages/plans/LandFailure.tsx
+msgid "change request"
+msgstr "change request"
+
+#: src/pages/plans/OrphanBranches.tsx
+msgid "change request opened"
+msgstr "change request opened"
+
+#: src/pages/plans/WorkaroundHits.tsx
+msgid "Changed the plan · {count}"
+msgstr "Changed the plan · {count}"
+
+#: src/pages/plans/LandingStatus.tsx
+msgid "changes requested"
+msgstr "changes requested"
+
+#: src/pages/planning/CostBadge.tsx
+msgid "cheap to change"
+msgstr "cheap to change"
+
+#: src/pages/plans/graderInputs.ts
+msgid "Check first"
+msgstr "Check first"
+
+#: src/pages/plans/MergeCheck.tsx
+msgid "Check now"
+msgstr "Check now"
+
+#: src/pages/plans/CheckTestFirstButton.tsx
+msgid "Check test-first"
+msgstr "Check test-first"
+
+#: src/pages/plans/LandingStatus.tsx
+msgid "checked {checkedAgo}"
+msgstr "checked {checkedAgo}"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Checked automatically"
+msgstr "Checked automatically"
+
+#: src/pages/plans/CheckTestFirstButton.tsx
+msgid "checking test-first…"
+msgstr "checking test-first…"
+
+#: src/pages/plans/MergeCheck.tsx
+msgid "Checking…"
+msgstr "Checking…"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "Checks"
+msgstr "Checks"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "checks have not finished"
+msgstr "checks have not finished"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "checks running"
+msgstr "checks running"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "checks running ↗"
+msgstr "checks running ↗"
+
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "CI"
+msgstr "CI"
+
+#: src/pages/plans/LandingStatus.tsx
+msgid "CI failed"
+msgstr "CI failed"
+
+#: src/pages/plans/LandingStatus.tsx
+msgid "CI passed"
+msgstr "CI passed"
+
+#: src/pages/plans/LandingStatus.tsx
+msgid "CI running"
+msgstr "CI running"
+
+#: src/pages/plans/PlainSummary.tsx
+msgid "Claude is writing a plain-language explanation…"
+msgstr "Claude is writing a plain-language explanation…"
+
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "clean"
+msgstr "clean"
+
+#: src/pages/Board.tsx
+msgid "clear label filter"
+msgstr "clear label filter"
+
+#: src/pages/planning/HistoryDrawer.tsx
+#: src/pages/Routines.tsx
+msgid "close"
+msgstr "close"
+
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "Close · allow nothing"
+msgstr "Close · allow nothing"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "close phase"
+msgstr "close phase"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Close phase"
+msgstr "Close phase"
+
+#: src/pages/plans/LandingStatus.tsx
+msgid "closed"
+msgstr "closed"
+
+#: src/pages/plans/CriterionLint.tsx
+msgid "closed by push / PR / merge — ticked when the change request merges"
+msgstr "closed by push / PR / merge — ticked when the change request merges"
+
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "Closing…"
+msgstr "Closing…"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "commit"
+msgstr "commit"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "confidence"
+msgstr "confidence"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "content changed on disk since staging — apply refused, nothing was written"
+msgstr "content changed on disk since staging — apply refused, nothing was written"
+
+#: src/pages/Routines.tsx
+msgid "continue on failure"
+msgstr "continue on failure"
+
+#: src/pages/planning/RunningPlanPanel.tsx
+msgid "Continue with the plan"
+msgstr "Continue with the plan"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Continues on the existing run branch."
+msgstr "Continues on the existing run branch."
+
+#: src/pages/plans/guardDecisionView.ts
+msgid "contract broken: {flagList}"
+msgstr "contract broken: {flagList}"
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "Copied"
+msgstr "Copied"
+
+#: src/pages/Playbooks.tsx
+msgid "copies the markdown into the project so its prompts become editable"
+msgstr "copies the markdown into the project so its prompts become editable"
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "Copy"
+msgstr "Copy"
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "Copy: {command}"
+msgstr "Copy: {command}"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "cost"
+msgstr "cost"
+
+#: src/pages/Board.tsx
+msgid "counting…"
+msgstr "counting…"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "counts per chip"
+msgstr "counts per chip"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "coverage"
+msgstr "coverage"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "covered by phase {phase} — {name}"
+msgstr "covered by phase {phase} — {name}"
+
+#: src/pages/Routines.tsx
+msgid "Create"
+msgstr "Create"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "created {created}"
+msgstr "created {created}"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+#: src/pages/plans/PhaseLedger.tsx
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "criteria"
+msgstr "criteria"
+
+#: src/pages/plans/PhasePanel.tsx
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "Criteria"
+msgstr "Criteria"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "criteria to untick"
+msgstr "criteria to untick"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "criteria…"
+msgstr "criteria…"
+
+#: src/pages/Routines.tsx
+msgid "Cron (5-field, blank = manual/webhook only)"
+msgstr "Cron (5-field, blank = manual/webhook only)"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "daemon plan review"
+msgstr "daemon plan review"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "daemon review"
+msgstr "daemon review"
+
+#: src/pages/Routines.tsx
+msgid "daily at {time}"
+msgstr "daily at {time}"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "decided {decided}"
+msgstr "decided {decided}"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "decided {decided} by {by}"
+msgstr "decided {decided} by {by}"
+
+#: src/pages/plans/phaseLedgerModel.ts
+#: src/pages/plans/planModel.ts
+msgid "decision"
+msgstr "decision"
+
+#. placeholder {0}: linkedTurn.seq
+#: src/pages/PlanningMode.tsx
+msgid "decision D-{0}"
+msgstr "decision D-{0}"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "decision open"
+msgstr "decision open"
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "decisions"
+msgstr "decisions"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "Decisions and criteria"
+msgstr "Decisions and criteria"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "Decisions and criteria: {total} ids"
+msgstr "Decisions and criteria: {total} ids"
+
+#: src/pages/plans/ImplicitDecisions.tsx
+msgid "Decisions the doc did not make"
+msgstr "Decisions the doc did not make"
+
+#: src/pages/Routines.tsx
+msgid "Delete"
+msgstr "Delete"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "delete {branch} so a retry can recreate it"
+msgstr "delete {branch} so a retry can recreate it"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "delete {branch} so a retry can recreate it from {base}"
+msgstr "delete {branch} so a retry can recreate it from {base}"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "Delete {branch}?"
+msgstr "Delete {branch}?"
+
+#: src/pages/plans/OrphanBranches.tsx
+msgid "Delete {branch}? Its commits will be lost."
+msgstr "Delete {branch}? Its commits will be lost."
+
+#: src/pages/plans/OrphanBranches.tsx
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "Delete branch"
+msgstr "Delete branch"
+
+#: src/pages/plans/OrphanBranches.tsx
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "Delete permanently"
+msgstr "Delete permanently"
+
+#: src/pages/Routines.tsx
+msgid "delete routine"
+msgstr "delete routine"
+
+#: src/pages/Routines.tsx
+msgid "Delete routine?"
+msgstr "Delete routine?"
+
+#: src/pages/Routines.tsx
+msgid "Delete this routine"
+msgstr "Delete this routine"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Deletes the run branch and settles the phase as merged."
+msgstr "Deletes the run branch and settles the phase as merged."
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Deletes the run branch once the phase is settled as merged."
+msgstr "Deletes the run branch once the phase is settled as merged."
+
+#: src/pages/plans/OrphanBranches.tsx
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "deleting…"
+msgstr "deleting…"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "dependencies"
+msgstr "dependencies"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "dependency pending"
+msgstr "dependency pending"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "dependency resolved"
+msgstr "dependency resolved"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "depends on"
+msgstr "depends on"
+
+#: src/pages/planning/RefineModal.tsx
+msgid "Describe what should change. The plan will update, and the next questions will follow your direction."
+msgstr "Describe what should change. The plan will update, and the next questions will follow your direction."
+
+#: src/pages/PlanningMode.tsx
+msgid "describe what you want to build"
+msgstr "describe what you want to build"
+
+#: src/pages/PlanningMode.tsx
+msgid "Describe what you want to build for <0>{projectLabel}</0>. A planner session interviews you with structured questions, keeps a running plan, and writes the full plan when you tell it to proceed."
+msgstr "Describe what you want to build for <0>{projectLabel}</0>. A planner session interviews you with structured questions, keeps a running plan, and writes the full plan when you tell it to proceed."
+
+#: src/pages/planning/QuestionCard.tsx
+msgid "describe your own direction"
+msgstr "describe your own direction"
+
+#: src/pages/planning/QuestionCard.tsx
+msgid "describe your own direction…"
+msgstr "describe your own direction…"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "details"
+msgstr "details"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "details →"
+msgstr "details →"
+
+#: src/pages/plans/graderInputs.ts
+msgid "diff from {base}"
+msgstr "diff from {base}"
+
+#: src/pages/planning/RevisionReview.tsx
+#: src/pages/Routines.tsx
+msgid "discard"
+msgstr "discard"
+
+#: src/pages/Routines.tsx
+msgid "Discard changes?"
+msgstr "Discard changes?"
+
+#: src/pages/Routines.tsx
+msgid "Discard new routine?"
+msgstr "Discard new routine?"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "Discard note?"
+msgstr "Discard note?"
+
+#: src/pages/plans/planDetailShell.tsx
+msgid "Discard unsaved changes to {path}?"
+msgstr "Discard unsaved changes to {path}?"
+
+#: src/pages/Board.tsx
+#: src/pages/Plans.tsx
+msgid "dismiss"
+msgstr "dismiss"
+
+#: src/pages/Plans.tsx
+msgid "dismiss notice"
+msgstr "dismiss notice"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "dispatch an implementer + a fresh reviewer per phase"
+msgstr "dispatch an implementer + a fresh reviewer per phase"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+#: src/pages/plans/phaseStateCopy.ts
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "doc"
+msgstr "doc"
+
+#: src/pages/plans/GuardBadge.tsx
+#: src/pages/plans/guardDecisionView.ts
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "doc copy mismatch"
+msgstr "doc copy mismatch"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "doc problem"
+msgstr "doc problem"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "doc: {shortName}"
+msgstr "doc: {shortName}"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+#: src/pages/plans/planDetailShell.tsx
+msgid "doc…"
+msgstr "doc…"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "doing nothing"
+msgstr "doing nothing"
+
+#: src/pages/plans/phaseChips.tsx
+#: src/pages/plans/phaseStateCopy.ts
+#: src/pages/plans/PlanList.tsx
+#: src/pages/plans/plansTarget.ts
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "done"
+msgstr "done"
+
+#: src/pages/Board.tsx
+#: src/pages/plans/phaseStateCopy.ts
+#: src/pages/plans/runsModel.ts
+#: src/pages/Routines.tsx
+msgid "Done"
+msgstr "Done"
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "Done, I signed in"
+msgstr "Done, I signed in"
+
+#: src/pages/plans/LandingStatus.tsx
+msgid "draft"
+msgstr "draft"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "drops the run branch"
+msgstr "drops the run branch"
+
+#: src/pages/Playbooks.tsx
+msgid "Duplicate to project"
+msgstr "Duplicate to project"
+
+#: src/pages/Playbooks.tsx
+msgid "Duplicating…"
+msgstr "Duplicating…"
+
+#: src/pages/plans/ForecastVsActual.tsx
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "duration"
+msgstr "duration"
+
+#: src/pages/PlanningMode.tsx
+msgid "e.g. Add a bulk-export button to the reports page that streams a CSV…"
+msgstr "e.g. Add a bulk-export button to the reports page that streams a CSV…"
+
+#: src/pages/plans/graderInputs.ts
+msgid "earlier reviews"
+msgstr "earlier reviews"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "edit"
+msgstr "edit"
+
+#: src/pages/plans/PhasePanel.tsx
+#: src/pages/plans/plansTarget.ts
+#: src/pages/Routines.tsx
+msgid "Edit"
+msgstr "Edit"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "Edit phases"
+msgstr "Edit phases"
+
+#: src/pages/Routines.tsx
+msgid "edit routine"
+msgstr "edit routine"
+
+#: src/pages/Routines.tsx
+msgid "Edit routine"
+msgstr "Edit routine"
+
+#: src/pages/Routines.tsx
+msgid "edit schedule"
+msgstr "edit schedule"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "edited {ago} ago"
+msgstr "edited {ago} ago"
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "edited {edited}"
+msgstr "edited {edited}"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "effort"
+msgstr "effort"
+
+#: src/pages/Board.tsx
+msgid "empty"
+msgstr "empty"
+
+#: src/pages/Routines.tsx
+msgid "enable / disable"
+msgstr "enable / disable"
+
+#: src/pages/Routines.tsx
+msgid "enable webhook trigger ({webhookRoute})"
+msgstr "enable webhook trigger ({webhookRoute})"
+
+#: src/pages/Routines.tsx
+msgid "Enabled"
+msgstr "Enabled"
+
+#: src/pages/planning/RunningPlanPanel.tsx
+msgid "End the interview? The planner will write the full plan to the workspace."
+msgstr "End the interview? The planner will write the full plan to the workspace."
+
+#: src/pages/plans/StalledBadge.tsx
+msgid "ended without record"
+msgstr "ended without record"
+
+#: src/pages/plans/StalledBadge.tsx
+msgid "ended without report"
+msgstr "ended without report"
+
+#: src/pages/plans/StalledBadge.tsx
+msgid "ended without verdict"
+msgstr "ended without verdict"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "ending blocked"
+msgstr "ending blocked"
+
+#: src/pages/Plans.tsx
+msgid "epics…"
+msgstr "epics…"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "every automatic criterion is green; {note}."
+msgstr "every automatic criterion is green; {note}."
+
+#: src/pages/Routines.tsx
+msgid "every minute"
+msgstr "every minute"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "evidence"
+msgstr "evidence"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "exec"
+msgstr "exec"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "Executing"
+msgstr "Executing"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "execution mode"
+msgstr "execution mode"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "execution record"
+msgstr "execution record"
+
+#: src/pages/plans/phaseStateCopy.ts
+#: src/pages/plans/runsModel.ts
+#: src/pages/plans/StalledBadge.tsx
+msgid "executor"
+msgstr "executor"
+
+#: src/pages/plans/ForecastStory.tsx
+msgid "expected"
+msgstr "expected"
+
+#: src/pages/planning/CostBadge.tsx
+msgid "expensive to change"
+msgstr "expensive to change"
+
+#: src/pages/PlanningMode.tsx
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "fable 5.2 — most capable, ~2.5× cost"
+msgstr "fable 5.2 — most capable, ~2.5× cost"
+
+#: src/pages/plans/phaseChips.tsx
+#: src/pages/plans/PlanDetailPanel.tsx
+#: src/pages/plans/planModel.ts
+msgid "failed"
+msgstr "failed"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "Failed"
+msgstr "Failed"
+
+#: src/pages/plans/usePlanDoc.ts
+msgid "failed to load {path}: {reason}"
+msgstr "failed to load {path}: {reason}"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "far off plan"
+msgstr "far off plan"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "files"
+msgstr "files"
+
+#: src/pages/Board.tsx
+msgid "filter by label"
+msgstr "filter by label"
+
+#: src/pages/Board.tsx
+msgid "filter by state"
+msgstr "filter by state"
+
+#: src/pages/plans/PlanList.tsx
+msgid "filter plans"
+msgstr "filter plans"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "Find {changeShort}"
+msgstr "Find {changeShort}"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "finished before review findings were recorded — nothing is missing and nothing is required"
+msgstr "finished before review findings were recorded — nothing is missing and nothing is required"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "finishing part of the work"
+msgstr "finishing part of the work"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "finishing the work"
+msgstr "finishing the work"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "finishing with some concerns"
+msgstr "finishing with some concerns"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "fix →"
+msgstr "fix →"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "fix URL (optional)"
+msgstr "fix URL (optional)"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "fixable — the next run on this branch can put it right"
+msgstr "fixable — the next run on this branch can put it right"
+
+#: src/pages/plans/graderInputs.ts
+msgid "Focus hint"
+msgstr "Focus hint"
+
+#: src/pages/planning/RefineModal.tsx
+msgid "For example: add a phased rollout, cover disaster recovery, and ask about migration risks."
+msgstr "For example: add a phased rollout, cover disaster recovery, and ask about migration risks."
+
+#: src/pages/planning/ReviseModal.tsx
+msgid "For example: phase 3's library choice failed the a11y gate — replace it and add an audit phase."
+msgstr "For example: phase 3's library choice failed the a11y gate — replace it and add an audit phase."
+
+#: src/pages/plans/ForecastVsActual.tsx
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "forecast"
+msgstr "forecast"
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "forecast vs actual"
+msgstr "forecast vs actual"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "From phase diagnosis"
+msgstr "From phase diagnosis"
+
+#: src/pages/Routines.tsx
+msgid "global"
+msgstr "global"
+
+#: src/pages/Routines.tsx
+msgid "Global (daemon cwd)"
+msgstr "Global (daemon cwd)"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Go to criteria"
+msgstr "Go to criteria"
+
+#: src/pages/plans/useReverify.ts
+msgid "grade this phase's run branch again with the read-only verifier — no executor runs"
+msgstr "grade this phase's run branch again with the read-only verifier — no executor runs"
+
+#: src/pages/Board.tsx
+msgid "Graph"
+msgstr "Graph"
+
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "Guard"
+msgstr "Guard"
+
+#: src/pages/plans/GuardBadge.tsx
+#: src/pages/plans/guardDecisionView.ts
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "guard block unreadable"
+msgstr "guard block unreadable"
+
+#: src/pages/plans/GuardBadge.tsx
+msgid "guard check"
+msgstr "guard check"
+
+#: src/pages/plans/planModel.ts
+msgid "guard stop"
+msgstr "guard stop"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "guard stopped the run · {id}"
+msgstr "guard stopped the run · {id}"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "guard stopped the run · {id} · {trigger}"
+msgstr "guard stopped the run · {id} · {trigger}"
+
+#: src/pages/plans/graderInputs.ts
+msgid "Guard summary"
+msgstr "Guard summary"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "hand the whole plan to one agent, headlessly, in an isolated worktree"
+msgstr "hand the whole plan to one agent, headlessly, in an isolated worktree"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Hand these criteria to me"
+msgstr "Hand these criteria to me"
+
+#: src/pages/plans/ForecastStory.tsx
+msgid "happened"
+msgstr "happened"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "held"
+msgstr "held"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "hide {id}"
+msgstr "hide {id}"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "hide ↑"
+msgstr "hide ↑"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "high — implementation"
+msgstr "high — implementation"
+
+#: src/pages/PlanningMode.tsx
+msgid "high — planning"
+msgstr "high — planning"
+
+#: src/pages/plans/graderInputs.ts
+msgid "hints: {names}"
+msgstr "hints: {names}"
+
+#: src/pages/Board.tsx
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "history"
+msgstr "history"
+
+#: src/pages/Board.tsx
+#: src/pages/planning/HistoryDrawer.tsx
+#: src/pages/PlanningMode.tsx
+msgid "History"
+msgstr "History"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "history — no further work on this branch can change it; the run has to be redone"
+msgstr "history — no further work on this branch can change it; the run has to be redone"
+
+#: src/pages/Routines.tsx
+msgid "hourly at :{minute}"
+msgstr "hourly at :{minute}"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "how hard every Run phase / Retry run on this plan thinks. Leave it on the default to let each phase doc's own **Effort:** line decide (and the daemon's knob where a doc declares none); choosing one here overrides every doc on the plan. Note that NO effort is not the cheap end — an unpinned claude run thinks at xhigh, the deepest setting. The whole-plan run is not affected."
+msgstr "how hard every Run phase / Retry run on this plan thinks. Leave it on the default to let each phase doc's own **Effort:** line decide (and the daemon's knob where a doc declares none); choosing one here overrides every doc on the plan. Note that NO effort is not the cheap end — an unpinned claude run thinks at xhigh, the deepest setting. The whole-plan run is not affected."
+
+#: src/pages/PlanningMode.tsx
+msgid "how hard the planning interview thinks, on every turn of this wizard — the first spawn and each resume. Leave it on the default to let the daemon's knob and the planner's pinned default decide. Note that NO effort is not the cheap end — an unpinned claude run thinks at xhigh, the deepest setting."
+msgstr "how hard the planning interview thinks, on every turn of this wizard — the first spawn and each resume. Leave it on the default to let the daemon's knob and the planner's pinned default decide. Note that NO effort is not the cheap end — an unpinned claude run thinks at xhigh, the deepest setting."
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "id"
+msgstr "id"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "in a failure"
+msgstr "in a failure"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "in plain words"
+msgstr "in plain words"
+
+#: src/pages/plans/plansTarget.ts
+msgid "In plain words"
+msgstr "In plain words"
+
+#: src/pages/plans/planModel.ts
+msgid "in progress"
+msgstr "in progress"
+
+#: src/pages/plans/runsModel.ts
+msgid "In progress"
+msgstr "In progress"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "In review"
+msgstr "In review"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "incomplete"
+msgstr "incomplete"
+
+#: src/pages/plans/PlanSessions.tsx
+msgid "inferred from files this session edited under plan/"
+msgstr "inferred from files this session edited under plan/"
+
+#: src/pages/plans/PlanSessions.tsx
+msgid "inferred session"
+msgstr "inferred session"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "inline"
+msgstr "inline"
+
+#: src/pages/plans/graderInputs.ts
+msgid "inputs not recorded"
+msgstr "inputs not recorded"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "interactive review"
+msgstr "interactive review"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "interview against this plan and stage the changes as a reviewable diff"
+msgstr "interview against this plan and stage the changes as a reviewable diff"
+
+#: src/pages/PlanningMode.tsx
+msgid "interview closed — writing the full plan into the workspace…"
+msgstr "interview closed — writing the full plan into the workspace…"
+
+#: src/pages/PlanningMode.tsx
+msgid "Interview done — staging the revision"
+msgstr "Interview done — staging the revision"
+
+#: src/pages/Routines.tsx
+msgid "invalid cron — need 5 fields"
+msgstr "invalid cron — need 5 fields"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "Its commits will be lost."
+msgstr "Its commits will be lost."
+
+#: src/pages/plans/graderInputs.ts
+msgid "its forecast"
+msgstr "its forecast"
+
+#: src/pages/PlanningMode.tsx
+msgid "keep the plan card"
+msgstr "keep the plan card"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "keeps the run branch"
+msgstr "keeps the run branch"
+
+#: src/pages/Board.tsx
+msgid "label: any"
+msgstr "label: any"
+
+#: src/pages/plans/OrphanBranches.tsx
+msgid "Land"
+msgstr "Land"
+
+#: src/pages/plans/phaseLedgerModel.ts
+#: src/pages/plans/planModel.ts
+msgid "landed"
+msgstr "landed"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "Landed"
+msgstr "Landed"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Landed — the run branch can now be closed"
+msgstr "Landed — the run branch can now be closed"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "landed · {change}"
+msgstr "landed · {change}"
+
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "Landing"
+msgstr "Landing"
+
+#: src/pages/plans/OrphanBranches.tsx
+msgid "landing…"
+msgstr "landing…"
+
+#: src/pages/Routines.tsx
+msgid "last {lastRun}"
+msgstr "last {lastRun}"
+
+#: src/pages/Routines.tsx
+msgid "last run"
+msgstr "last run"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "last run: done"
+msgstr "last run: done"
+
+#: src/pages/PlanningMode.tsx
+msgid "latest reasoning"
+msgstr "latest reasoning"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "legacy review"
+msgstr "legacy review"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "let the run-plan skill triage the route from the phase DAG"
+msgstr "let the run-plan skill triage the route from the phase DAG"
+
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "Let them start without it"
+msgstr "Let them start without it"
+
+#: src/pages/plans/PlanSessions.tsx
+msgid "linked session"
+msgstr "linked session"
+
+#: src/pages/plans/PlanSessions.tsx
+msgid "linked to this plan by the daemon"
+msgstr "linked to this plan by the daemon"
+
+#: src/pages/plans/TerminalBadge.tsx
+msgid "live"
+msgstr "live"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "loading criteria…"
+msgstr "loading criteria…"
+
+#: src/pages/Board.tsx
+#: src/pages/plans/PlainSummary.tsx
+#: src/pages/plans/PlanRunControls.tsx
+msgid "loading…"
+msgstr "loading…"
+
+#: src/pages/plans/graderInputs.ts
+msgid "Look first"
+msgstr "Look first"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "looking…"
+msgstr "looking…"
+
+#: src/pages/plans/CriterionLint.tsx
+msgid "looks like a landing/manual criterion — a run cannot close it"
+msgstr "looks like a landing/manual criterion — a run cannot close it"
+
+#: src/pages/PlanningMode.tsx
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "low — mechanical work"
+msgstr "low — mechanical work"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "major miss"
+msgstr "major miss"
+
+#: src/pages/plans/ManualChecklist.tsx
+msgid "Make each check yourself, then tick it here."
+msgstr "Make each check yourself, then tick it here."
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "manual"
+msgstr "manual"
+
+#: src/pages/Routines.tsx
+msgid "manual / webhook only"
+msgstr "manual / webhook only"
+
+#: src/pages/plans/planModel.ts
+msgid "manual check"
+msgstr "manual check"
+
+#: src/pages/plans/ManualChecklist.tsx
+#: src/pages/plans/phaseStateCopy.ts
+msgid "manual checks"
+msgstr "manual checks"
+
+#: src/pages/plans/ManualChecklist.tsx
+msgid "manual checks…"
+msgstr "manual checks…"
+
+#: src/pages/plans/graderInputs.ts
+msgid "manual repeat"
+msgstr "manual repeat"
+
+#: src/pages/plans/CriterionLint.tsx
+msgid "Mark [LAND]"
+msgstr "Mark [LAND]"
+
+#: src/pages/plans/CriterionLint.tsx
+msgid "Mark [MANUAL]"
+msgstr "Mark [MANUAL]"
+
+#: src/pages/planning/CostBadge.tsx
+msgid "Mark {decisionId} cheap to change"
+msgstr "Mark {decisionId} cheap to change"
+
+#: src/pages/planning/CostBadge.tsx
+msgid "Mark {decisionId} expensive to change"
+msgstr "Mark {decisionId} expensive to change"
+
+#: src/pages/planning/CostBadge.tsx
+msgid "mark cheap"
+msgstr "mark cheap"
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "Mark done"
+msgstr "Mark done"
+
+#: src/pages/planning/CostBadge.tsx
+msgid "mark expensive"
+msgstr "mark expensive"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Marked done by you"
+msgstr "Marked done by you"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Marked merged by you"
+msgstr "Marked merged by you"
+
+#: src/pages/PlanningMode.tsx
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "max — no ceiling"
+msgstr "max — no ceiling"
+
+#: src/pages/PlanningMode.tsx
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "medium — scoped work"
+msgstr "medium — scoped work"
+
+#. placeholder {0}: terms.changeShort
+#: src/pages/plans/phaseStateCopy.ts
+msgid "merge {0}"
+msgstr "merge {0}"
+
+#. placeholder {0}: terms.change
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Merge the {0}"
+msgstr "Merge the {0}"
+
+#: src/pages/plans/landingModel.ts
+#: src/pages/plans/LandingStatus.tsx
+msgid "merged"
+msgstr "merged"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Merged (checked automatically)"
+msgstr "Merged (checked automatically)"
+
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "merged {mergedAgo}"
+msgstr "merged {mergedAgo}"
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "merged {mergedAt}"
+msgstr "merged {mergedAt}"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "missed"
+msgstr "missed"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "missing"
+msgstr "missing"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "mode"
+msgstr "mode"
+
+#: src/pages/Playbooks.tsx
+msgid "model {model}"
+msgstr "model {model}"
+
+#: src/pages/Routines.tsx
+msgid "model override (optional, e.g. sonnet)"
+msgstr "model override (optional, e.g. sonnet)"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "moves it to Archived; runs and history stay"
+msgstr "moves it to Archived; runs and history stay"
+
+#: src/pages/plans/usePhaseDecisionAnswer.ts
+msgid "My own answer"
+msgstr "My own answer"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "n/a"
+msgstr "n/a"
+
+#: src/pages/Routines.tsx
+msgid "Name"
+msgstr "Name"
+
+#: src/pages/plans/CriterionLint.tsx
+msgid "Names a settings file — cite where Claude Code reads it (config-channels)"
+msgstr "Names a settings file — cite where Claude Code reads it (config-channels)"
+
+#: src/pages/Routines.tsx
+msgid "never run"
+msgstr "never run"
+
+#: src/pages/plans/PlansPlace.tsx
+msgid "New plan"
+msgstr "New plan"
+
+#: src/pages/Routines.tsx
+msgid "new routine"
+msgstr "new routine"
+
+#: src/pages/Routines.tsx
+msgid "New routine"
+msgstr "New routine"
+
+#: src/pages/Board.tsx
+msgid "New task"
+msgstr "New task"
+
+#: src/pages/Routines.tsx
+msgid "next {nextRun}"
+msgstr "next {nextRun}"
+
+#: src/pages/PlanningMode.tsx
+msgid "next idea"
+msgstr "next idea"
+
+#: src/pages/plans/PhasePanel.tsx
+msgid "next phase"
+msgstr "next phase"
+
+#: src/pages/plans/PhasePanel.tsx
+msgid "next phase · ↓"
+msgstr "next phase · ↓"
+
+#: src/pages/Routines.tsx
+msgid "next run"
+msgstr "next run"
+
+#: src/pages/Routines.tsx
+msgid "nightly advisor re-run"
+msgstr "nightly advisor re-run"
+
+#: src/pages/plans/ManualChecklist.tsx
+msgid "No [MANUAL] criterion is left in the doc — the state re-reads on its next refresh."
+msgstr "No [MANUAL] criterion is left in the doc — the state re-reads on its next refresh."
+
+#: src/pages/Plans.tsx
+msgid "no {filterLabel} plans"
+msgstr "no {filterLabel} plans"
+
+#: src/pages/plans/PlanList.tsx
+msgid "No active plans. Start one with + new."
+msgstr "No active plans. Start one with + new."
+
+#: src/pages/plans/phaseChips.tsx
+msgid "no activity · {ago}"
+msgstr "no activity · {ago}"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "no areas to compare"
+msgstr "no areas to compare"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "no checkboxes in this doc"
+msgstr "no checkboxes in this doc"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "no code touched"
+msgstr "no code touched"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "no completion report"
+msgstr "no completion report"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "no content change"
+msgstr "no content change"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "No findings."
+msgstr "No findings."
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "no forecast"
+msgstr "no forecast"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "no forecast — this phase declares no ## Forecast, so there is nothing to score its run against"
+msgstr "no forecast — this phase declares no ## Forecast, so there is nothing to score its run against"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "No lesson was proposed: the report has no Where reality diverged paragraph."
+msgstr "No lesson was proposed: the report has no Where reality diverged paragraph."
+
+#: src/pages/Routines.tsx
+msgid "no next run"
+msgstr "no next run"
+
+#: src/pages/plans/LandFailure.tsx
+msgid "No open or merged {changeShort} found for {branch} — push and open one here, or open it on the host and look again."
+msgstr "No open or merged {changeShort} found for {branch} — push and open one here, or open it on the host and look again."
+
+#: src/pages/plans/LandFailure.tsx
+msgid "No open or merged {changeShort} found for this phase's run branch — push and open one here, or open it on the host and look again."
+msgstr "No open or merged {changeShort} found for this phase's run branch — push and open one here, or open it on the host and look again."
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "no phase declares it covers this criterion"
+msgstr "no phase declares it covers this criterion"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "no phase-doc edits for a while — the executor may be stuck"
+msgstr "no phase-doc edits for a while — the executor may be stuck"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "No plan file changes. The note (optional) is recorded on the revision."
+msgstr "No plan file changes. The note (optional) is recorded on the revision."
+
+#: src/pages/plans/PlanList.tsx
+msgid "No plan has landed every phase yet."
+msgstr "No plan has landed every phase yet."
+
+#: src/pages/plans/PlanList.tsx
+msgid "No plan matches this filter."
+msgstr "No plan matches this filter."
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "no plan review yet"
+msgstr "no plan review yet"
+
+#: src/pages/plans/PlanList.tsx
+msgid "No plans in this project yet. A plan/ dir with a phase table under the workspace becomes a plan here, or start one with + new."
+msgstr "No plans in this project yet. A plan/ dir with a phase table under the workspace becomes a plan here, or start one with + new."
+
+#: src/pages/Playbooks.tsx
+msgid "no playbooks"
+msgstr "no playbooks"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "no reason recorded"
+msgstr "no reason recorded"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "no revisions — \"Revise plan\" in the action row starts one"
+msgstr "no revisions — \"Revise plan\" in the action row starts one"
+
+#: src/pages/Routines.tsx
+msgid "No routines yet. Create one to schedule recurring work."
+msgstr "No routines yet. Create one to schedule recurring work."
+
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "no run branch yet"
+msgstr "no run branch yet"
+
+#: src/pages/plans/runsModel.ts
+msgid "No runs yet"
+msgstr "No runs yet"
+
+#: src/pages/Routines.tsx
+msgid "No runs yet."
+msgstr "No runs yet."
+
+#: src/pages/Routines.tsx
+msgid "no schedule"
+msgstr "no schedule"
+
+#: src/pages/plans/PlanSessions.tsx
+msgid "no sessions for this phase"
+msgstr "no sessions for this phase"
+
+#: src/pages/plans/PlanSessions.tsx
+msgid "no sessions ran this plan"
+msgstr "no sessions ran this plan"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "no summary of the work written — the executor left neither a <0>## Completion Report</0> nor an <1>## Execution record</1> section in this phase doc"
+msgstr "no summary of the work written — the executor left neither a <0>## Completion Report</0> nor an <1>## Execution record</1> section in this phase doc"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "no summary written for this phase"
+msgstr "no summary written for this phase"
+
+#: src/pages/plans/SpecTraceChip.tsx
+msgid "no test"
+msgstr "no test"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "no test caught"
+msgstr "no test caught"
+
+#: src/pages/plans/SpecTraceChip.tsx
+msgid "no test is tagged with this criterion"
+msgstr "no test is tagged with this criterion"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "No ticked criteria in this phase's doc — nothing to reopen."
+msgstr "No ticked criteria in this phase's doc — nothing to reopen."
+
+#: src/pages/plans/guardDecisionView.ts
+msgid "no trigger"
+msgstr "no trigger"
+
+#: src/pages/planning/HistoryDrawer.tsx
+msgid "no turns yet"
+msgstr "no turns yet"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "nobody (it shipped)"
+msgstr "nobody (it shipped)"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "not checked yet — this phase asked for the test-first check and carries no verdict"
+msgstr "not checked yet — this phase asked for the test-first check and carries no verdict"
+
+#: src/pages/plans/ImplicitDecisions.tsx
+msgid "not declared"
+msgstr "not declared"
+
+#: src/pages/PlanningMode.tsx
+msgid "not delivered"
+msgstr "not delivered"
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "not done yet"
+msgstr "not done yet"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "not implemented"
+msgstr "not implemented"
+
+#: src/pages/plans/landingModel.ts
+msgid "not landed"
+msgstr "not landed"
+
+#: src/pages/plans/TerminalBadge.tsx
+msgid "not live"
+msgstr "not live"
+
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "not opened yet"
+msgstr "not opened yet"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "not pushed"
+msgstr "not pushed"
+
+#. placeholder {0}: block.scopeLeft.join(', ')
+#: src/pages/plans/ReviewFindings.tsx
+msgid "not reviewed: {0}"
+msgstr "not reviewed: {0}"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "not run yet — a score appears once a run of this phase has finished and been measured"
+msgstr "not run yet — a score appears once a run of this phase has finished and been measured"
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "Not run yet."
+msgstr "Not run yet."
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "not scored — the run’s actuals are not recorded yet, or nothing about it was measurable"
+msgstr "not scored — the run’s actuals are not recorded yet, or nothing about it was measurable"
+
+#: src/pages/plans/phaseLedgerModel.ts
+#: src/pages/plans/phaseStateCopy.ts
+#: src/pages/plans/planModel.ts
+msgid "not started"
+msgstr "not started"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "Not started"
+msgstr "Not started"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Not started yet"
+msgstr "Not started yet"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "not verified"
+msgstr "not verified"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "Not verified: {reason}"
+msgstr "Not verified: {reason}"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "note (optional)"
+msgstr "note (optional)"
+
+#: src/pages/plans/PlanList.tsx
+msgid "Nothing archived."
+msgstr "Nothing archived."
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "Nothing follows: the run landed on plan."
+msgstr "Nothing follows: the run landed on plan."
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "nothing new starts until you resume"
+msgstr "nothing new starts until you resume"
+
+#: src/pages/plans/PlainSummary.tsx
+msgid "nothing to explain yet — the doc has no text for this"
+msgstr "nothing to explain yet — the doc has no text for this"
+
+#: src/pages/plans/LandingStatus.tsx
+msgid "Nothing to refresh: this phase has no open change request."
+msgstr "Nothing to refresh: this phase has no open change request."
+
+#: src/pages/Routines.tsx
+msgid "off"
+msgstr "off"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "off plan"
+msgstr "off plan"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "off-plan {score} · {band}"
+msgstr "off-plan {score} · {band}"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "Old tests changed ({n})"
+msgstr "Old tests changed ({n})"
+
+#: src/pages/Routines.tsx
+msgid "on"
+msgstr "on"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "on plan"
+msgstr "on plan"
+
+#: src/pages/plans/CriterionLint.tsx
+msgid "only a human can close it — you tick it after checking by hand"
+msgstr "only a human can close it — you tick it after checking by hand"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "Only answer"
+msgstr "Only answer"
+
+#: src/pages/plans/LandingStatus.tsx
+#: src/pages/plans/ReviewFindings.tsx
+msgid "open"
+msgstr "open"
+
+#. placeholder {0}: terms.changeShort
+#: src/pages/plans/phaseStateCopy.ts
+msgid "open {0}"
+msgstr "open {0}"
+
+#. placeholder {0}: terms.change
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Open {0}"
+msgstr "Open {0}"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "open {change} ↗"
+msgstr "open {change} ↗"
+
+#: src/pages/plans/DepsUnmergedActions.tsx
+msgid "Open {changeShort}"
+msgstr "Open {changeShort}"
+
+#: src/pages/plans/DepsUnmergedActions.tsx
+msgid "Open {changeShort} for {branch}"
+msgstr "Open {changeShort} for {branch}"
+
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "open ↗"
+msgstr "open ↗"
+
+#: src/pages/plans/DepsUnmergedActions.tsx
+msgid "Open a {change} for each unmerged branch"
+msgstr "Open a {change} for each unmerged branch"
+
+#: src/pages/plans/LandCriterionAction.tsx
+msgid "Open in Review →"
+msgstr "Open in Review →"
+
+#: src/pages/plans/TerminalBadge.tsx
+msgid "open in terminal"
+msgstr "open in terminal"
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "Open in terminal"
+msgstr "Open in terminal"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "open phase"
+msgstr "open phase"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "open plan details"
+msgstr "open plan details"
+
+#: src/pages/PlanningMode.tsx
+msgid "open Plans →"
+msgstr "open Plans →"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "open run"
+msgstr "open run"
+
+#: src/pages/planning/RevisionReview.tsx
+#: src/pages/PlanningMode.tsx
+msgid "open session →"
+msgstr "open session →"
+
+#. placeholder {0}: t2.changeShort
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "open the {0} ↗"
+msgstr "open the {0} ↗"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "open the last run →"
+msgstr "open the last run →"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "open the live run →"
+msgstr "open the live run →"
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "open the question →"
+msgstr "open the question →"
+
+#: src/pages/plans/LandCriterionAction.tsx
+msgid "Opening…"
+msgstr "Opening…"
+
+#. placeholder {0}: terms.change
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Opens a {0} for the branch already on the remote."
+msgstr "Opens a {0} for the branch already on the remote."
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "Opens a new terminal with the command typed — you press Enter"
+msgstr "Opens a new terminal with the command typed — you press Enter"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "operator"
+msgstr "operator"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "Operator"
+msgstr "Operator"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "opus 5.5"
+msgstr "opus 5.5"
+
+#: src/pages/PlanningMode.tsx
+msgid "opus 5.5 — default"
+msgstr "opus 5.5 — default"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "orchestrate"
+msgstr "orchestrate"
+
+#: src/pages/plans/PlanSessions.tsx
+msgid "other sessions"
+msgstr "other sessions"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "outcome"
+msgstr "outcome"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "outcome {priorOutcome} → {posteriorOutcome}"
+msgstr "outcome {priorOutcome} → {posteriorOutcome}"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "over 4 h"
+msgstr "over 4 h"
+
+#: src/pages/plans/SpecTraceChip.tsx
+msgid "partial"
+msgstr "partial"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "pattern"
+msgstr "pattern"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "Pause plan"
+msgstr "Pause plan"
+
+#: src/pages/Routines.tsx
+msgid "Pause to stop the schedule; run once still works"
+msgstr "Pause to stop the schedule; run once still works"
+
+#: src/pages/plans/planModel.ts
+#: src/pages/plans/plansTarget.ts
+msgid "paused"
+msgstr "paused"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "paused · nothing new starts until you resume"
+msgstr "paused · nothing new starts until you resume"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "paused · the run in flight keeps going; nothing new starts after it"
+msgstr "paused · the run in flight keeps going; nothing new starts after it"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "pending"
+msgstr "pending"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "per phase doc, else {PHASE_RUN_DEFAULT_MODEL_LABEL}"
+msgstr "per phase doc, else {PHASE_RUN_DEFAULT_MODEL_LABEL}"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "per phase doc, else high"
+msgstr "per phase doc, else high"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "per-doc, else {PHASE_RUN_DEFAULT_MODEL_LABEL} (no model sent)"
+msgstr "per-doc, else {PHASE_RUN_DEFAULT_MODEL_LABEL} (no model sent)"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "per-doc, else high (no effort sent)"
+msgstr "per-doc, else high (no effort sent)"
+
+#: src/pages/Playbooks.tsx
+msgid "perm {permissionMode}"
+msgstr "perm {permissionMode}"
+
+#: src/pages/Routines.tsx
+msgid "Permanently delete <0>{routineName}</0> and its run history? This cannot be undone."
+msgstr "Permanently delete <0>{routineName}</0> and its run history? This cannot be undone."
+
+#: src/pages/plans/StalledBadge.tsx
+msgid "permission pending"
+msgstr "permission pending"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "phase"
+msgstr "phase"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "phase {phase} covers {cid}, which the spec never declares"
+msgstr "phase {phase} covers {cid}, which the spec never declares"
+
+#: src/pages/plans/PhasePanel.tsx
+msgid "phase {position} of {count}"
+msgstr "phase {position} of {count}"
+
+#: src/pages/plans/PhasePanel.tsx
+msgid "Phase {position} of {count}"
+msgstr "Phase {position} of {count}"
+
+#: src/pages/plans/DepsUnmergedActions.tsx
+msgid "phase {seq}"
+msgstr "phase {seq}"
+
+#: src/pages/plans/PhaseCard.tsx
+#: src/pages/plans/PhasePanel.tsx
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "Phase {seq}"
+msgstr "Phase {seq}"
+
+#: src/pages/plans/PlanBarPhases.tsx
+#: src/pages/plans/PlanHeader.tsx
+msgid "phase {seq} · {name} · {word}"
+msgstr "phase {seq} · {name} · {word}"
+
+#: src/pages/plans/plansTarget.ts
+msgid "Phase {seq} not found in {planTitle}"
+msgstr "Phase {seq} not found in {planTitle}"
+
+#: src/pages/plans/PhasePanel.tsx
+msgid "phase details tabs"
+msgstr "phase details tabs"
+
+#: src/pages/plans/PlanBarPhases.tsx
+msgid "phase progress"
+msgstr "phase progress"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "phase run effort"
+msgstr "phase run effort"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "phase run model"
+msgstr "phase run model"
+
+#: src/pages/plans/planModel.ts
+msgid "phase running"
+msgstr "phase running"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "phase state"
+msgstr "phase state"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "phases"
+msgstr "phases"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "Phases"
+msgstr "Phases"
+
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "Phases depend on this one: {dependentList}. What happens to them?"
+msgstr "Phases depend on this one: {dependentList}. What happens to them?"
+
+#: src/pages/plans/DepsList.tsx
+msgid "phases this one waits on"
+msgstr "phases this one waits on"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "Pick an answer"
+msgstr "Pick an answer"
+
+#: src/pages/planning/QuestionCard.tsx
+msgid "pick any that apply"
+msgstr "pick any that apply"
+
+#: src/pages/planning/QuestionCard.tsx
+msgid "pick one"
+msgstr "pick one"
+
+#: src/pages/plans/WorkaroundHits.tsx
+msgid "Places where the agent changed the plan"
+msgstr "Places where the agent changed the plan"
+
+#: src/pages/plans/PhasePanel.tsx
+msgid "Plain words"
+msgstr "Plain words"
+
+#: src/pages/plans/PlanBar.tsx
+#: src/pages/plans/PlanDetailPanel.tsx
+#: src/pages/plans/PlanHeader.tsx
+msgid "plan"
+msgstr "plan"
+
+#: src/pages/plans/plansTarget.ts
+msgid "Plan"
+msgstr "Plan"
+
+#: src/pages/plans/plansTarget.ts
+msgid "Plan {externalId} not found — showing the plan list"
+msgstr "Plan {externalId} not found — showing the plan list"
+
+#: src/pages/plans/plansTarget.ts
+msgid "Plan #{id} not found"
+msgstr "Plan #{id} not found"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "plan actions"
+msgstr "plan actions"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "plan details tabs"
+msgstr "plan details tabs"
+
+#: src/pages/plans/planDetailShell.tsx
+msgid "plan doc source"
+msgstr "plan doc source"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+#: src/pages/plans/PlanHeader.tsx
+msgid "plan is not active"
+msgstr "plan is not active"
+
+#: src/pages/PlanningMode.tsx
+msgid "Plan ready"
+msgstr "Plan ready"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "plan review failed"
+msgstr "plan review failed"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "plan review passed"
+msgstr "plan review passed"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "Plan round"
+msgstr "Plan round"
+
+#: src/pages/plans/runsModel.ts
+msgid "plan run"
+msgstr "plan run"
+
+#: src/pages/plans/runsModel.ts
+msgid "Plan run"
+msgstr "Plan run"
+
+#: src/pages/PlanningMode.tsx
+msgid "plan saved at <0>{planDir}</0>"
+msgstr "plan saved at <0>{planDir}</0>"
+
+#: src/pages/plans/PlanSessions.tsx
+msgid "plan sessions"
+msgstr "plan sessions"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "plan summary"
+msgstr "plan summary"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "Planned as {size} phase, it ended in {took}{tail}."
+msgstr "Planned as {size} phase, it ended in {took}{tail}."
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "Planned without a size, it ended in {took}{tail}."
+msgstr "Planned without a size, it ended in {took}{tail}."
+
+#: src/pages/PlanningMode.tsx
+msgid "planner"
+msgstr "planner"
+
+#: src/pages/PlanningMode.tsx
+msgid "planner default — {PLANNING_DEFAULT_EFFORT_LABEL} (no effort key sent)"
+msgstr "planner default — {PLANNING_DEFAULT_EFFORT_LABEL} (no effort key sent)"
+
+#: src/pages/PlanningMode.tsx
+msgid "planner effort"
+msgstr "planner effort"
+
+#: src/pages/PlanningMode.tsx
+msgid "planner interview"
+msgstr "planner interview"
+
+#: src/pages/PlanningMode.tsx
+msgid "Planner is asking"
+msgstr "Planner is asking"
+
+#: src/pages/PlanningMode.tsx
+msgid "planner model"
+msgstr "planner model"
+
+#: src/pages/PlanningMode.tsx
+msgid "Planner replied"
+msgstr "Planner replied"
+
+#: src/pages/PlanningMode.tsx
+msgid "planner reply"
+msgstr "planner reply"
+
+#: src/pages/PlanningMode.tsx
+msgid "Planner thinking"
+msgstr "Planner thinking"
+
+#: src/pages/planning/HistoryDrawer.tsx
+msgid "planning history"
+msgstr "planning history"
+
+#: src/pages/PlanningMode.tsx
+msgid "Planning run failed"
+msgstr "Planning run failed"
+
+#: src/pages/PlanningMode.tsx
+msgid "planning…"
+msgstr "planning…"
+
+#: src/pages/plans/PlanList.tsx
+#: src/pages/plans/PlansPlace.tsx
+msgid "Plans"
+msgstr "Plans"
+
+#: src/pages/plans/plansTarget.ts
+msgid "Plans · {tail}"
+msgstr "Plans · {tail}"
+
+#: src/pages/Playbooks.tsx
+msgid "playbooks"
+msgstr "playbooks"
+
+#: src/pages/plans/PlansPlace.tsx
+#: src/pages/Playbooks.tsx
+msgid "Playbooks"
+msgstr "Playbooks"
+
+#: src/pages/Playbooks.tsx
+msgid "playbooks…"
+msgstr "playbooks…"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "post hoc"
+msgstr "post hoc"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "PR"
+msgstr "PR"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "PR open"
+msgstr "PR open"
+
+#: src/pages/plans/PhasePanel.tsx
+msgid "previous phase"
+msgstr "previous phase"
+
+#: src/pages/plans/PhasePanel.tsx
+msgid "previous phase · ↑"
+msgstr "previous phase · ↑"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "prior → posterior"
+msgstr "prior → posterior"
+
+#: src/pages/Playbooks.tsx
+msgid "project file: <0>{path}</0>"
+msgstr "project file: <0>{path}</0>"
+
+#: src/pages/Routines.tsx
+msgid "prompt for the headless claude run"
+msgstr "prompt for the headless claude run"
+
+#: src/pages/planning/RunningPlanPanel.tsx
+msgid "proposed changes"
+msgstr "proposed changes"
+
+#: src/pages/planning/QuestionCard.tsx
+msgid "Pros / Cons"
+msgstr "Pros / Cons"
+
+#: src/pages/plans/SpecTraceChip.tsx
+msgid "proved by phase {phase}: {list}"
+msgstr "proved by phase {phase}: {list}"
+
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "Pull request"
+msgstr "Pull request"
+
+#: src/pages/plans/OrphanBranches.tsx
+msgid "push {branch} and open a change request for it"
+msgstr "push {branch} and open a change request for it"
+
+#. placeholder {0}: terms.changeShort
+#: src/pages/plans/phaseStateCopy.ts
+msgid "push + {0}"
+msgstr "push + {0}"
+
+#: src/pages/plans/LandCriterionAction.tsx
+msgid "Push + open {changeShort}"
+msgstr "Push + open {changeShort}"
+
+#. placeholder {0}: terms.changeShort
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Push and open a {0}"
+msgstr "Push and open a {0}"
+
+#: src/pages/plans/LandCriterionAction.tsx
+msgid "push the run branch {runBranch} and open a {changeShort}"
+msgstr "push the run branch {runBranch} and open a {changeShort}"
+
+#: src/pages/plans/landingModel.ts
+msgid "pushed"
+msgstr "pushed"
+
+#. placeholder {0}: terms.change
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Pushed — no {0} open yet"
+msgstr "Pushed — no {0} open yet"
+
+#. placeholder {0}: terms.change
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Pushes the run's branch and opens a {0} for it, in one step."
+msgstr "Pushes the run's branch and opens a {0} for it, in one step."
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "pushing…"
+msgstr "pushing…"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "Quality"
+msgstr "Quality"
+
+#: src/pages/planning/HistoryDrawer.tsx
+msgid "Questions, answers, and AI reasoning for each plan update."
+msgstr "Questions, answers, and AI reasoning for each plan update."
+
+#: src/pages/Board.tsx
+msgid "Queued — waiting for a dispatch slot"
+msgstr "Queued — waiting for a dispatch slot"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Raise this phase to strict and relaunch from a clean branch"
+msgstr "Raise this phase to strict and relaunch from a clean branch"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "ran · {done}/{total}"
+msgstr "ran · {done}/{total}"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "ran · no progress"
+msgstr "ran · no progress"
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "ran {span}"
+msgstr "ran {span}"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Re-run the check"
+msgstr "Re-run the check"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "read from each phase doc's Status line, which the run sets when it starts a phase"
+msgstr "read from each phase doc's Status line, which the run sets when it starts a phase"
+
+#: src/pages/plans/LandingStatus.tsx
+#: src/pages/plans/MergeCheck.tsx
+msgid "read the change request's status from the code host now"
+msgstr "read the change request's status from the code host now"
+
+#: src/pages/PlanningMode.tsx
+msgid "reading the repo and preparing the next question…"
+msgstr "reading the repo and preparing the next question…"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "readme…"
+msgstr "readme…"
+
+#: src/pages/plans/landingModel.ts
+msgid "ready to land"
+msgstr "ready to land"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Ready to push — nothing pushed yet"
+msgstr "Ready to push — nothing pushed yet"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "ready to run."
+msgstr "ready to run."
+
+#: src/pages/plans/phaseChips.tsx
+msgid "reason (Enter to accept, Esc to cancel)"
+msgstr "reason (Enter to accept, Esc to cancel)"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "Reason for accepting without a verdict"
+msgstr "Reason for accepting without a verdict"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "reason: {rowReason}"
+msgstr "reason: {rowReason}"
+
+#: src/pages/planning/QuestionCard.tsx
+msgid "recommended"
+msgstr "recommended"
+
+#: src/pages/planning/RunningPlanPanel.tsx
+msgid "Refine"
+msgstr "Refine"
+
+#: src/pages/planning/RefineModal.tsx
+msgid "Refine the plan and next questions"
+msgstr "Refine the plan and next questions"
+
+#: src/pages/planning/RefineModal.tsx
+msgid "refinement instructions"
+msgstr "refinement instructions"
+
+#: src/pages/plans/LandingStatus.tsx
+msgid "Refresh"
+msgstr "Refresh"
+
+#: src/pages/plans/LandingStatus.tsx
+msgid "Refreshing…"
+msgstr "Refreshing…"
+
+#: src/pages/plans/LandFailure.tsx
+msgid "Refused: the run branch {branch} is the base branch{base}, so landing would push straight onto it. Set swarmery.vcs.allowPushToBase=true in .claude/settings.local.json to allow it."
+msgstr "Refused: the run branch {branch} is the base branch{base}, so landing would push straight onto it. Set swarmery.vcs.allowPushToBase=true in .claude/settings.local.json to allow it."
+
+#: src/pages/planning/RevisionReview.tsx
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Reject"
+msgstr "Reject"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "Reject this revision?"
+msgstr "Reject this revision?"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "rejected"
+msgstr "rejected"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "rejecting…"
+msgstr "rejecting…"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Relaunch from a clean branch"
+msgstr "Relaunch from a clean branch"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "Reload"
+msgstr "Reload"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "Reload review"
+msgstr "Reload review"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "remaining"
+msgstr "remaining"
+
+#: src/pages/Routines.tsx
+msgid "remove step"
+msgstr "remove step"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "reopen"
+msgstr "reopen"
+
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "Reopen"
+msgstr "Reopen"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "Reopen and untick"
+msgstr "Reopen and untick"
+
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "reopen the phase"
+msgstr "reopen the phase"
+
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "Reopen the phase"
+msgstr "Reopen the phase"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "reopen this phase"
+msgstr "reopen this phase"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "Reopen…"
+msgstr "Reopen…"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "Reopen… is offered once this phase is Done and no run is live."
+msgstr "Reopen… is offered once this phase is Done and no run is live."
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "Reopened"
+msgstr "Reopened"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "Reopened · {count}"
+msgstr "Reopened · {count}"
+
+#: src/pages/plans/PhaseReopens.tsx
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "reopening…"
+msgstr "reopening…"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Repeat the review"
+msgstr "Repeat the review"
+
+#: src/pages/PlanningMode.tsx
+msgid "reply"
+msgstr "reply"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "report"
+msgstr "report"
+
+#: src/pages/plans/PhasePanel.tsx
+msgid "Report"
+msgstr "Report"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "resolved in round {resolvedBy}"
+msgstr "resolved in round {resolvedBy}"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "resolved in the plan round"
+msgstr "resolved in the plan round"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "restore access"
+msgstr "restore access"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Restore access"
+msgstr "Restore access"
+
+#: src/pages/plans/CriterionRestoredMark.tsx
+msgid "restored"
+msgstr "restored"
+
+#: src/pages/plans/CriterionRestoredMark.tsx
+msgid "restored: the executor deleted this criterion; the copy-back put it back unticked"
+msgstr "restored: the executor deleted this criterion; the copy-back put it back unticked"
+
+#: src/pages/plans/CriterionRestoredMark.tsx
+msgid "restored: the executor reworded this criterion to \"{after}\"; the copy-back put the original back"
+msgstr "restored: the executor reworded this criterion to \"{after}\"; the copy-back put the original back"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "retry"
+msgstr "retry"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Retry"
+msgstr "Retry"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "Retry run"
+msgstr "Retry run"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Return to the agent"
+msgstr "Return to the agent"
+
+#: src/pages/plans/landingModel.ts
+msgid "returned to agent"
+msgstr "returned to agent"
+
+#: src/pages/plans/planDetailShell.tsx
+msgid "revert"
+msgstr "revert"
+
+#: src/pages/plans/DecisionTable.tsx
+#: src/pages/plans/phaseLedgerModel.ts
+#: src/pages/plans/PhaseReopens.tsx
+msgid "review"
+msgstr "review"
+
+#: src/pages/plans/PhasePanel.tsx
+#: src/pages/plans/PhaseStateBlock.tsx
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "Review"
+msgstr "Review"
+
+#: src/pages/PlanningMode.tsx
+msgid "Review changes →"
+msgstr "Review changes →"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "Review decision {id}"
+msgstr "Review decision {id}"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "Review did not settle"
+msgstr "Review did not settle"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "Review did not settle — the operator decides"
+msgstr "Review did not settle — the operator decides"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "Review findings"
+msgstr "Review findings"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "review incomplete"
+msgstr "review incomplete"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "Review incomplete"
+msgstr "Review incomplete"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "Review incomplete — not a passed review"
+msgstr "Review incomplete — not a passed review"
+
+#: src/pages/PlanningMode.tsx
+msgid "Review it on the <0>Plans page</0> — phases run from there."
+msgstr "Review it on the <0>Plans page</0> — phases run from there."
+
+#: src/pages/plans/LandingStatus.tsx
+msgid "review required"
+msgstr "review required"
+
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "Review state"
+msgstr "Review state"
+
+#: src/pages/planning/ReviseModal.tsx
+msgid "review the open revision →"
+msgstr "review the open revision →"
+
+#: src/pages/plans/StalledBadge.tsx
+msgid "reviewer"
+msgstr "reviewer"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "Revise plan"
+msgstr "Revise plan"
+
+#: src/pages/planning/ReviseModal.tsx
+msgid "Revise this plan"
+msgstr "Revise this plan"
+
+#: src/pages/PlanningMode.tsx
+msgid "revising"
+msgstr "revising"
+
+#: src/pages/PlanningMode.tsx
+msgid "Revising"
+msgstr "Revising"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "revision {revisionIndex} — how much reading the code changed the expectation"
+msgstr "revision {revisionIndex} — how much reading the code changed the expectation"
+
+#: src/pages/plans/plansTarget.ts
+msgid "Revision #{id} not found"
+msgstr "Revision #{id} not found"
+
+#: src/pages/PlanningMode.tsx
+msgid "Revision staged"
+msgstr "Revision staged"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "revision…"
+msgstr "revision…"
+
+#: src/pages/plans/plansTarget.ts
+msgid "Revisions"
+msgstr "Revisions"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "Revisions ({staged})"
+msgstr "Revisions ({staged})"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "revisions…"
+msgstr "revisions…"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "risks"
+msgstr "risks"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "Round {round}"
+msgstr "Round {round}"
+
+#: src/pages/plans/graderInputs.ts
+msgid "Round-2 brief"
+msgstr "Round-2 brief"
+
+#: src/pages/Routines.tsx
+msgid "Routines"
+msgstr "Routines"
+
+#: src/pages/Routines.tsx
+msgid "routines…"
+msgstr "routines…"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Run"
+msgstr "Run"
+
+#: src/pages/plans/EpicDetail.tsx
+msgid "Run anyway"
+msgstr "Run anyway"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "Run ended with work left"
+msgstr "Run ended with work left"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "Run failed"
+msgstr "Run failed"
+
+#: src/pages/Routines.tsx
+msgid "Run history"
+msgstr "Run history"
+
+#: src/pages/Routines.tsx
+msgid "run now"
+msgstr "run now"
+
+#: src/pages/Routines.tsx
+msgid "Run now"
+msgstr "Run now"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "Run phase"
+msgstr "Run phase"
+
+#: src/pages/Routines.tsx
+msgid "run started"
+msgstr "run started"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "Run stopped: blocked"
+msgstr "Run stopped: blocked"
+
+#: src/pages/plans/CheckTestFirstButton.tsx
+msgid "run the test-first check on this phase's run branch now — no executor runs"
+msgstr "run the test-first check on this phase's run branch now — no executor runs"
+
+#: src/pages/plans/EpicDetail.tsx
+msgid "run this phase again even though nothing has changed since it blocked"
+msgstr "run this phase again even though nothing has changed since it blocked"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+#: src/pages/plans/PhaseLedger.tsx
+msgid "run this phase headlessly in an isolated worktree"
+msgstr "run this phase headlessly in an isolated worktree"
+
+#: src/pages/Routines.tsx
+msgid "run_one (one catch-up)"
+msgstr "run_one (one catch-up)"
+
+#: src/pages/plans/phaseChips.tsx
+#: src/pages/plans/phaseLedgerModel.ts
+#: src/pages/plans/phaseStateCopy.ts
+#: src/pages/plans/planModel.ts
+msgid "running"
+msgstr "running"
+
+#: src/pages/Board.tsx
+#: src/pages/plans/runsModel.ts
+msgid "Running"
+msgstr "Running"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "running · {elapsed}"
+msgstr "running · {elapsed}"
+
+#: src/pages/planning/RunningPlanPanel.tsx
+msgid "running plan"
+msgstr "running plan"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "Running plan"
+msgstr "Running plan"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "runs"
+msgstr "runs"
+
+#: src/pages/Routines.tsx
+msgid "runs…"
+msgstr "runs…"
+
+#: src/pages/plans/planDetailShell.tsx
+#: src/pages/Routines.tsx
+msgid "Save"
+msgstr "Save"
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "Save the result"
+msgstr "Save the result"
+
+#: src/pages/plans/planDetailShell.tsx
+msgid "saved"
+msgstr "saved"
+
+#: src/pages/plans/planDetailShell.tsx
+msgid "saved · backup written"
+msgstr "saved · backup written"
+
+#: src/pages/plans/planDetailShell.tsx
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "saving…"
+msgstr "saving…"
+
+#: src/pages/Routines.tsx
+msgid "Saving…"
+msgstr "Saving…"
+
+#: src/pages/plans/graderInputs.ts
+msgid "saw: round-2 brief"
+msgstr "saw: round-2 brief"
+
+#: src/pages/plans/graderInputs.ts
+msgid "saw: the document without {what}"
+msgstr "saw: the document without {what}"
+
+#: src/pages/plans/graderInputs.ts
+msgid "saw: the whole document"
+msgstr "saw: the whole document"
+
+#: src/pages/Routines.tsx
+msgid "schedule"
+msgstr "schedule"
+
+#: src/pages/Routines.tsx
+msgid "Scheduled automation — cron / webhook / manual, with typed steps and run history."
+msgstr "Scheduled automation — cron / webhook / manual, with typed steps and run history."
+
+#: src/pages/Routines.tsx
+msgid "scope"
+msgstr "scope"
+
+#: src/pages/Routines.tsx
+msgid "Scope"
+msgstr "Scope"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "scored against the {forecastKind}"
+msgstr "scored against the {forecastKind}"
+
+#: src/pages/Playbooks.tsx
+msgid "select a playbook"
+msgstr "select a playbook"
+
+#: src/pages/Plans.tsx
+msgid "select an epic"
+msgstr "select an epic"
+
+#: src/pages/Playbooks.tsx
+msgid "Selectable execution recipes. A task picks one on the board; the dispatcher runs its stages sequentially in one worktree. <0/> Built-ins are read-only — duplicate one to edit its prompts."
+msgstr "Selectable execution recipes. A task picks one on the board; the dispatcher runs its stages sequentially in one worktree. <0/> Built-ins are read-only — duplicate one to edit its prompts."
+
+#: src/pages/planning/QuestionCard.tsx
+msgid "sending…"
+msgstr "sending…"
+
+#. placeholder {0}: terms.change
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Sends the phase back to its agent with the failed checks; its push updates the same {0}."
+msgstr "Sends the phase back to its agent with the failed checks; its push updates the same {0}."
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "Sends this phase back for another attempt — untick what slipped through and say why."
+msgstr "Sends this phase back for another attempt — untick what slipped through and say why."
+
+#: src/pages/plans/PlanRunControls.tsx
+#: src/pages/plans/runsModel.ts
+msgid "session"
+msgstr "session"
+
+#: src/pages/plans/PlanSessions.tsx
+msgid "sessions"
+msgstr "sessions"
+
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "settle this phase without doing it — the plan goes on; reopen undoes it"
+msgstr "settle this phase without doing it — the plan goes on; reopen undoes it"
+
+#: src/pages/Routines.tsx
+msgid "shell command (e.g. swarmery api POST /api/… --data @body.json)"
+msgstr "shell command (e.g. swarmery api POST /api/… --data @body.json)"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "show {id}"
+msgstr "show {id}"
+
+#: src/pages/planning/HistoryDrawer.tsx
+msgid "Show AI Reasoning"
+msgstr "Show AI Reasoning"
+
+#: src/pages/plans/WorkaroundHits.tsx
+msgid "Show all {allCount}"
+msgstr "Show all {allCount}"
+
+#: src/pages/plans/WorkaroundHits.tsx
+msgid "Show fewer"
+msgstr "Show fewer"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "show less"
+msgstr "show less"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "show more"
+msgstr "show more"
+
+#: src/pages/plans/ForecastStory.tsx
+msgid "show the score breakdown"
+msgstr "show the score breakdown"
+
+#: src/pages/plans/PlanSessions.tsx
+msgid "showing every session of the plan — click to narrow to this phase"
+msgstr "showing every session of the plan — click to narrow to this phase"
+
+#: src/pages/plans/PlanSessions.tsx
+msgid "showing this phase only — click for every session of the plan"
+msgstr "showing this phase only — click for every session of the plan"
+
+#: src/pages/plans/StalledBadge.tsx
+msgid "silent"
+msgstr "silent"
+
+#. placeholder {0}: fmtAgo(blocker.since)
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "since {0}"
+msgstr "since {0}"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "size"
+msgstr "size"
+
+#: src/pages/Routines.tsx
+msgid "skip (drop missed)"
+msgstr "skip (drop missed)"
+
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "Skip phase"
+msgstr "Skip phase"
+
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "skip the phase"
+msgstr "skip the phase"
+
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "Skip the phase"
+msgstr "Skip the phase"
+
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "Skip them too"
+msgstr "Skip them too"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "skipped"
+msgstr "skipped"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Skipped — the plan goes on without it"
+msgstr "Skipped — the plan goes on without it"
+
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "skipping…"
+msgstr "skipping…"
+
+#: src/pages/PlanningMode.tsx
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "sonnet 5 — faster, cheaper"
+msgstr "sonnet 5 — faster, cheaper"
+
+#: src/pages/Playbooks.tsx
+msgid "spawns run with --permission-mode {permissionMode}"
+msgstr "spawns run with --permission-mode {permissionMode}"
+
+#: src/pages/plans/plansTarget.ts
+msgid "Spec"
+msgstr "Spec"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "spec {specCovered}/{specTotal}"
+msgstr "spec {specCovered}/{specTotal}"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "spec coverage — criteria covered by at least one phase"
+msgstr "spec coverage — criteria covered by at least one phase"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "spec…"
+msgstr "spec…"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+#: src/pages/plans/PlanBar.tsx
+msgid "spent"
+msgstr "spent"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Split them off into a new phase"
+msgstr "Split them off into a new phase"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "stage"
+msgstr "stage"
+
+#: src/pages/Playbooks.tsx
+msgid "stage chain"
+msgstr "stage chain"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "staged"
+msgstr "staged"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "staged — awaiting your decision"
+msgstr "staged — awaiting your decision"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "staged {stagedAt}"
+msgstr "staged {stagedAt}"
+
+#: src/pages/PlanningMode.tsx
+msgid "staging the revision failed"
+msgstr "staging the revision failed"
+
+#: src/pages/PlanningMode.tsx
+msgid "Staging the revision failed"
+msgstr "Staging the revision failed"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "stale"
+msgstr "stale"
+
+#: src/pages/plans/StalledBadge.tsx
+msgid "stalled: {stage} — {reason} {minutes} min"
+msgstr "stalled: {stage} — {reason} {minutes} min"
+
+#: src/pages/PlanningMode.tsx
+msgid "Start again"
+msgstr "Start again"
+
+#: src/pages/PlanningMode.tsx
+msgid "Start another plan"
+msgstr "Start another plan"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "start every phase as its own run, chain dependents as they finish, open a PR per phase — works across repositories"
+msgstr "start every phase as its own run, chain dependents as they finish, open a PR per phase — works across repositories"
+
+#: src/pages/PlanningMode.tsx
+msgid "Start planning"
+msgstr "Start planning"
+
+#: src/pages/planning/ReviseModal.tsx
+msgid "Start revision"
+msgstr "Start revision"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "started"
+msgstr "started"
+
+#: src/pages/PlanningMode.tsx
+msgid "started {startedAgo}"
+msgstr "started {startedAgo}"
+
+#. placeholder {0}: group.reason
+#: src/pages/plans/PlanSessions.tsx
+msgid "started because: {0}"
+msgstr "started because: {0}"
+
+#: src/pages/planning/ReviseModal.tsx
+#: src/pages/PlanningMode.tsx
+msgid "starting…"
+msgstr "starting…"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Starts a new run to fix what the last one left failing."
+msgstr "Starts a new run to fix what the last one left failing."
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Starts the agent on this phase."
+msgstr "Starts the agent on this phase."
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "starts when {deps} lands"
+msgstr "starts when {deps} lands"
+
+#: src/pages/plans/ReviewStateLedger.tsx
+msgid "State"
+msgstr "State"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "state failed to load"
+msgstr "state failed to load"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "state…"
+msgstr "state…"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "status"
+msgstr "status"
+
+#: src/pages/plans/LandingStatus.tsx
+#: src/pages/plans/phaseStateCopy.ts
+msgid "status not read yet"
+msgstr "status not read yet"
+
+#: src/pages/Routines.tsx
+msgid "step name"
+msgstr "step name"
+
+#: src/pages/Routines.tsx
+msgid "Steps"
+msgstr "Steps"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "stop"
+msgstr "stop"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "stop phase"
+msgstr "stop phase"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "stop this phase's run"
+msgstr "stop this phase's run"
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "stop: {trigger}"
+msgstr "stop: {trigger}"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "Stopped"
+msgstr "Stopped"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "Stopped by the guard"
+msgstr "Stopped by the guard"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "stops new runs from starting; the run in flight keeps going"
+msgstr "stops new runs from starting; the run in flight keeps going"
+
+#: src/pages/plans/PhasePanel.tsx
+msgid "Story"
+msgstr "Story"
+
+#: src/pages/plans/OrphanBranches.tsx
+msgid "Stranded run branches"
+msgstr "Stranded run branches"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "subagent-driven"
+msgstr "subagent-driven"
+
+#: src/pages/planning/QuestionCard.tsx
+msgid "Submit answer"
+msgstr "Submit answer"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "suite"
+msgstr "suite"
+
+#: src/pages/plans/plansTarget.ts
+msgid "Summary"
+msgstr "Summary"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "summary…"
+msgstr "summary…"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "superseded"
+msgstr "superseded"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "surprise {index} · {top}"
+msgstr "surprise {index} · {top}"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "surprise vector"
+msgstr "surprise vector"
+
+#: src/pages/Routines.tsx
+msgid "system · routine"
+msgstr "system · routine"
+
+#: src/pages/Routines.tsx
+msgid "task prompt (board card body)"
+msgstr "task prompt (board card body)"
+
+#: src/pages/Routines.tsx
+msgid "task title"
+msgstr "task title"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "TDD check"
+msgstr "TDD check"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "tech-lead (default)"
+msgstr "tech-lead (default)"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "test caught"
+msgstr "test caught"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "test files changed after the first commit"
+msgstr "test files changed after the first commit"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "test-first confirmed — the tests were written first, failed, and pass now"
+msgstr "test-first confirmed — the tests were written first, failed, and pass now"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+#: src/pages/plans/phaseStateCopy.ts
+msgid "test-writer"
+msgstr "test-writer"
+
+#: src/pages/plans/SpecTraceChip.tsx
+msgid "tests from phase {phase} are tagged but not proven test-first: {list}"
+msgstr "tests from phase {phase} are tagged but not proven test-first: {list}"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "text"
+msgstr "text"
+
+#. placeholder {0}: terms.change
+#: src/pages/plans/phaseStateCopy.ts
+msgid "The {0} was closed without merging"
+msgstr "The {0} was closed without merging"
+
+#: src/pages/plans/StalledBadge.tsx
+msgid "The {stage} of this phase has stopped working. Notification only — nothing was restarted."
+msgstr "The {stage} of this phase has stopped working. Notification only — nothing was restarted."
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "The agent is not given your credentials — you do these steps yourself, and the next run learns the result."
+msgstr "The agent is not given your credentials — you do these steps yourself, and the next run learns the result."
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "The agent is running"
+msgstr "The agent is running"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "the agent is still working"
+msgstr "the agent is still working"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "the agent is working — open its live run"
+msgstr "the agent is working — open its live run"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "The agent is working."
+msgstr "The agent is working."
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "The agent lacks access"
+msgstr "The agent lacks access"
+
+#: src/pages/plans/WorkaroundHits.tsx
+msgid "The agent's own words where it went around something. Read these first; each is a place to check, not a verdict."
+msgstr "The agent's own words where it went around something. Read these first; each is a place to check, not a verdict."
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "The branch goes to the remote unchanged, and its change request opens with it."
+msgstr "The branch goes to the remote unchanged, and its change request opens with it."
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "The branch stays as it is; only its change request opens."
+msgstr "The branch stays as it is; only its change request opens."
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "the Completion Report carries no “Where reality diverged” paragraph"
+msgstr "the Completion Report carries no “Where reality diverged” paragraph"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "the controller implements the phases itself, no dispatch"
+msgstr "the controller implements the phases itself, no dispatch"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "the criteria the agent cannot close become [MANUAL] — you close them by hand; the rest of the work lands as usual"
+msgstr "the criteria the agent cannot close become [MANUAL] — you close them by hand; the rest of the work lands as usual"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "The diff was not measured, so we can't say which areas it touched."
+msgstr "The diff was not measured, so we can't say which areas it touched."
+
+#: src/pages/plans/phaseChips.tsx
+msgid "the executor is actively editing this phase doc"
+msgstr "the executor is actively editing this phase doc"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "the executor stopped on purpose and wrote why in the Completion Report — a retry of the same doc stops again; fix what it names in the doc and the retry comes back"
+msgstr "the executor stopped on purpose and wrote why in the Completion Report — a retry of the same doc stops again; fix what it names in the doc and the retry comes back"
+
+#: src/pages/plans/graderInputs.ts
+msgid "the executor's report"
+msgstr "the executor's report"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "the first commit was not tests only"
+msgstr "the first commit was not tests only"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "The forecast named no size, duration or outcome."
+msgstr "The forecast named no size, duration or outcome."
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "the guard stop waits on your answer"
+msgstr "the guard stop waits on your answer"
+
+#: src/pages/plans/runsModel.ts
+msgid "The last run did not finish the phase"
+msgstr "The last run did not finish the phase"
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "The last run failed."
+msgstr "The last run failed."
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "The last run finished the work."
+msgstr "The last run finished the work."
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "The last run finished without ticking a single criterion."
+msgstr "The last run finished without ticking a single criterion."
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "the last run is still settling"
+msgstr "the last run is still settling"
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "The last run ticked some criteria but did not finish the phase."
+msgstr "The last run ticked some criteria but did not finish the phase."
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "the last run used {runModel} (from its session)"
+msgstr "the last run used {runModel} (from its session)"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "the live file changed since this revision was staged — reload before applying"
+msgstr "the live file changed since this revision was staged — reload before applying"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "the model every Run phase / Retry run on this plan starts with. Leave it on the default to let each phase doc's own **Model:** line decide (and the daemon's knob where a doc declares none); choosing one here overrides every doc on the plan. The whole-plan run is not affected."
+msgstr "the model every Run phase / Retry run on this plan starts with. Leave it on the default to let each phase doc's own **Model:** line decide (and the daemon's knob where a doc declares none); choosing one here overrides every doc on the plan. The whole-plan run is not affected."
+
+#: src/pages/PlanningMode.tsx
+msgid "the model that runs the planning interview and writes the plan"
+msgstr "the model that runs the planning interview and writes the plan"
+
+#: src/pages/Routines.tsx
+msgid "The name, schedule, and steps you've entered will be lost."
+msgstr "The name, schedule, and steps you've entered will be lost."
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "The note you typed will be lost."
+msgstr "The note you typed will be lost."
+
+#: src/pages/planning/QuestionCard.tsx
+msgid "the option the planner would pick itself"
+msgstr "the option the planner would pick itself"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "the phase doc asks for {docModel} — this run will use it"
+msgstr "the phase doc asks for {docModel} — this run will use it"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "the phase doc asks for {docModel}, but the picker above is set to {picked} and overrides it for this run"
+msgstr "the phase doc asks for {docModel}, but the picker above is set to {picked} and overrides it for this run"
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "the phase doc declares **Model:** {docModel}, which is not a model this daemon knows (opus, sonnet, fable) — a run will be refused until the line is fixed"
+msgstr "the phase doc declares **Model:** {docModel}, which is not a model this daemon knows (opus, sonnet, fable) — a run will be refused until the line is fixed"
+
+#: src/pages/plans/GuardBadge.tsx
+msgid "the phase doc lent into the worktree was edited outside its checkboxes, Status, Forecast and Completion Report"
+msgstr "the phase doc lent into the worktree was edited outside its checkboxes, Status, Forecast and Completion Report"
+
+#: src/pages/plans/GuardBadge.tsx
+msgid "the phase guard refused these calls — see .swarmery/guard.log"
+msgstr "the phase guard refused these calls — see .swarmery/guard.log"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "the phase is held until it can: nothing confirms the tests came first. Fix what stopped the check, then re-run the check from the open test-first decision"
+msgstr "the phase is held until it can: nothing confirms the tests came first. Fix what stopped the check, then re-run the check from the open test-first decision"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "The phase is held until the operator decides: repeat the review, or accept it as is. The daemon runs at most {max} review rounds on its own."
+msgstr "The phase is held until the operator decides: repeat the review, or accept it as is. The daemon runs at most {max} review rounds on its own."
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "The phase is running — mark this step once its run has finished."
+msgstr "The phase is running — mark this step once its run has finished."
+
+#: src/pages/plans/LandFailure.tsx
+msgid "The phase is still running — land it once the run has finished."
+msgstr "The phase is still running — land it once the run has finished."
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "the phase waits on your answer"
+msgstr "the phase waits on your answer"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "the phases' quality levels, as their last runs resolved them"
+msgstr "the phases' quality levels, as their last runs resolved them"
+
+#: src/pages/PlanningMode.tsx
+msgid "the plan"
+msgstr "the plan"
+
+#: src/pages/PlanningMode.tsx
+msgid "the plan directory is being picked up by the workspace scan…"
+msgstr "the plan directory is being picked up by the workspace scan…"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "The plan review could not check the code. An id without a cited report reads \"not verified\" — nobody could check it, which is not the same as nobody did it."
+msgstr "The plan review could not check the code. An id without a cited report reads \"not verified\" — nobody could check it, which is not the same as nobody did it."
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "the plan run is on it · {done} of {total} criteria"
+msgstr "the plan run is on it · {done} of {total} criteria"
+
+#: src/pages/planning/RunningPlanPanel.tsx
+msgid "The plan takes shape here as you answer — each reply rebuilds it."
+msgstr "The plan takes shape here as you answer — each reply rebuilds it."
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "the plan's README: goal, phases, decisions"
+msgstr "the plan's README: goal, phases, decisions"
+
+#: src/pages/planning/QuestionCard.tsx
+msgid "the planner is asking"
+msgstr "the planner is asking"
+
+#: src/pages/PlanningMode.tsx
+msgid "The planner run ended without a reply. Adjust the idea below (it is prefilled) and start again — a new run supersedes this one."
+msgstr "The planner run ended without a reply. Adjust the idea below (it is prefilled) and start again — a new run supersedes this one."
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "The planner was {percent} % sure"
+msgstr "The planner was {percent} % sure"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "the README holds the phase table: reorder, rename by hand"
+msgstr "the README holds the phase table: reorder, rename by hand"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "the review says the phase doc itself is wrong — revise the plan, a rerun cannot fix it"
+msgstr "the review says the phase doc itself is wrong — revise the plan, a rerun cannot fix it"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "the review waits on you · {id}"
+msgstr "the review waits on you · {id}"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "the reviewer wrote no readable kind: review block — its own words are in the doc"
+msgstr "the reviewer wrote no readable kind: review block — its own words are in the doc"
+
+#: src/pages/plans/LandFailure.tsx
+msgid "The run branch {branch} no longer exists, so there is nothing to push — the phase is counted as landed (its work reached the base another way)."
+msgstr "The run branch {branch} no longer exists, so there is nothing to push — the phase is counted as landed (its work reached the base another way)."
+
+#: src/pages/plans/LandFailure.tsx
+msgid "The run branch {branch} no longer exists, so there is nothing to push. The phase is not finished, so it is not counted as landed — run it again for a new branch."
+msgstr "The run branch {branch} no longer exists, so there is nothing to push. The phase is not finished, so it is not counted as landed — run it again for a new branch."
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "The run branch has unlanded changes"
+msgstr "The run branch has unlanded changes"
+
+#: src/pages/plans/GuardBadge.tsx
+msgid "the run changed protected paths: {changedList}"
+msgstr "the run changed protected paths: {changedList}"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "the run ended its turn with criteria unticked and was resumed {resumed}× — {tip}"
+msgstr "the run ended its turn with criteria unticked and was resumed {resumed}× — {tip}"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "the run executes core's <0>run-plan</0> skill headlessly in an isolated worktree: it commits per phase but never pushes, and stops with PLAN BLOCKED if a phase needs a human."
+msgstr "the run executes core's <0>run-plan</0> skill headlessly in an isolated worktree: it commits per phase but never pushes, and stops with PLAN BLOCKED if a phase needs a human."
+
+#: src/pages/plans/phaseChips.tsx
+msgid "the run failed — click for why"
+msgstr "the run failed — click for why"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "the run finished but ticked no acceptance criteria — click for why"
+msgstr "the run finished but ticked no acceptance criteria — click for why"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "the run ticked every acceptance criterion"
+msgstr "the run ticked every acceptance criterion"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "the run ticked every criterion ({total}/{total}); the doc has since changed to {done}/{total}"
+msgstr "the run ticked every criterion ({total}/{total}); the doc has since changed to {done}/{total}"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "the run ticked some criteria but did not finish the phase — click for why"
+msgstr "the run ticked some criteria but did not finish the phase — click for why"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "the run’s diff was not measured"
+msgstr "the run’s diff was not measured"
+
+#: src/pages/plans/LandCriterionAction.tsx
+msgid "the run's diff, verdict and landing controls"
+msgstr "the run's diff, verdict and landing controls"
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "The stop was already answered elsewhere — the phase state has been re-read."
+msgstr "The stop was already answered elsewhere — the phase state has been re-read."
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "the test-first check could not run"
+msgstr "the test-first check could not run"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "the test-first check did not pass"
+msgstr "the test-first check did not pass"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "the tests already passed at the first commit"
+msgstr "the tests already passed at the first commit"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "the tests can pass without proving anything"
+msgstr "the tests can pass without proving anything"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "the tests still fail at the last commit"
+msgstr "the tests still fail at the last commit"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "the verification never landed"
+msgstr "the verification never landed"
+
+#: src/pages/plans/VerifyVerdictChip.tsx
+msgid "the verifier could not conclude (env or timeout) — this is not a failing grade"
+msgstr "the verifier could not conclude (env or timeout) — this is not a failing grade"
+
+#: src/pages/plans/VerifyVerdictChip.tsx
+msgid "the verifier could not conclude; accepted without a verdict on {date} — {reason}"
+msgstr "the verifier could not conclude; accepted without a verdict on {date} — {reason}"
+
+#: src/pages/plans/PlanRunControls.tsx
+msgid "the whole plan is running{agentPart} (mode: {mode})"
+msgstr "the whole plan is running{agentPart} (mode: {mode})"
+
+#: src/pages/PlanningMode.tsx
+msgid "the wizard finished; its staged diff is being picked up by the daemon…"
+msgstr "the wizard finished; its staged diff is being picked up by the daemon…"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "the work is confirmed; the phase doc's Completion Report is empty"
+msgstr "the work is confirmed; the phase doc's Completion Report is empty"
+
+#: src/pages/plans/OrphanBranches.tsx
+msgid "These branches hold commits under a phase id no plan row has any more. Land the work you want; delete the rest."
+msgstr "These branches hold commits under a phase id no plan row has any more. Land the work you want; delete the rest."
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "this doc was changed by an applied revision {revisedAgo} — <0>see Revisions</0>"
+msgstr "this doc was changed by an applied revision {revisedAgo} — <0>see Revisions</0>"
+
+#: src/pages/Playbooks.tsx
+msgid "this is a project playbook — edit its file directly; it overrides the built-in of the same name"
+msgstr "this is a project playbook — edit its file directly; it overrides the built-in of the same name"
+
+#: src/pages/plans/TerminalBadge.tsx
+msgid "this phase"
+msgstr "this phase"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "this phase asked for the test-first check, but the project declares no test suites (`tdd.suites` in .claude/project.json) — nothing was checked, and nothing is held"
+msgstr "this phase asked for the test-first check, but the project declares no test suites (`tdd.suites` in .claude/project.json) — nothing was checked, and nothing is held"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "this phase declares no ## Forecast, so its run has nothing to be scored against"
+msgstr "this phase declares no ## Forecast, so its run has nothing to be scored against"
+
+#: src/pages/plans/LandFailure.tsx
+msgid "This phase has no run branch yet — run it first; there is nothing to push."
+msgstr "This phase has no run branch yet — run it first; there is nothing to push."
+
+#: src/pages/plans/PlanSessions.tsx
+msgid "this phase has no sessions of its own — showing the whole plan; click to narrow anyway"
+msgstr "this phase has no sessions of its own — showing the whole plan; click to narrow anyway"
+
+#: src/pages/plans/LandCriterionAction.tsx
+msgid "This phase was not run by the daemon — there is no branch to land. Tick the criterion by hand after the merge."
+msgstr "This phase was not run by the daemon — there is no branch to land. Tick the criterion by hand after the merge."
+
+#: src/pages/plans/TerminalBadge.tsx
+msgid "this plan"
+msgstr "this plan"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "This plan declares no decisions and no spec criteria in the machine shape — there is nothing to trace to evidence."
+msgstr "This plan declares no decisions and no spec criteria in the machine shape — there is nothing to trace to evidence."
+
+#: src/pages/plans/LandFailure.tsx
+msgid "This project sets vcs.forkRemote, and landing through a fork is not supported yet — remove it to land to origin, or push and open the {change} by hand."
+msgstr "This project sets vcs.forkRemote, and landing through a fork is not supported yet — remove it to land to origin, or push and open the {change} by hand."
+
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "this run changed model mid-flight: {trail}"
+msgstr "this run changed model mid-flight: {trail}"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "those criteria move into a new phase at the end of the plan; this phase goes on without them"
+msgstr "those criteria move into a new phase at the end of the plan; this phase goes on without them"
+
+#: src/pages/plans/OrphanBranches.tsx
+msgid "throw this work away"
+msgstr "throw this work away"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+#: src/pages/plans/PhaseLedger.tsx
+#: src/pages/plans/phaseStateCopy.ts
+msgid "tick criteria"
+msgstr "tick criteria"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "tick criteria →"
+msgstr "tick criteria →"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "tick this criterion in the doc"
+msgstr "tick this criterion in the doc"
+
+#: src/pages/Routines.tsx
+msgid "Timeout (s)"
+msgstr "Timeout (s)"
+
+#: src/pages/PlanningMode.tsx
+msgid "Transform your idea into a plan"
+msgstr "Transform your idea into a plan"
+
+#: src/pages/Routines.tsx
+msgid "trigger"
+msgstr "trigger"
+
+#. placeholder {0}: h.turnSeq
+#: src/pages/plans/WorkaroundHits.tsx
+msgid "turn {0}"
+msgstr "turn {0}"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Turn the test-first check off for this phase"
+msgstr "Turn the test-first check off for this phase"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "un-tick this criterion in the doc"
+msgstr "un-tick this criterion in the doc"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "Unarchive"
+msgstr "Unarchive"
+
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "uncovered"
+msgstr "uncovered"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "under 30 min"
+msgstr "under 30 min"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "unexpected"
+msgstr "unexpected"
+
+#: src/pages/Board.tsx
+#: src/pages/PlanningMode.tsx
+#: src/pages/Plans.tsx
+#: src/pages/Playbooks.tsx
+msgid "unknown project — pick one from the switcher"
+msgstr "unknown project — pick one from the switcher"
+
+#: src/pages/plans/ReviewFindings.tsx
+msgid "unparsable"
+msgstr "unparsable"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "unreported"
+msgstr "unreported"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "unverified"
+msgstr "unverified"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "updated {ago} ago"
+msgstr "updated {ago} ago"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "verification could not conclude"
+msgstr "verification could not conclude"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Verification failed"
+msgstr "Verification failed"
+
+#: src/pages/plans/SpecTraceChip.tsx
+#: src/pages/plans/VerifyVerdictChip.tsx
+msgid "verified"
+msgstr "verified"
+
+#: src/pages/plans/PhaseReopens.tsx
+#: src/pages/plans/StalledBadge.tsx
+msgid "verifier"
+msgstr "verifier"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "Verify"
+msgstr "Verify"
+
+#: src/pages/plans/VerifyVerdictChip.tsx
+msgid "verify accepted"
+msgstr "verify accepted"
+
+#: src/pages/plans/useReverify.ts
+msgid "Verify again"
+msgstr "Verify again"
+
+#: src/pages/plans/phaseStateCopy.ts
+#: src/pages/plans/VerifyVerdictChip.tsx
+msgid "verify failed"
+msgstr "verify failed"
+
+#: src/pages/plans/VerifyVerdictChip.tsx
+msgid "verify inconclusive"
+msgstr "verify inconclusive"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "verifying"
+msgstr "verifying"
+
+#: src/pages/plans/useReverify.ts
+msgid "verifying…"
+msgstr "verifying…"
+
+#: src/pages/plans/PhaseNextAction.tsx
+#: src/pages/plans/phaseStateCopy.ts
+msgid "waiting"
+msgstr "waiting"
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "Waiting for the merge"
+msgstr "Waiting for the merge"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "Waiting for your check"
+msgstr "Waiting for your check"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "Waiting for your decision"
+msgstr "Waiting for your decision"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Waiting on other phases"
+msgstr "Waiting on other phases"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Waiting on phase {list}"
+msgstr "Waiting on phase {list}"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+msgid "waiting on phase {waitingOn}"
+msgstr "waiting on phase {waitingOn}"
+
+#: src/pages/plans/phaseStateCopy.ts
+msgid "Waiting…"
+msgstr "Waiting…"
+
+#: src/pages/plans/DepsList.tsx
+msgid "waits on"
+msgstr "waits on"
+
+#. placeholder {0}: String(first.seq)
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "waits on #{0}"
+msgstr "waits on #{0}"
+
+#: src/pages/plans/phaseLedgerModel.ts
+msgid "waits on decision {held}"
+msgstr "waits on decision {held}"
+
+#: src/pages/plans/PhaseCard.tsx
+msgid "waits on decision {id}"
+msgstr "waits on decision {id}"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "waits on other phases"
+msgstr "waits on other phases"
+
+#: src/pages/Routines.tsx
+msgid "webhook"
+msgstr "webhook"
+
+#: src/pages/Routines.tsx
+msgid "Webhook token (shown once — copy it now)"
+msgstr "Webhook token (shown once — copy it now)"
+
+#: src/pages/Routines.tsx
+msgid "webhook trigger enabled"
+msgstr "webhook trigger enabled"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "what a phase run started now uses"
+msgstr "what a phase run started now uses"
+
+#: src/pages/plans/ForecastStory.tsx
+msgid "what next"
+msgstr "what next"
+
+#: src/pages/planning/ReviseModal.tsx
+msgid "what should change, and why"
+msgstr "what should change, and why"
+
+#: src/pages/plans/PhaseReopens.tsx
+msgid "what slipped through"
+msgstr "what slipped through"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "What the agent did"
+msgstr "What the agent did"
+
+#: src/pages/plans/TddVerdict.tsx
+msgid "what to do:"
+msgstr "what to do:"
+
+#: src/pages/plans/PhaseDetailPanel.tsx
+#: src/pages/plans/PlanDetailPanel.tsx
+msgid "what was done"
+msgstr "what was done"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "what was done — the executor's Completion Report and execution record"
+msgstr "what was done — the executor's Completion Report and execution record"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "what was shipped — per-phase executed work"
+msgstr "what was shipped — per-phase executed work"
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "What you saw"
+msgstr "What you saw"
+
+#: src/pages/plans/phaseChips.tsx
+msgid "when this phase doc was last edited — no run is attached to it"
+msgstr "when this phase doc was last edited — no run is attached to it"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "where reality diverged"
+msgstr "where reality diverged"
+
+#: src/pages/plans/ForecastStory.tsx
+msgid "why"
+msgstr "why"
+
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "why it is needed after all (required)"
+msgstr "why it is needed after all (required)"
+
+#: src/pages/plans/PhaseStateBlock.tsx
+msgid "Why it is stuck"
+msgstr "Why it is stuck"
+
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "why the phase is reopened"
+msgstr "why the phase is reopened"
+
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "why the phase is skipped"
+msgstr "why the phase is skipped"
+
+#: src/pages/plans/SkipPhaseButton.tsx
+msgid "why the plan no longer needs it (required)"
+msgstr "why the plan no longer needs it (required)"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "Why this proposal does not fit…"
+msgstr "Why this proposal does not fit…"
+
+#: src/pages/plans/DecisionTable.tsx
+msgid "why: {why}"
+msgstr "why: {why}"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "with only part of the work done"
+msgstr "with only part of the work done"
+
+#: src/pages/plans/forecastStoryModel.ts
+msgid "with the work done"
+msgstr "with the work done"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "working ↗"
+msgstr "working ↗"
+
+#: src/pages/plans/PhaseNextAction.tsx
+msgid "working…"
+msgstr "working…"
+
+#: src/pages/Board.tsx
+#: src/pages/Plans.tsx
+#: src/pages/Playbooks.tsx
+msgid "workspace…"
+msgstr "workspace…"
+
+#: src/pages/plans/PlanHeader.tsx
+msgid "worktree per phase"
+msgstr "worktree per phase"
+
+#: src/pages/plans/usePhaseDecisionAnswer.ts
+msgid "write it in the field below; the agent gets your words"
+msgstr "write it in the field below; the agent gets your words"
+
+#: src/pages/plans/PhaseLedger.tsx
+msgid "write report"
+msgstr "write report"
+
+#: src/pages/planning/RevisionReview.tsx
+msgid "write the staged changes into the plan docs"
+msgstr "write the staged changes into the plan docs"
+
+#: src/pages/plans/RestoreAccessPanel.tsx
+msgid "Write what you saw before saving."
+msgstr "Write what you saw before saving."
+
+#: src/pages/PlanningMode.tsx
+msgid "Writing the plan"
+msgstr "Writing the plan"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "written"
+msgstr "written"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "written into a doc that already reported the work done — not a prediction, so calibration skips it"
+msgstr "written into a doc that already reported the work done — not a prediction, so calibration skips it"
+
+#: src/pages/plans/ForecastVsActual.tsx
+msgid "written to the doc after the run had already changed another file — not a prediction, so calibration skips it"
+msgstr "written to the doc after the run had already changed another file — not a prediction, so calibration skips it"
+
+#: src/pages/PlanningMode.tsx
+#: src/pages/plans/PhaseRunPickers.tsx
+msgid "xhigh — deepest, slowest"
+msgstr "xhigh — deepest, slowest"
+
+#: src/pages/Board.tsx
+msgid "Yes, archive {amnestyMatched}"
+msgstr "Yes, archive {amnestyMatched}"
+
+#: src/pages/planning/RunningPlanPanel.tsx
+msgid "Yes, write the plan"
+msgstr "Yes, write the plan"
+
+#: src/pages/plans/usePhaseDecisionAnswer.ts
+msgid "your answer, in your own words (required)"
+msgstr "your answer, in your own words (required)"
+
+#: src/pages/PlanningMode.tsx
+msgid "Your last reply did not reach the planner: {lastError}. The question below is the same one — answering it again is the retry."
+msgstr "Your last reply did not reach the planner: {lastError}. The question below is the same one — answering it again is the retry."
+
+#: src/pages/planning/HistoryDrawer.tsx
+msgid "Your refinement"
+msgstr "Your refinement"
+
+#: src/pages/planning/HistoryDrawer.tsx
+msgid "Your response"
+msgstr "Your response"

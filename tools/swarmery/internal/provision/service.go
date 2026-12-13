@@ -122,10 +122,19 @@ func (s *Service) run(ctx context.Context, jobID int64, projectPath, pack string
 	// it). A bare "" runs against the default ~/.claude, so a project bound to
 	// another account would have its marketplace index refreshed and its pack
 	// installed in a config dir the generate step never reads.
+	//
+	// The index refresh is best-effort. `plugin marketplace update` re-clones the
+	// whole marketplace repo (hundreds of MiB of site media) into a temp dir under
+	// a 120s git timeout, so on a slow link it fails while the existing clone is
+	// intact. The install below resolves against that existing index, and a pack
+	// truly missing from it still fails there — with the cause that matters.
 	s.set(jobID, "installing", "updating marketplace index", "", false)
 	if _, err := s.Runner.Claude(ctx, projectPath, "", "plugin", "marketplace", "update", "swarmery"); err != nil {
-		s.set(jobID, "failed", "", err.Error(), true)
-		return err
+		if ctx.Err() != nil {
+			s.set(jobID, "failed", "", err.Error(), true)
+			return err
+		}
+		log.Printf("provision: marketplace update for %s failed, continuing with the installed index: %v", projectPath, err)
 	}
 	s.set(jobID, "installing", "installing "+pack, "", false)
 	if err := s.install(ctx, projectPath, pack); err != nil {
@@ -165,7 +174,17 @@ func (s *Service) run(ctx context.Context, jobID int64, projectPath, pack string
 	// reasoning depth without anyone having chosen it.
 	genArgs := append([]string{"-p", "--model", DefaultModel, "--output-format", "text"},
 		claudeflags.EffortArgs(effortEnv, DefaultEffort)...)
+	//
+	// bypassPermissions is kept, deliberately: the generator runs a pack skill
+	// (architecture-map) whose Bash commands — git reads plus the pack's render
+	// script — and whose Skill-tool behaviour under dontAsk have not been
+	// enumerated or measured, and a list that missed one would deny it with exit 0.
+	// The target is dontAsk + Read/Grep/Glob/Skill + Edit under architecture-out/
+	// + the skill's exact commands, once one probe leg runs the real skill. Until
+	// then it carries the executor deny list (no remote writes, no PR/MR, no
+	// daemon API), which bypass honours.
 	genArgs = append(genArgs, claudeflags.PermissionModeArgs(permEnv)...)
+	genArgs = append(genArgs, claudeflags.AgentDenyArgs(0)...)
 	if _, err := s.Runner.Claude(gctx, projectPath, act.Prompt, genArgs...); err != nil {
 		s.set(jobID, "failed", "", err.Error(), true)
 		return err

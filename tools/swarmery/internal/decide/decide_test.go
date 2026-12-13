@@ -333,6 +333,7 @@ func TestD1_Branches(t *testing.T) {
 		{"active done trusts the checkboxes", ModeActive, Answer{Value: D1Done, Confidence: 0.95, Calibrated: true}, nil, Keep, 0, false},
 		{"active below threshold is the safe default", ModeActive, Answer{Value: D1Report, Confidence: 0.5, Calibrated: true}, nil, NotifyOperator, 1, true},
 		{"active uncalibrated is the safe default", ModeActive, Answer{Value: D1Report, Confidence: 0.99}, nil, NotifyOperator, 1, true},
+		{"active unsure question is not asked", ModeActive, Answer{Value: D1Question, Confidence: 0.5, Calibrated: true}, nil, NotifyOperator, 1, true},
 		{"active classifier error keeps the rules", ModeActive, Answer{}, errors.New("down"), Keep, 0, false},
 	}
 	for _, tc := range cases {
@@ -349,6 +350,11 @@ func TestD1_Branches(t *testing.T) {
 			if notified != tc.wantNotify {
 				t.Errorf("notified = %v", notified)
 			}
+			// Only a confident question is one the operator can answer; an
+			// unsure hand-over is not.
+			if wantAsked := tc.mode == ModeActive && tc.answer.Value == D1Question && tc.answer.Calibrated && tc.answer.Confidence >= 0.85; o.Asked != wantAsked {
+				t.Errorf("asked = %v, want %v", o.Asked, wantAsked)
+			}
 			rows := decisionRows(t, db)
 			if len(rows) != 1 || rows[0]["acted"] != tc.wantActed || rows[0]["subject"] != "phaserun:7" || rows[0]["mode"] != string(tc.mode) {
 				t.Errorf("rows = %v", rows)
@@ -362,7 +368,7 @@ func TestD1_NoCallOutsideTheAmbiguousBranch(t *testing.T) {
 	s := &stub{name: BackendLocal, a: Answer{Value: D1Blocked, Confidence: 1, Calibrated: true}}
 	active := &Engine{DB: db, Local: s, DefaultModes: map[string]Mode{"d1": ModeActive}}
 	for _, in := range []D1Input{
-		{StopReason: "", Done: 1, Total: 2},         // no stop_reason recorded
+		{StopReason: "", Done: 1, Total: 2},           // no stop_reason recorded
 		{StopReason: "max_tokens", Done: 1, Total: 2}, // not a plain end of turn
 		{StopReason: "end_turn", Done: 2, Total: 2},   // all ticked
 		{StopReason: "end_turn", Done: 0, Total: 0},   // nothing to measure
@@ -387,9 +393,9 @@ func TestD1_NoCallOutsideTheAmbiguousBranch(t *testing.T) {
 
 func TestD1_GroundTruthAfterContinuation(t *testing.T) {
 	cases := []struct {
-		end            string
-		before, after  int
-		want           string
+		end           string
+		before, after int
+		want          string
 	}{
 		{"blocked", 1, 1, D1Blocked},
 		{"done", 1, 2, D1Report},
@@ -418,11 +424,83 @@ func TestD1_GroundTruthAfterContinuation(t *testing.T) {
 	if stats[0].QuestionID != QD1 || stats[0].Calls != 1 || stats[0].WithTruth != 1 || stats[0].Agreement == nil || *stats[0].Agreement != 1 || stats[0].Histogram[9] != 1 {
 		t.Errorf("stats = %+v", stats[0])
 	}
-	if err := RecordGroundTruth(db, 999, "x", time.Now()); !errors.Is(err, sql.ErrNoRows) {
+	if err := RecordGroundTruth(db, 999, "x", TruthOperator, time.Now()); !errors.Is(err, sql.ErrNoRows) {
 		t.Errorf("unknown id: %v", err)
 	}
-	if err := RecordGroundTruth(db, 1, " ", time.Now()); err == nil {
+	if err := RecordGroundTruth(db, 1, " ", TruthOperator, time.Now()); err == nil {
 		t.Error("empty truth must be refused")
+	}
+}
+
+// truthSource reads decision id's ground truth and who wrote it.
+func truthSource(t *testing.T, db *sql.DB, id int64) (truth, source string) {
+	t.Helper()
+	var tr sql.NullString
+	if err := db.QueryRow(`SELECT ground_truth, ground_truth_source FROM decisions WHERE id=?`, id).
+		Scan(&tr, &source); err != nil {
+		t.Fatal(err)
+	}
+	return tr.String, source
+}
+
+// TestRecordGroundTruthSource: the source is stored; an unknown source is
+// refused; an agent never overwrites a label (operator or agent); an operator
+// overwrites an agent label and the source becomes operator.
+func TestRecordGroundTruthSource(t *testing.T) {
+	db := openDB(t)
+	now := time.Now()
+	for _, id := range []int64{1, 2, 3} {
+		if _, err := db.Exec(`INSERT INTO decisions (id, question_id, input_hash, answer, created_at)
+			VALUES (?, ?, 'h', 'success', '2026-10-06T00:00:00Z')`, id, QD2Outcome); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := RecordGroundTruth(db, 1, "success", "robot", now); err == nil {
+		t.Error("unknown source must be refused")
+	}
+	if tr, src := truthSource(t, db, 1); tr != "" || src != "" {
+		t.Errorf("refused write left %q/%q", tr, src)
+	}
+
+	// operator label stored with its source; an agent cannot overwrite it
+	if err := RecordGroundTruth(db, 1, "failure", TruthOperator, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordGroundTruth(db, 1, "success", TruthAgent, now); !errors.Is(err, ErrAlreadyLabelled) {
+		t.Errorf("agent over operator: err = %v, want ErrAlreadyLabelled", err)
+	}
+	if tr, src := truthSource(t, db, 1); tr != "failure" || src != TruthOperator {
+		t.Errorf("decision 1 = %q/%q, want failure/operator", tr, src)
+	}
+
+	// agent label stored; a second agent label is refused
+	if err := RecordGroundTruth(db, 2, "success", TruthAgent, now); err != nil {
+		t.Fatal(err)
+	}
+	if tr, src := truthSource(t, db, 2); tr != "success" || src != TruthAgent {
+		t.Errorf("decision 2 = %q/%q, want success/agent", tr, src)
+	}
+	if err := RecordGroundTruth(db, 2, "failure", TruthAgent, now); !errors.Is(err, ErrAlreadyLabelled) {
+		t.Errorf("agent over agent: err = %v, want ErrAlreadyLabelled", err)
+	}
+
+	// operator overwrites the agent label
+	if err := RecordGroundTruth(db, 2, "failure", TruthOperator, now); err != nil {
+		t.Fatal(err)
+	}
+	if tr, src := truthSource(t, db, 2); tr != "failure" || src != TruthOperator {
+		t.Errorf("decision 2 after operator = %q/%q, want failure/operator", tr, src)
+	}
+
+	// observed source stored; an agent label on a missing id is ErrNoRows
+	if err := RecordGroundTruth(db, 3, "success", TruthObserved, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, src := truthSource(t, db, 3); src != TruthObserved {
+		t.Errorf("decision 3 source = %q, want observed", src)
+	}
+	if err := RecordGroundTruth(db, 999, "success", TruthAgent, now); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("agent on unknown id: err = %v, want sql.ErrNoRows", err)
 	}
 }
 
@@ -475,7 +553,18 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 }
 
+// seedSession is a finished session with one assistant turn — the normal case.
+// The labeler, the queue and the eval all leave a session with no turn alone
+// (seedEmptySession).
 func seedSession(t *testing.T, db *sql.DB, uuid, ended, outcome string) {
+	t.Helper()
+	seedEmptySession(t, db, uuid, ended, outcome)
+	mustExec(t, db, `INSERT INTO turns (session_id, seq, role, started_at, text)
+		VALUES ((SELECT id FROM sessions WHERE session_uuid = ?), 1, 'assistant', '2026-09-20T10:30:00.000Z', 'The parser is fixed.')`, uuid)
+}
+
+// seedEmptySession is a finished session with NO turns: nothing to read.
+func seedEmptySession(t *testing.T, db *sql.DB, uuid, ended, outcome string) {
 	t.Helper()
 	var out any
 	if outcome != "" {

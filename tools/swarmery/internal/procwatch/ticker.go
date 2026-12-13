@@ -10,9 +10,10 @@ import (
 
 const defaultInterval = 30 * time.Second
 
-// Ticker periodically checks process liveness for active/idle sessions with a
-// known PID and updates proc_state in the DB. Dead sessions are fast-forwarded
-// to status='completed' so "Active now" stops lying.
+// Ticker periodically checks process liveness for live (active / idle /
+// awaiting_reply) sessions with a known PID and updates proc_state in the DB.
+// Dead sessions are fast-forwarded to status='completed' so "Active now" stops
+// lying.
 type Ticker struct {
 	DB       *sql.DB
 	Provider Provider
@@ -36,7 +37,7 @@ func (t *Ticker) CheckAll(now time.Time) ([]int64, error) {
 	rows, err := t.DB.Query(`
 		SELECT id, pid, proc_started_at, proc_state, cwd
 		FROM sessions
-		WHERE status IN ('active','idle') AND pid IS NOT NULL`)
+		WHERE status IN ('active','idle','awaiting_reply') AND pid IS NOT NULL`)
 	if err != nil {
 		return nil, err
 	}
@@ -59,12 +60,13 @@ func (t *Ticker) CheckAll(now time.Time) ([]int64, error) {
 	for _, s := range sessions {
 		newState := t.checkOne(s.pid, s.procStartedAt.String, s.procState.String)
 		if newState == s.procState.String {
-			// No liveness transition — but this pass only scans active/idle
-			// sessions, so a steady-state 'dead' proc means the row was
-			// reactivated (a post-death JSONL flush) after we'd already flipped
-			// it dead. Re-assert 'completed' so "Active now" stops lying;
-			// otherwise nothing corrects it until it ages out. ('killed' rows
-			// never reach here — CheckAll scans only active/idle.)
+			// No liveness transition — but this pass only scans live
+			// (active/idle/awaiting_reply) sessions, so a steady-state 'dead'
+			// proc means the row was reactivated (a post-death JSONL flush)
+			// after we'd already flipped it dead. Re-assert 'completed' so
+			// "Active now" stops lying; otherwise nothing corrects it until it
+			// ages out. ('killed' rows never reach here — CheckAll scans only
+			// the live statuses.)
 			if newState == StateDead {
 				if _, err := t.DB.Exec(
 					`UPDATE sessions SET proc_checked_at = ?, status = 'completed' WHERE id = ?`,
@@ -95,8 +97,67 @@ func (t *Ticker) CheckAll(now time.Time) ([]int64, error) {
 		changed = append(changed, s.id)
 	}
 
+	settled, err := t.settleFinished(nowStr)
+	if err != nil {
+		log.Printf("procwatch: settle finished sessions: %v", err)
+	}
+	changed = append(changed, settled...)
+
 	if err := t.heuristicMatch(nowStr); err != nil {
 		log.Printf("procwatch: heuristic match: %v", err)
+	}
+	return changed, nil
+}
+
+// settleFinished re-checks sessions that already finished (any status outside the
+// live ones) but still claim a live process. A headless run reads "orphaned" while
+// it runs (no tty); when ingest marks it completed, the live pass above never sees
+// it again, so its proc_state stayed "orphaned" and the dashboard kept offering to
+// Stop a process that was long gone. Only proc_state moves here — the status is
+// ingest's (or the kill path's) and stays as it is. A process that is really still
+// alive keeps its state.
+func (t *Ticker) settleFinished(nowStr string) ([]int64, error) {
+	rows, err := t.DB.Query(`
+		SELECT id, pid, proc_started_at, proc_state
+		FROM sessions
+		WHERE status NOT IN ('active','idle','awaiting_reply')
+		  AND proc_state IN ('running','orphaned','detached') AND pid IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	type row struct {
+		id            int64
+		pid           int
+		procStartedAt sql.NullString
+		procState     string
+	}
+	var finished []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.pid, &r.procStartedAt, &r.procState); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		finished = append(finished, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	var changed []int64
+	for _, r := range finished {
+		newState := t.checkOne(r.pid, r.procStartedAt.String, r.procState)
+		if newState == r.procState {
+			continue
+		}
+		if _, err := t.DB.Exec(
+			`UPDATE sessions SET proc_state = ?, proc_checked_at = ? WHERE id = ?`,
+			newState, nowStr, r.id); err != nil {
+			log.Printf("procwatch: settle session %d: %v", r.id, err)
+			continue
+		}
+		changed = append(changed, r.id)
 	}
 	return changed, nil
 }
@@ -119,6 +180,14 @@ func (t *Ticker) checkOne(pid int, procStartedAt, currentState string) string {
 	if !strings.Contains(strings.ToLower(info.Command), "claude") {
 		return StateDead
 	}
+	detached, err := t.Provider.IsDetached(pid)
+	if err != nil {
+		log.Printf("procwatch: detached check pid %d: %v", pid, err)
+		return StateRunning // err → assume alive
+	}
+	if detached {
+		return StateDetached
+	}
 	orphaned, err := t.Provider.IsOrphaned(pid)
 	if err != nil {
 		log.Printf("procwatch: orphan check pid %d: %v", pid, err)
@@ -130,12 +199,12 @@ func (t *Ticker) checkOne(pid int, procStartedAt, currentState string) string {
 	return StateRunning
 }
 
-// heuristicMatch tries to bind PIDs for active/idle sessions without one,
+// heuristicMatch tries to bind PIDs for live sessions without one,
 // using cwd + command matching. Skips ambiguous cases (multiple candidates).
 func (t *Ticker) heuristicMatch(nowStr string) error {
 	rows, err := t.DB.Query(`
 		SELECT id, cwd FROM sessions
-		WHERE status IN ('active','idle') AND pid IS NULL AND cwd IS NOT NULL AND cwd != ''`)
+		WHERE status IN ('active','idle','awaiting_reply') AND pid IS NULL AND cwd IS NOT NULL AND cwd != ''`)
 	if err != nil {
 		return err
 	}

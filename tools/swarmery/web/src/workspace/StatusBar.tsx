@@ -4,12 +4,15 @@
 // so it updates without a refresh), the dispatcher state chip (paused/active
 // from GET /api/dispatch), a per-project pause toggle, and the daemon version.
 
+import { Trans, useLingui } from '@lingui/react/macro';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { DispatchStatus } from '../api/types';
 import { fetchDispatchStatus, pauseDispatch } from '../api';
+import { VcsAuthBanner } from '../components/VcsAuthBanner';
 import { useHealth, versionLabel, versionTitle } from '../lib/health';
 import { projectScopeKey } from './scopeKey';
 import type { BoardCounts } from './boardModel';
+import { Chevron } from '../components/Chevron';
 
 const POLL_MS = 15_000;
 
@@ -21,17 +24,22 @@ export function StatusBar({
   counts,
   projectId,
   terminalOpen = false,
+  terminalCount = 0,
   onToggleTerminal,
 }: {
   counts: BoardCounts;
   projectId: number | null;
   /** Whether the terminal dock is currently visible (drives the chevron). */
   terminalOpen?: boolean;
+  /** Open terminal tabs — shown on the toggle, minimized or not. */
+  terminalCount?: number;
   /** Toggles the bottom terminal dock; omitted (button hidden) until the
    * project path resolves. */
   onToggleTerminal?: (() => void) | undefined;
 }): JSX.Element {
+  const { t } = useLingui();
   const { health } = useHealth();
+  const { waiting, running, blocked } = counts;
   const [dispatch, setDispatch] = useState<DispatchStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const aliveRef = useRef(true);
@@ -60,6 +68,16 @@ export function StatusBar({
     dispatch !== null && projectId !== null && dispatch.pausedScopes.includes(projectScopeKey(projectId));
   const globalPaused = dispatch?.globalPaused ?? false;
 
+  const n = terminalCount;
+  const terminalAriaLabel =
+    n > 0
+      ? terminalOpen
+        ? t`hide terminal (${n} open)`
+        : t`show terminal (${n} open)`
+      : terminalOpen
+        ? t`hide terminal`
+        : t`show terminal`;
+
   const togglePause = (): void => {
     if (projectId === null || dispatch === null) return;
     setBusy(true);
@@ -76,36 +94,38 @@ export function StatusBar({
   };
 
   return (
-    <div className="flex h-9 shrink-0 items-center gap-4 border-t border-line bg-bg px-4 font-mono text-[10.5px] text-ink-dim">
+    <div className="flex h-9 shrink-0 items-center gap-4 border-t border-line bg-bg px-4 font-mono text-[10.5px] text-ink-dim desk:border-t-0 desk:bg-transparent desk:px-1.5 desk:text-ink-3">
       <span className="flex items-center gap-1.5">
         <Dot className="bg-ink-faint" />
-        Waiting {counts.waiting}
+        <Trans>Waiting {waiting}</Trans>
       </span>
       <span className="flex items-center gap-1.5">
-        <Dot className={counts.running > 0 ? 'animate-pulse-dot bg-green' : 'bg-ink-faint'} />
-        Running {counts.running}
+        <Dot className={running > 0 ? 'animate-pulse-dot bg-green' : 'bg-ink-faint'} />
+        <Trans>Running {running}</Trans>
       </span>
       <span className="flex items-center gap-1.5">
-        <Dot className={counts.blocked > 0 ? 'bg-amber' : 'bg-ink-faint'} />
-        Blocked {counts.blocked}
+        <Dot className={blocked > 0 ? 'bg-amber' : 'bg-ink-faint'} />
+        <Trans>Blocked {blocked}</Trans>
       </span>
+      <VcsAuthBanner projectId={projectId} placement="status" />
 
       <span className="ml-auto flex items-center gap-3">
         {onToggleTerminal !== undefined && (
           <button
             type="button"
             onClick={onToggleTerminal}
-            aria-label={terminalOpen ? 'hide terminal' : 'show terminal'}
+            aria-label={terminalAriaLabel}
             aria-pressed={terminalOpen}
             className={`flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] transition-colors ${
               terminalOpen
                 ? 'border-line-strong bg-surface2 text-ink'
-                : 'border-line text-ink-dim hover:border-line-strong hover:text-ink'
+                : 'border-line text-ink-dim hover:border-line-strong hover:text-ink desk:text-ink-3'
             }`}
           >
             <span aria-hidden="true">❯_</span>
-            Terminal
-            <span aria-hidden="true">{terminalOpen ? '▾' : '▸'}</span>
+            <Trans>Terminal</Trans>
+            {terminalCount > 0 && <span className="tabular-nums">{terminalCount}</span>}
+            <span aria-hidden="true"><Chevron open={terminalOpen} /></span>
           </button>
         )}
         {dispatch !== null && (
@@ -114,28 +134,32 @@ export function StatusBar({
               className="flex items-center gap-1.5"
               data-tip={
                 globalPaused
-                  ? 'dispatcher globally paused'
-                  : `${dispatch.freeSlots} of ${dispatch.maxConcurrent} slots free`
+                  ? t`dispatcher globally paused`
+                  : t`${{ free: dispatch.freeSlots }} of ${{ max: dispatch.maxConcurrent }} slots free`
               }
             >
               <Dot className={globalPaused || projectPaused ? 'bg-amber' : 'bg-green'} />
-              {globalPaused ? 'dispatcher paused' : projectPaused ? 'project paused' : 'dispatcher active'}
+              {globalPaused
+                ? t`dispatcher paused`
+                : projectPaused
+                  ? t`project paused`
+                  : t`dispatcher active`}
             </span>
             {projectId !== null && !globalPaused && (
               <button
                 type="button"
                 disabled={busy}
                 onClick={togglePause}
-                aria-label={projectPaused ? 'resume this project' : 'pause this project'}
-                className="rounded-md border border-line px-2 py-0.5 text-[10px] text-ink-dim transition-colors hover:border-line-strong hover:text-ink disabled:opacity-50"
+                aria-label={projectPaused ? t`resume this project` : t`pause this project`}
+                className="rounded-md border border-line px-2 py-0.5 text-[10px] text-ink-dim transition-colors hover:border-line-strong hover:text-ink disabled:opacity-50 desk:text-ink-3"
               >
-                {projectPaused ? 'resume' : 'pause'}
+                {projectPaused ? t`resume` : t`pause`}
               </button>
             )}
           </>
         )}
         {health !== null && (
-          <span className="text-ink-faint" title={versionTitle(health)}>
+          <span className="text-ink-dim desk:text-ink-3" title={versionTitle(health)}>
             {versionLabel(health)}
           </span>
         )}

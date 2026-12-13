@@ -3,6 +3,7 @@
 // the board redesign), and the client-side derivation of the status-bar counts.
 // Kept pure so it is trivially unit-testable and shared by Board + StatusBar.
 
+import { t } from '@lingui/core/macro';
 import type { BoardColumn, BoardTask, TaskPriority } from '../api/types';
 
 /** Left-to-right column order on the board. */
@@ -22,14 +23,29 @@ export const BOARD_COLUMNS: BoardColumn[] = [
  * a third (the raw `queued` status). Everything user-visible now derives from
  * this map; the `todo` VALUE on the wire is untouched, it is what the dispatcher
  * triggers on.
+ *
+ * Getters, not values: each read resolves the label in the active locale, so a
+ * locale switch never leaves a stale English word behind a module-level const.
  */
-export const COLUMN_LABELS: Record<BoardColumn, string> = {
-  triage: 'Triage',
-  todo: 'Queued',
-  in_progress: 'In Progress',
-  in_review: 'In Review',
-  done: 'Done',
-  archived: 'Archived',
+export const COLUMN_LABELS: Readonly<Record<BoardColumn, string>> = {
+  get triage() {
+    return t`Triage`;
+  },
+  get todo() {
+    return t`Queued`;
+  },
+  get in_progress() {
+    return t`In Progress`;
+  },
+  get in_review() {
+    return t`In Review`;
+  },
+  get done() {
+    return t`Done`;
+  },
+  get archived() {
+    return t`Archived`;
+  },
 };
 
 /**
@@ -49,8 +65,8 @@ export const COLUMN_LABELS: Record<BoardColumn, string> = {
  */
 export function stateLabel(task: BoardTask): string {
   const base = COLUMN_LABELS[task.boardColumn];
-  if (task.userPaused) return `${base} · paused by you`;
-  if (task.paused) return `${base} · paused by the dispatcher`;
+  if (task.userPaused) return t`${base} · paused by you`;
+  if (task.paused) return t`${base} · paused by the dispatcher`;
   return base;
 }
 
@@ -81,10 +97,17 @@ export const LANE_OF: Record<Exclude<BoardColumn, 'done' | 'archived'>, BoardLan
   in_review: 'review',
 };
 
-export const LANE_TITLES: Record<BoardLane, string> = {
-  inbox: 'Inbox',
-  working: 'Working',
-  review: 'Review',
+/** Lane titles — getters, so each read is in the active locale. */
+export const LANE_TITLES: Readonly<Record<BoardLane, string>> = {
+  get inbox() {
+    return t`Inbox`;
+  },
+  get working() {
+    return t`Working`;
+  },
+  get review() {
+    return t`Review`;
+  },
 };
 
 /** The lane a column renders in, or null for the two history columns. */
@@ -303,8 +326,9 @@ export function staleLabel(task: BoardTask, nowMs: number): string | null {
   const at = staleAfterMs(task);
   if (at === null || !isStale(task, nowMs)) return null;
   const remaining = at - nowMs;
-  if (remaining <= 0) return 'archived at the next sweep';
-  return `archived in ${String(Math.ceil(remaining / DAY_MS))}d`;
+  if (remaining <= 0) return t`archived at the next sweep`;
+  const days = String(Math.ceil(remaining / DAY_MS));
+  return t`archived in ${days}d`;
 }
 
 /**
@@ -316,7 +340,7 @@ export function ageLabel(task: BoardTask, nowMs: number): string | null {
   const at = Date.parse(task.createdAt);
   if (Number.isNaN(at)) return null;
   const days = Math.max(0, Math.floor((nowMs - at) / DAY_MS));
-  return days === 0 ? 'today' : `${String(days)}d`;
+  return days === 0 ? t`today` : t`${days}d`;
 }
 
 /**
@@ -326,7 +350,7 @@ export function ageLabel(task: BoardTask, nowMs: number): string | null {
  */
 export type SourceTarget =
   | { readonly kind: 'session'; readonly sessionId: number }
-  | { readonly kind: 'plans'; readonly slug: string };
+  | { readonly kind: 'plans'; readonly slug: string; readonly externalId: string };
 
 /** How a card's provenance reads on one line. */
 export interface SourceLine {
@@ -354,38 +378,48 @@ export function sourceLine(task: BoardTask): SourceLine {
   // writes `external_id=<root external id>` so a fix's failure charges the root
   // (verify/service.go createFixTask). That is what makes "fix for T-…"
   // derivable from the flat DTO with no extra field.
+  const externalId = task.externalId;
   if (task.origin === 'verify-fix') {
     return {
-      text: `fix for ${task.externalId}`,
+      text: t`fix for ${externalId}`,
       target: null,
-      tip: `spawned by verification to repair ${task.externalId}`,
+      tip: t`spawned by verification to repair ${externalId}`,
     };
+  }
+  // A GitHub inbox card names its item on the label chip, which links to it;
+  // this line only says where the card came from.
+  if (task.origin === 'github') {
+    return { text: t`from GitHub`, target: null, tip: t`kept in step with a GitHub issue or pull request` };
   }
   const sessionId = task.source?.sessionId ?? task.originSessionId;
   if (sessionId !== null) {
     const id = String(sessionId);
     return {
-      text: `${task.origin === 'llm' ? 'suggested from session' : 'from session'} #${id}`,
+      text: task.origin === 'llm' ? t`suggested from session #${id}` : t`from session #${id}`,
       target: { kind: 'session', sessionId },
-      tip: task.source?.quote ?? `captured from session #${id}`,
+      tip: task.source?.quote ?? t`captured from session #${id}`,
     };
   }
-  if (task.planExternalId !== null) {
+  const planId = task.planExternalId;
+  if (planId !== null) {
     return {
-      text: `plan ${task.planExternalId}`,
+      text: t`plan ${planId}`,
       // The Plans page is project-scoped only (main.tsx: /p/:slug/plans), so a
-      // card with no slug gets the prose without a link that would 404. It also
-      // deep-links by numeric task id rather than external id, which is why the
-      // target is the project's plan list and not this one plan.
-      target: task.projectSlug === null ? null : { kind: 'plans', slug: task.projectSlug },
-      tip: `plan ${task.planExternalId} — acceptance criteria and completion report`,
+      // card with no slug gets the prose without a link that would 404. With a
+      // slug the target is this one plan, addressed by its external id — the
+      // component turns it into /p/<slug>/plans/<externalId> (plansUrl.ts).
+      target:
+        task.projectSlug === null
+          ? null
+          : { kind: 'plans', slug: task.projectSlug, externalId: planId },
+      tip: t`plan ${planId} — acceptance criteria and completion report`,
     };
   }
-  if (task.origin === 'manual') return { text: 'added by hand', target: null, tip: null };
+  if (task.origin === 'manual') return { text: t`added by hand`, target: null, tip: null };
   // A captured card with no session id: rows that predate 0048, and rows whose
   // origin session was pruned. It still says where it came from, without a link
   // that would 404.
-  return { text: task.origin === 'llm' ? 'suggested' : 'from a session', target: null, tip: null };
+  return { text: task.origin === 'llm' ? t`suggested` : t`from a session`, target: null, tip: null };
 }
 
 /**
@@ -395,6 +429,7 @@ export function sourceLine(task: BoardTask): SourceLine {
  * column, so this prefix is the only thing separating "waiting on T-14" from
  * "the run broke", and the two must not read alike on a card.
  */
+// i18n-ignore: matched against the dispatcher's dispatch_error text, never shown alone
 export const DEP_BLOCK_PREFIX = 'blocked by dependency ';
 
 /**
@@ -405,12 +440,51 @@ export const DEP_BLOCK_PREFIX = 'blocked by dependency ';
  * it until the window resets, and the stamp is cleared the moment it is
  * admitted. Keep this string identical to the Go constant.
  */
+// i18n-ignore: identical to the Go constant; matched against dispatch_error
 export const QUOTA_WAIT_PREFIX = 'waiting on quota: ';
 
 /** Whether the dispatcher is holding this card back on its account's quota
  * (QUOTA_WAIT_PREFIX) — a wait that resolves on its own, not a failure. */
 export function isQuotaWait(task: BoardTask): boolean {
   return dispatchErrorText(task).startsWith(QUOTA_WAIT_PREFIX);
+}
+
+/**
+ * The marker the dispatcher puts on a `dispatch_error` it wrote because the
+ * card's Claude account has an open circuit breaker (dispatch/service.go
+ * `breakerWaitPrefix`; the text after it is runcore.AccountBreakerError —
+ * `account <key> is paused (<kind>): <reason>, since <time>[, resets <time>]`).
+ * The card is NOT broken, its account is: admission refuses it until the
+ * breaker closes, and the stamp is cleared the moment it is admitted. Keep this
+ * string identical to the Go constant.
+ */
+// i18n-ignore: identical to the Go constant; matched against dispatch_error
+export const ACCOUNT_PAUSE_PREFIX = 'account paused: ';
+
+/** Why an account's breaker is open (store.BreakerKindAuth | BreakerKindQuota). */
+export type AccountPauseKind = 'auth' | 'quota';
+
+// The head of runcore.AccountBreakerError.Error(). Anchored and closed on both
+// ends: an account key cannot hold a space (claudeacct.ValidKey) and the store
+// refuses any kind but these two, so the kind is read, never guessed.
+const ACCOUNT_PAUSE_HEAD = /^account \S+ is paused \((auth|quota)\)/;
+
+/** Whether the dispatcher is holding this card back on its account's open
+ * breaker (ACCOUNT_PAUSE_PREFIX) — the account is paused, the card is fine. */
+export function isAccountPause(task: BoardTask): boolean {
+  return dispatchErrorText(task).startsWith(ACCOUNT_PAUSE_PREFIX);
+}
+
+/**
+ * Which breaker holds this card back: `null` when the card is not held by one,
+ * or when the text after the prefix is not the message this model knows (a
+ * reworded Go message) — in which case the card still reads as a wait.
+ */
+export function accountPauseKind(task: BoardTask): AccountPauseKind | null {
+  if (!isAccountPause(task)) return null;
+  const head = ACCOUNT_PAUSE_HEAD.exec(dispatchErrorText(task).slice(ACCOUNT_PAUSE_PREFIX.length));
+  if (head === null) return null;
+  return head[1] === 'auth' ? 'auth' : 'quota';
 }
 
 /** How much detail the one-line signal carries before it is clipped; the full
@@ -468,26 +542,32 @@ export function dispatchErrorText(task: BoardTask): string {
 export function attentionSignal(task: BoardTask): AttentionSignal | null {
   if (hasFailedVerdict(task)) {
     const detail = (task.verifyDetail ?? '').trim();
+    const clipped = clip(detail, SIGNAL_CLIP);
     return {
-      text: detail === '' ? 'verdict FAIL' : `verdict FAIL: ${clip(detail, SIGNAL_CLIP)}`,
+      text: detail === '' ? t`verdict FAIL` : t`verdict FAIL: ${clipped}`,
       tone: 'bad',
       tip: detail === '' ? null : detail,
     };
   }
   const err = dispatchErrorText(task);
   if (err.startsWith(DEP_BLOCK_PREFIX)) {
-    const dep = err.slice(DEP_BLOCK_PREFIX.length);
-    return { text: `blocked by ${clip(dep, SIGNAL_CLIP)}`, tone: 'warn', tip: err };
+    const dep = clip(err.slice(DEP_BLOCK_PREFIX.length), SIGNAL_CLIP);
+    return { text: t`blocked by ${dep}`, tone: 'warn', tip: err };
   }
   if (err.startsWith(QUOTA_WAIT_PREFIX)) {
-    const why = err.slice(QUOTA_WAIT_PREFIX.length);
-    return { text: `waiting on quota: ${clip(why, SIGNAL_CLIP)}`, tone: 'warn', tip: err };
+    const why = clip(err.slice(QUOTA_WAIT_PREFIX.length), SIGNAL_CLIP);
+    return { text: t`waiting on quota: ${why}`, tone: 'warn', tip: err };
+  }
+  if (err.startsWith(ACCOUNT_PAUSE_PREFIX)) {
+    const why = clip(err.slice(ACCOUNT_PAUSE_PREFIX.length), SIGNAL_CLIP);
+    return { text: t`account paused: ${why}`, tone: 'warn', tip: err };
   }
   if (err !== '') {
-    return { text: `dispatch error: ${clip(err, SIGNAL_CLIP)}`, tone: 'bad', tip: err };
+    const why = clip(err, SIGNAL_CLIP);
+    return { text: t`dispatch error: ${why}`, tone: 'bad', tip: err };
   }
   if (task.boardColumn === 'in_review') {
-    return { text: 'waiting for review', tone: 'info', tip: null };
+    return { text: t`waiting for review`, tone: 'info', tip: null };
   }
   return null;
 }
@@ -514,18 +594,30 @@ export const BOARD_FILTERS: BoardFilter[] = ['needsMe', 'running', 'stale'];
 
 /** The words on the chips. `needsMe` is a camelCase token on the wire and a
  * sentence fragment on screen; the two are not the same string. */
-export const BOARD_FILTER_LABELS: Record<BoardFilter, string> = {
-  needsMe: 'needs me',
-  running: 'running',
-  stale: 'stale',
+export const BOARD_FILTER_LABELS: Readonly<Record<BoardFilter, string>> = {
+  get needsMe() {
+    return t`needs me`;
+  },
+  get running() {
+    return t`running`;
+  },
+  get stale() {
+    return t`stale`;
+  },
 };
 
 /** What each chip promises, on hover — the chip's own name is three words at
  * most, and `needs me` in particular covers four different situations. */
-export const BOARD_FILTER_TIPS: Record<BoardFilter, string> = {
-  needsMe: 'waiting for review, a failed verdict, a dispatch error, or an unanswered permission request',
-  running: 'cards the dispatcher has in flight right now',
-  stale: 'cards at or near their automatic-archive date',
+export const BOARD_FILTER_TIPS: Readonly<Record<BoardFilter, string>> = {
+  get needsMe() {
+    return t`waiting for review, a failed verdict, a dispatch error, or an unanswered permission request`;
+  },
+  get running() {
+    return t`cards the dispatcher has in flight right now`;
+  },
+  get stale() {
+    return t`cards at or near their automatic-archive date`;
+  },
 };
 
 /**
@@ -550,19 +642,32 @@ export const BOARD_FILTER_TIPS: Record<BoardFilter, string> = {
  * may itself be stuck, and the plan defined this predicate as "any dispatch
  * error". Kept literal; the card's own signal row still tells the two apart.
  *
- * A quota wait (`QUOTA_WAIT_PREFIX`) is the one dispatch_error excluded, and
+ * A quota wait (`QUOTA_WAIT_PREFIX`) is a dispatch_error excluded, and
  * deliberately NOT treated like the dependency block: there is no stuck card
  * behind it for a person to unstick. The account's window resets on its own and
  * the dispatcher admits the card on the next pass, so counting it would put
  * every card of a throttled account into "needs me" at once.
+ *
+ * An account pause (`ACCOUNT_PAUSE_PREFIX`) splits on its kind. A QUOTA pause is
+ * the quota wait again — the breaker closes by itself at the reset time — so it
+ * is excluded for the same reason. An AUTH pause does not close on its own: it
+ * takes a login or "Probe & resume", which only a person can do, so it counts.
+ * A pause whose kind cannot be read is treated as a wait; the Inbox alert for
+ * the open breaker is what asks for the operator either way.
  */
 export function needsMe(task: BoardTask): boolean {
   return (
     laneOf(task.boardColumn) === 'review' ||
     hasFailedVerdict(task) ||
-    (dispatchErrorText(task) !== '' && !isQuotaWait(task)) ||
+    (dispatchErrorText(task) !== '' && !isSelfResolvingHold(task)) ||
     task.pendingApprovalCount > 0
   );
+}
+
+/** A dispatch_error that clears without a person: a quota wait, or an account
+ * pause that is not waiting on a login. */
+function isSelfResolvingHold(task: BoardTask): boolean {
+  return isQuotaWait(task) || (isAccountPause(task) && accountPauseKind(task) !== 'auth');
 }
 
 /** Whether one card survives one filter. `null` — no filter — matches every
@@ -615,10 +720,16 @@ export function parseBoardView(raw: string | null): BoardView {
  * are the only place the board explains its own shape, so each one names what
  * arrives here and what leaves.
  */
-export const LANE_EMPTY: Record<BoardLane, string> = {
-  inbox: 'Tasks captured from sessions and routines land here — Run, Plan or Dismiss each one.',
-  working: 'The dispatcher picks cards up from here in priority order.',
-  review: 'Cards that have run and carry a verdict wait here — Land, Re-run or Discard.',
+export const LANE_EMPTY: Readonly<Record<BoardLane, string>> = {
+  get inbox() {
+    return t`Tasks captured from sessions and routines land here — Run, Plan or Dismiss each one.`;
+  },
+  get working() {
+    return t`The dispatcher picks cards up from here in priority order.`;
+  },
+  get review() {
+    return t`Cards that have run and carry a verdict wait here — Land, Re-run or Discard.`;
+  },
 };
 
 /**
@@ -628,7 +739,9 @@ export const LANE_EMPTY: Record<BoardLane, string> = {
  */
 export function laneEmptyNote(lane: BoardLane, filter: BoardFilter | null): string {
   if (filter === null) return LANE_EMPTY[lane];
-  return `Nothing in ${LANE_TITLES[lane]} matches “${BOARD_FILTER_LABELS[filter]}”.`;
+  const laneTitle = LANE_TITLES[lane];
+  const filterLabel = BOARD_FILTER_LABELS[filter];
+  return t`Nothing in ${laneTitle} matches “${filterLabel}”.`;
 }
 
 // --- inbox amnesty (board inbox lifecycle) ------------------------------------
@@ -707,6 +820,42 @@ export function amnestyCandidates(tasks: readonly BoardTask[], nowMs: number): n
 }
 
 // --- card labels (0049 UI) ----------------------------------------------------
+
+/** The «new comment» marker the GitHub inbox puts on a card it returned to the
+ * inbox (Go: taskcap.NewCommentLabel). */
+export const NEW_COMMENT_LABEL = 'new-comment';
+
+/** One GitHub issue or pull request, as a `github:<owner>/<repo>#<n>` card
+ * label names it (Go: ghinbox.Label). */
+export interface GithubItem {
+  /** `owner/repo` */
+  readonly slug: string;
+  readonly number: number;
+  /** github.com sends /issues/N on to /pull/N for a pull request, so one URL
+   * shape opens either. */
+  readonly url: string;
+}
+
+const GITHUB_LABEL = /^github:([a-z0-9_.-]+)\/([a-z0-9_.-]+)#([1-9][0-9]*)$/;
+
+/** The GitHub item a label names, or null for any other label. */
+export function githubItem(label: string): GithubItem | null {
+  const m = GITHUB_LABEL.exec(label);
+  if (m === null) return null;
+  const [, owner = '', repo = '', num = ''] = m;
+  if (owner === '.' || owner === '..' || repo === '.' || repo === '..') return null;
+  return { slug: `${owner}/${repo}`, number: Number(num), url: `https://github.com/${owner}/${repo}/issues/${num}` };
+}
+
+/**
+ * Whether the card shows the «new comment» marker: it carries the label AND
+ * sits in the inbox. The marker answers "why is a card I already handled back
+ * here?" — once the card leaves the inbox that question is answered, so a
+ * marker left on it elsewhere is not shown.
+ */
+export function hasNewComment(task: Pick<BoardTask, 'labels' | 'boardColumn'>): boolean {
+  return task.boardColumn === 'triage' && task.labels.includes(NEW_COMMENT_LABEL);
+}
 
 /** A card renders at most this many label chips before rolling the rest into
  * a single "+N" overflow chip, so a card with a dozen labels never blows out

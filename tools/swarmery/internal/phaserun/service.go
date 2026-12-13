@@ -21,15 +21,22 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/claudeflags"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/decide"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/phasegate"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/planning"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/poolcfg"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/quality"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/repopath"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/runcore"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/settings"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/tddcheck"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/verify"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/worktree"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/wsingest"
 )
@@ -65,7 +72,45 @@ var (
 	// branch that does not exist, and deleting it would report success while the
 	// branch actually holding the commits survives (409).
 	ErrNoRunBranch = errors.New("phase has no recorded run branch")
+	// ErrNoWorktrees: the service was built without a worktree manager (the api's
+	// DB-only fallback), so it cannot ask git about a run branch.
+	ErrNoWorktrees = errors.New("phase runs have no worktree manager attached")
 )
+
+// ErrManualOnly: every criterion of the phase that is still open is a
+// `[MANUAL]` one (decision D3) — only a human can close what is left, so a run
+// would spend a full spawn reaching PHASE BLOCKED (409 manual-only). Returned as
+// a *ManualOnlyError, which errors.Is-matches this sentinel.
+var ErrManualOnly = errors.New("only [MANUAL] criteria are open")
+
+// ManualOnlyError names how many [MANUAL] criteria are open.
+type ManualOnlyError struct {
+	ManualOpen int
+}
+
+func (e *ManualOnlyError) Error() string {
+	return fmt.Sprintf("every open criterion of this phase is [MANUAL] (%d left) — only a human can close them: "+
+		"do the check and tick them in the phase doc", e.ManualOpen)
+}
+
+func (e *ManualOnlyError) Is(target error) bool { return target == ErrManualOnly }
+
+// ErrNotYetEarliest: the phase doc declares an `Earliest:` date that has not
+// come yet (409 not-yet-earliest). Returned as a *NotYetEarliestError, which
+// errors.Is-matches this sentinel.
+var ErrNotYetEarliest = errors.New("the phase's Earliest date has not come yet")
+
+// NotYetEarliestError carries the declared date (YYYY-MM-DD, verbatim).
+type NotYetEarliestError struct {
+	Earliest string
+}
+
+func (e *NotYetEarliestError) Error() string {
+	return fmt.Sprintf("this phase may not start before %s (its doc's Earliest: line) — "+
+		"run it on or after that date, or edit the line if the gate no longer applies", e.Earliest)
+}
+
+func (e *NotYetEarliestError) Is(target error) bool { return target == ErrNotYetEarliest }
 
 // ErrNoRepoRoot: the project has a path, but neither it nor the repo this phase
 // declares is a git repository (409). Distinct from ErrNoPath ("no path at all"):
@@ -127,10 +172,18 @@ type Service struct {
 	DB  *sql.DB
 	Wt  runcore.WorktreeManager // shared worktree mechanics (runcore's seam)
 	Run Runner
-	// Git is an OPTIONAL read-only seam, used for one thing: naming the branch a
-	// commits-ahead count was measured against (BranchDirtyError.Base). nil ⇒ the
-	// base is reported as unknown; no run behaviour depends on it.
+	// Git is an OPTIONAL seam with two readers. It names the branch a commits-ahead
+	// count was measured against (BranchDirtyError.Base), and it is what base
+	// resolution asks whether a dependency's run branch has merged (base.go). nil ⇒
+	// the base is reported as unknown and NOTHING is stacked or refused for unmerged
+	// dependencies: every run starts on the repo's current branch tip, as it did
+	// before base resolution existed. The daemon always wires it.
 	Git worktree.Git
+	// gitCaps remembers what the git behind Git can do — today one thing: whether
+	// it has `merge-tree --write-tree` (git ≥ 2.38), which base resolution decides
+	// once from `git version` instead of inferring from a failing probe. The zero
+	// value is ready; it answers for whichever Git was wired when first asked.
+	gitCaps gitCapability
 	// RepoRoot resolves the git repository a run executes in from the project path
 	// and the repo the phase declares. nil ⇒ repopath.Resolve. A seam because the
 	// production resolver stats the filesystem, and the run gates have to be
@@ -154,6 +207,71 @@ type Service struct {
 	// wires it from the verify service). See verifyRun for the ordering contract: it
 	// runs BEFORE the worktree is reclaimed, because the worktree is the subject.
 	Verify runcore.PhaseVerifier
+	// Review spawns the independent, read-only code review of a finished run whose
+	// doc opted in (`**Review:** on`) — the SAME runner the verifier spawns
+	// through, with Bash denied on top of the verifier's read-only tool set (see
+	// reviewRun). nil ⇒ the review stage is not wired: every unit test's state, and
+	// a valid production state. Runs BEFORE verifyRun, both before removeWorktree.
+	Review verify.Runner
+	// TDD is the DETERMINISTIC test-first check of a finished run whose doc opted
+	// in (`**TDD:** on`) — git and the project's own test suites, no agent
+	// (internal/tddcheck). Runs BEFORE the review and the verifier — see tdd.go
+	// for why.
+	//
+	// An OVERRIDE, not the wiring: nil means the stage builds the production
+	// checker from this service's own Git seam (tddChecker → NewTDDRunner), so a
+	// daemon that can run git runs the check whether or not anything assigns this
+	// field. Unlike Verify and Review — both of which need a Claude session this
+	// package cannot construct — this check needs nothing the service does not
+	// already hold, and making it depend on a remembered assignment is what left
+	// the first cut stamping no verdict at all on every real run. Tests set it to
+	// observe the stage without a git fixture.
+	TDD TDDChecker
+	// TestWriter spawns the strict test-writer stage (testwriter.go): at an
+	// effective quality of strict with `**TDD:** on`, an independent session
+	// that writes the phase's failing tests and commits them BEFORE the executor
+	// starts — through the reviewer's runner, on its own writable allow-list. nil
+	// ⇒ the stage is not wired (every unit test that does not set it, and a valid
+	// production state): the executor writes its own tests, as below strict.
+	TestWriter verify.Runner
+	// ReviewDecisions opens the operator decision a review cycle that could not
+	// settle on its own asks for — an incomplete review, or one still failing
+	// after the automatic rounds (D20/D42; review_rounds.go). nil ⇒ the daemon's
+	// own: a source='review' phase_decisions row (raiseReviewDecision). Tests
+	// replace it to observe the hand-over.
+	ReviewDecisions ReviewDecider
+	// DaemonPort is the port this daemon's HTTP API listens on. Reviewers (phase and
+	// plan branch) are denied curl/wget/http to it and told not to call it, like the
+	// verifier. 0 ⇒ verify.DefaultDaemonPort.
+	DaemonPort int
+	// treeFingerprint overrides worktreeFingerprint (review.go) when set — a test
+	// seam for harness worktrees that are not git checkouts.
+	treeFingerprint func(dir string) (string, error)
+	// planReviewMu guards planReviewsInFlight: per plan (tasks.id), the plan branch
+	// review (plan_review.go) in flight and the latest trigger that arrived while it
+	// ran. One review per plan at a time: two phases stamped `done` close together,
+	// or a fix re-run moving a tip mid-review, leave a trigger the running review
+	// takes up when it finishes, instead of starting a second review that would
+	// share its throwaway worktree.
+	planReviewMu        sync.Mutex
+	planReviewsInFlight map[int64]*planReviewFlight
+	// executing holds the phase ids (int64 → struct{}) whose executor owns the
+	// phase doc right now: set once the run slot is acquired, held through settle's
+	// continuations (each resumes the executor on its lent copy), cleared by
+	// runAndHandle's stampRun — the point after the last copy-back — and,
+	// idempotently, by the run's defer or an admission refusal. ExecutorInFlight
+	// reads it. The zero value works.
+	executing sync.Map
+	// reverifyMu guards reverifyBranches: the run branches a re-verification
+	// (reverify.go) is grading right now. The run slot is keyed on the row id, and a
+	// re-key mid-grading moves the row to a new id whose slot is free — this set is
+	// what still sees the branch as taken. Lazily initialised; the zero value works.
+	reverifyMu       sync.Mutex
+	reverifyBranches map[string]struct{}
+	// sweepRefused is the missing-verdict sweeps' once-per-reason log key set
+	// ("<kind>/<phaseID>/<refusal code>", tdd_sweep.go), held in memory: a restart logs
+	// each refusal once more. The zero value works.
+	sweepRefused sync.Map
 	// Actuals records what a finished run actually did — files, lines, cost,
 	// outcome, verdict (internal/actuals, learning-loop phase 12). Called from the
 	// run's exit path AFTER stamp and verifyRun, so the row it reads carries this
@@ -180,6 +298,17 @@ type Service struct {
 	// cited ("[L-12]") in its transcript or in the returned doc's Completion
 	// Report. ADVISORY: it logs and returns, never failing the run. nil ⇒ off.
 	LessonCitations func(phaseID int64, sessionUUID, docPath string)
+	// CheckFirst returns the reviewer's «Check first» list: the active lessons
+	// whose areas overlap the phase's forecasts (internal/lessons ForReviewer,
+	// verify-not-trust phase 8), inserted into the review prompt after the
+	// workaround hits. "" ⇒ no section. nil ⇒ not wired (the unit tests' state).
+	CheckFirst func(phaseID int64) string
+	// ReviewRecorded is told, after every phase review is recorded and written
+	// into the doc, that review findings may have changed — the daemon wires the
+	// lessons proposer's Kick, which groups repeated findings into candidates once
+	// the next workspace scan has projected the new block. ADVISORY and
+	// non-blocking. nil ⇒ off.
+	ReviewRecorded func(phaseID int64)
 	// Slots is the DAEMON-WIDE run registry and budget (internal/runcore): the
 	// per-phase single-flight gate AND — new — a bound this engine never had. A
 	// phase run used to be limited by nothing at all: ten phases started from the
@@ -187,12 +316,31 @@ type Service struct {
 	// (hermetic unit tests); the daemon replaces it with the one instance dispatch
 	// and planrun also hold.
 	Slots *runcore.Slots
+	// Requests sizes one admission from the live resource settings
+	// (poolcfg.Snapshot.Request, wired by the daemon): the share of the pool a
+	// run reserves and the budget its session is told. A phase run is kind
+	// "phase", a re-verification or repeated review of a finished branch kind
+	// "verify". nil — every unit test that never wires it — admits through
+	// Slots.TryAcquire at the pool's default share, and the spawn carries no
+	// grant (the landed per-spawn budget), exactly as before the pool existed.
+	Requests func(kind string, override *runcore.Share) runcore.Request
+	// Pool is the live resource-settings snapshot (poolcfg.Resolver.Effective,
+	// wired by the daemon beside Requests). Start reads it to judge a phase doc's
+	// `**Resources:**` request against the daemon's bounds (resolveResources).
+	// nil — no pool wired — ignores the request with a log line: nothing reserves
+	// a share then, so there is nothing for it to override.
+	Pool func() poolcfg.Snapshot
 	// adoptPoll overrides runcore.AdoptPollInterval when > 0 (tests shrink it).
 	adoptPoll time.Duration
 	// QuotaCheck is the account-quota admission gate (runcore.CheckQuota), run
 	// before the slot: a fresh reading below the floor refuses Start with a
 	// *runcore.LowQuotaError and stamps nothing. nil ⇒ runcore.CheckQuota.
 	QuotaCheck runcore.QuotaCheckFunc
+	// AccountCheck is the account circuit-breaker gate (runcore.CheckAccount), run
+	// right after QuotaCheck and before the slot: an account whose breaker is open
+	// refuses Start with a *runcore.AccountBreakerError and stamps nothing.
+	// nil ⇒ runcore.CheckAccount.
+	AccountCheck runcore.AccountCheckFunc
 }
 
 // NewService builds a phase-run service. The caller wires DB + Run
@@ -200,13 +348,14 @@ type Service struct {
 // production impls.
 func NewService(db *sql.DB, r Runner, wt runcore.WorktreeManager) *Service {
 	return &Service{
-		DB:         db,
-		Run:        r,
-		Wt:         wt,
-		UUID:       runcore.NewUUID,
-		now:        time.Now,
-		Slots:      runcore.NewSlots(0),
-		QuotaCheck: runcore.CheckQuota,
+		DB:           db,
+		Run:          r,
+		Wt:           wt,
+		UUID:         runcore.NewUUID,
+		now:          time.Now,
+		Slots:        runcore.NewSlots(0),
+		QuotaCheck:   runcore.CheckQuota,
+		AccountCheck: runcore.CheckAccount,
 	}
 }
 
@@ -214,6 +363,78 @@ func NewService(db *sql.DB, r Runner, wt runcore.WorktreeManager) *Service {
 const Engine = "phaserun"
 
 func (s *Service) slotKey(phaseID int64) string { return runcore.SlotKey(Engine, phaseID) }
+
+// reserve admits one run of kind under key: a typed reservation from the
+// Requests seam, or — with none wired — TryAcquire, the pre-pool admission.
+// Both answer at once (ErrBusy, a *runcore.NoSlotError, or a ledger failure);
+// neither ever waits for room.
+//
+// The returned grant is what the spawn carries (runcore.Spec.Grant). It is nil
+// on the TryAcquire path: that grant records no budget, and reading its zeros
+// as one would switch every rule off for the session — runcore's adoptedBudget
+// treats it the same way.
+//
+// override is the share a phase doc asked for (resolveResources), already judged
+// inside the daemon's bounds; nil takes the kind's profile.
+func (s *Service) reserve(key, uuid, kind string, override *runcore.Share, cancel context.CancelFunc) (release func(), grant *runcore.Grant, err error) {
+	if s.Requests == nil {
+		release, err = s.Slots.TryAcquire(key, uuid, cancel)
+		return release, nil, err
+	}
+	req := s.Requests(kind, override)
+	req.Key, req.UUID, req.Cancel = key, uuid, cancel
+	g, release, err := s.Slots.Reserve(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	return release, &g, nil
+}
+
+// stageGrant is the grant of a stage session — the phase reviewer or the
+// verifier — that runs while this phase's slot is still held: runAndHandle's
+// defer releases the slot only after its review and verify stages, and a
+// re-verification or repeated review holds the slot it was admitted with for
+// as long as its judge runs. The stage runs INSIDE that reservation (resource
+// pool D-1, three-engines-inherit): Grant.Derive, kind "verify", a budget no
+// larger than the phase's and nothing reserved on top.
+//
+// nil — grant-less, the landed per-spawn budget — when the Requests seam is not
+// wired (the holder was admitted through TryAcquire and records no budget), or
+// when no reservation is held under the phase's key (nothing to derive from).
+func (s *Service) stageGrant(phaseID int64, uuid string) *runcore.Grant {
+	if s.Requests == nil || s.Slots == nil {
+		return nil
+	}
+	parent, ok := s.Slots.GrantOf(s.slotKey(phaseID))
+	if !ok {
+		return nil
+	}
+	p := s.Requests(poolcfg.KindVerify, nil)
+	g := parent.Derive(poolcfg.KindVerify, uuid, runcore.Share{Workers: p.BudgetWorkers, MemMB: p.BudgetMemMB})
+	return &g
+}
+
+// planReviewUnpooledKey names a plan branch review in the pool's unpooled list.
+func planReviewUnpooledKey(taskID int64) string {
+	return "planreview:" + strconv.FormatInt(taskID, 10)
+}
+
+// unpooledGrant is the grant of a session this service spawns OUTSIDE any
+// reservation — the plan branch review — and the untrack that ends its listing
+// in the pool's status: the kind's profile budget, nothing reserved. (nil, a
+// no-op) without the Requests seam: the landed per-spawn budget, unlisted.
+func (s *Service) unpooledGrant(kind, key, uuid string) (*runcore.Grant, func()) {
+	if s.Requests == nil {
+		return nil, func() {}
+	}
+	req := s.Requests(kind, nil)
+	req.Key, req.UUID = key, uuid
+	g := runcore.UnpooledGrant(req)
+	if s.Slots == nil {
+		return &g, func() {}
+	}
+	return &g, s.Slots.TrackUnpooled(g)
+}
 
 func (s *Service) clock() time.Time {
 	if s.now != nil {
@@ -235,6 +456,8 @@ func (s *Service) notify(taskID int64) {
 // phaseInfo is the Start admission read: the phase joined to its epic task and
 // project.
 type phaseInfo struct {
+	// ID is the epic_phases row id loadPhase was asked for.
+	ID              int64
 	WorkspaceTaskID int64
 	Seq             int
 	DocPath         string
@@ -263,18 +486,106 @@ type phaseInfo struct {
 	RunBranch string
 	// Name is the phase's title, which is what the verifier is told it is grading.
 	Name string
+	// LentDoc is the doc's text as Start lent it into the worktree — the guard
+	// check's canonical copy (guardcheck.go). "" for a run Start did not lend.
+	LentDoc string
+	// QualityLevel is the run's effective quality level, resolved and stamped by
+	// Start (quality.go). The copy-back freezes the criteria at standard and above
+	// (criteria_freeze.go). "" (off) for a run Start did not open.
+	QualityLevel quality.Level
 	// VerifyMode is the phase DOC's opt-in to post-run verification
 	// (`**Verify:** strict`, wsingest.ParseDocVerify), off|normal|strict. Read at
 	// ADMISSION, not at exit: the mode that was in effect when the operator pressed
 	// Run is the contract this run answers to, and a doc rescan mid-run must not
 	// retroactively decide the run should (or should not) have been graded.
 	VerifyMode string
+	// ReviewMode is the phase DOC's opt-in to the review stage (`**Review:** on`,
+	// wsingest.ParseDocReview; epic_phases.review_mode, migration 0106), on|off.
+	// Read at admission for the reason VerifyMode is.
+	ReviewMode string
+	// TDDMode is the phase DOC's opt-in to the deterministic test-first check
+	// (`**TDD:** on`, wsingest.ParseTDD; epic_phases.tdd_mode, migration 0142),
+	// on|off, and TDDAllow the red-commit tests the doc nevertheless releases
+	// (`**TDD allow:**`). Both read at admission for the reason VerifyMode is: the
+	// contract in force when the operator pressed Run is the one this run answers
+	// to, and a rescan mid-run must not retroactively change it.
+	TDDMode  string
+	TDDAllow []string
+	// TestWriter is the strict test-writer stage's run-start decision
+	// (testWriterApplies), made ONCE by Start from the level it resolved — `auto`
+	// included — and TestWriterSuites the suites it was made with, which the stage
+	// writes for and checks against. false for a run Start did not open.
+	TestWriter       bool
+	TestWriterSuites []tddcheck.Suite
 	// DocModel is the RAW model the phase DOC declares (`**Model:** opus`,
 	// wsingest.ParseModel; epic_phases.doc_model, migration 0069) — rung 2 of the
 	// model ladder. "" when the doc declares nothing. Unvalidated on the way in:
 	// resolveModel is the one place that judges it, and it fails the run rather than
 	// dropping it.
 	DocModel string
+	// RunStartPoint is the SHA the PREVIOUS run's worktree was pinned to
+	// (run_start_point, migration 0057); "" for a phase that never ran. Start hands
+	// it to the branch reclaim: a leftover branch that was stacked on a dependency
+	// carries that dependency's commits, and without the start point they would be
+	// counted as this phase's own unmerged work.
+	RunStartPoint string
+	// RunError, RunEndedAt and RunBlockedFingerprint describe how the previous run
+	// ended. They are read for one decision — the blocked re-run guard (blocked.go)
+	// — and are all "" for a phase that never ran. RunError is the blocked run's
+	// reason; RunEndedAt (RFC 3339) is when it blocked; RunBlockedFingerprint
+	// (migration 0092) is the situation it blocked in.
+	RunError              string
+	RunEndedAt            string
+	RunBlockedFingerprint string
+	// LandingState is epic_phases.landing_state (migration 0103), read for one
+	// decision: a phase the operator RETURNED (landingReturned) is admitted as a
+	// returned run whoever starts it — see StartWith.
+	LandingState string
+}
+
+// landingReturned is the landing state POST …/land {action:"return"} stamps and
+// the end of the returned run clears (landingAfterReturnedRun).
+const landingReturned = "returned"
+
+// StartOptions are the operator's choices for one run. The zero value is a plain
+// "Run phase": no model or effort picked, no override of any guard.
+type StartOptions struct {
+	// Model and Effort are the request rungs of their ladders ("" = not chosen);
+	// see resolveModel and resolveEffort.
+	Model  string
+	Effort string
+	// Force runs a phase the blocked re-run guard would refuse: its last run ended
+	// blocked and nothing has changed since. It overrides that ONE refusal and no
+	// other — a forced run still answers to every other gate.
+	Force bool
+	// Returned: the operator sent the phase back with feedback (POST …/land
+	// {action:"return"}, which has just appended a `## Operator feedback` section
+	// to the doc). It bypasses the blocked re-run guard only, like Force, and asks
+	// the prompt to point at the feedback section (ReturnedNote). It also lets the
+	// run continue on the phase's own run branch when that branch holds the
+	// previous run's commits — the work being returned — instead of refusing it as
+	// a dirty branch (see continueOwnBranch).
+	//
+	// StartWith also sets it on its own for a phase whose landing_state is still
+	// `returned`, so the run the feedback asked for is the one a later plain start
+	// gets when the return endpoint's own start was refused.
+	Returned bool
+	// ReviewFix: this run is the ONE fix re-run the review stage starts after a
+	// FAIL verdict (reviewRun). It implies Returned — the same continuation of the
+	// phase's own branch and the same blocked-guard bypass — but points the prompt
+	// at the doc's latest `kind: review` block (ReviewFixNote) instead of the
+	// operator's feedback, and it is the only kind of run that keeps
+	// review_fix_round: every other run resets it to 0 when it opens, so a later
+	// review may again start one fix.
+	ReviewFix bool
+	// TDDFix: this run is an automatic fix round the test-first stage starts
+	// after a fixable verdict (tdd_rounds.go). Like ReviewFix it implies Returned
+	// — the phase's own branch is continued, which is the point: the fix is new
+	// commits on top of the history that failed — and its prompt opens with what
+	// the check found (TDDFixNote). It is the only kind of run that keeps
+	// tdd_fix_round; every other run resets it, so a later failure earns its
+	// rounds again.
+	TDDFix bool
 }
 
 // runRoot resolves the repository this phase runs in: what the phase doc declares
@@ -389,7 +700,7 @@ func resolveModel(choice, docModel, docPath, routed string) (string, error) {
 	if r := strings.TrimSpace(routed); r != "" {
 		return r, nil
 	}
-	if env := strings.TrimSpace(os.Getenv(modelEnv)); env != "" {
+	if env := strings.TrimSpace(settings.Getenv(modelEnv)); env != "" {
 		return env, nil
 	}
 	return planning.DefaultModel, nil
@@ -465,6 +776,119 @@ func resolveEffort(choice, doc, docPath, routed string) (string, error) {
 	return claudeflags.Effort(effortEnv, DefaultEffort), nil
 }
 
+// Resource fields a DocResourcesError names.
+const (
+	ResourceFieldWorkers = "workers"
+	ResourceFieldMem     = "mem"
+)
+
+// minDocMemMB is the smallest memory share a phase doc may ask for, in MB.
+const minDocMemMB = 512
+
+// DocResourcesError: the phase DOC's `**Resources:**` row cannot be granted —
+// it does not parse, or one of its values is outside the daemon's bounds. The
+// twin of DocEffortError: a defect in the plan, refused at admission naming the
+// document, the value and the range, so nobody silently gets less than they
+// asked for. Never clamped.
+type DocResourcesError struct {
+	// Doc is the phase doc's absolute path.
+	Doc string
+	// Declared is the row's value, verbatim.
+	Declared string
+	// Field is the out-of-bounds key (ResourceFieldWorkers | ResourceFieldMem);
+	// "" when the row does not parse.
+	Field string
+	// Value is what the doc asks for that field (workers, or MB); Min..Max the
+	// range it must sit in. All 0 when the row does not parse.
+	Value, Min, Max int
+	// parseErr is the grammar's complaint when the row does not parse.
+	parseErr error
+}
+
+func (e *DocResourcesError) Error() string {
+	if e.parseErr != nil {
+		return fmt.Sprintf("phase doc %s declares **Resources:** %q, which does not parse: %v — fix the line in the doc",
+			e.Doc, e.Declared, e.parseErr)
+	}
+	unit := ""
+	if e.Field == ResourceFieldMem {
+		unit = " MB"
+	}
+	return fmt.Sprintf("phase doc %s declares **Resources:** %q, but %s must be between %d and %d%s — fix the line in the doc",
+		e.Doc, e.Declared, e.Field, e.Min, e.Max, unit)
+}
+
+// resolveResources judges a phase doc's `**Resources:**` request against the
+// daemon's bounds in snap and returns the share the run reserves instead of the
+// phase profile — nil when the doc declares nothing (or nothing that applies).
+//
+// A key the doc leaves out takes the phase profile's value. Bounds: workers
+// 1 … min(override.max_workers, pool.workers); mem 512 … min(override.max_mem_mb,
+// pool.mem_mb) MB. Outside them, or a row that does not parse, is a
+// *DocResourcesError — never clamped. A key whose pool rule is off
+// (WorkersOff / MemOff) reserves nothing either way: it is ignored, with one
+// log line naming what was ignored.
+func resolveResources(doc, docPath string, snap poolcfg.Snapshot) (*runcore.Share, error) {
+	declared := strings.TrimSpace(wsingest.ParseResources(doc))
+	if declared == "" {
+		return nil, nil
+	}
+	asked, err := wsingest.ParseResourcesValue(declared)
+	if err != nil {
+		return nil, &DocResourcesError{Doc: docPath, Declared: declared, parseErr: err}
+	}
+	p := snap.Share(poolcfg.KindPhase)
+	share := runcore.Share{Workers: p.Workers, MemMB: p.MemMB}
+	applied := false
+	var ignored []string
+	check := func(field string, v, lo, hi int) error {
+		if v < lo || v > hi {
+			return &DocResourcesError{Doc: docPath, Declared: declared, Field: field, Value: v, Min: lo, Max: hi}
+		}
+		return nil
+	}
+	if asked.Workers != nil {
+		if snap.WorkersOff {
+			ignored = append(ignored, "workers (the worker rule is off)")
+		} else {
+			if err := check(ResourceFieldWorkers, *asked.Workers, 1, min(snap.OverrideMaxWorkers, snap.PoolWorkers)); err != nil {
+				return nil, err
+			}
+			share.Workers, applied = *asked.Workers, true
+		}
+	}
+	if asked.MemMB != nil {
+		if snap.MemOff {
+			ignored = append(ignored, "mem (the memory rule is off)")
+		} else {
+			if err := check(ResourceFieldMem, *asked.MemMB, minDocMemMB, min(snap.OverrideMaxMemMB, snap.PoolMemMB)); err != nil {
+				return nil, err
+			}
+			share.MemMB, applied = *asked.MemMB, true
+		}
+	}
+	if len(ignored) > 0 {
+		log.Printf("phaserun: phase doc %s: **Resources:** %q: ignored %s", docPath, declared, strings.Join(ignored, ", "))
+	}
+	if !applied {
+		return nil, nil
+	}
+	return &share, nil
+}
+
+// docResources is resolveResources against the live pool settings. With no pool
+// wired nothing reserves a share, so a declaration has nothing to override: it
+// is ignored with a log line rather than refused.
+func (s *Service) docResources(doc, docPath string) (*runcore.Share, error) {
+	if s.Pool == nil || s.Requests == nil {
+		if declared := wsingest.ParseResources(doc); declared != "" {
+			log.Printf("phaserun: phase doc %s: **Resources:** %q ignored — no resource pool is wired", docPath, declared)
+		}
+		return nil, nil
+	}
+	return resolveResources(doc, docPath, s.Pool())
+}
+
 // Start admits a run for a phase: gates (single-flight, deps, doc, path), then
 // acquires a worktree, stamps run_state='running', and spawns the headless
 // executor. Returns the pre-generated session uuid so the caller answers 202
@@ -474,7 +898,17 @@ func resolveEffort(choice, doc, docPath, routed string) (string, error) {
 // model and effort are the operator's choices for THIS run ("" = none, for
 // either). resolveModel and resolveEffort above own the two ladders and both run
 // before anything is acquired or stamped, so a bad value in either costs nothing.
+//
+// It is StartWith without the force override — what every caller that is not the
+// operator pressing "run anyway" wants.
 func (s *Service) Start(phaseID int64, model, effort string) (sessionUUID string, err error) {
+	return s.StartWith(phaseID, StartOptions{Model: model, Effort: effort})
+}
+
+// StartWith is Start with every per-run choice the operator can make, including
+// Force (see StartOptions). Start's contract above is this function's.
+func (s *Service) StartWith(phaseID int64, opts StartOptions) (sessionUUID string, err error) {
+	model, effort := opts.Model, opts.Effort
 	// loadPhase is a pure READ — one SELECT, no stamp, no acquire — and rung 2 of
 	// the ladder lives on the row it returns (epic_phases.doc_model), so model
 	// resolution cannot precede it. It sits right after the already-running gates
@@ -488,6 +922,19 @@ func (s *Service) Start(phaseID int64, model, effort string) (sessionUUID string
 	}
 	if info.RunState == "running" {
 		return "", ErrRunning
+	}
+	// A phase still marked returned is waiting for the run its operator's feedback
+	// asked for: the start the return endpoint made may have been refused (no free
+	// slot, a quota gate, …) after the feedback was written and the phase stamped.
+	// Whoever starts it next (a plain Run, a retry) starts THAT run — the prompt
+	// points at the feedback, the blocked guard is bypassed and the own branch is
+	// continued — exactly as if the return endpoint's own start had been admitted.
+	// Force is untouched.
+	if info.LandingState == landingReturned {
+		opts.Returned = true
+	}
+	if opts.ReviewFix || opts.TDDFix {
+		opts.Returned = true
 	}
 	// The mirror of planrun's phaseRunActive gate: refuse while the whole plan is
 	// being run. Both directions are needed — one of them alone is not "mostly
@@ -535,6 +982,24 @@ func (s *Service) Start(phaseID int64, model, effort string) (sessionUUID string
 	if err != nil {
 		return "", err
 	}
+	// The doc's `**Resources:**` request, judged beside effort for the same
+	// reason: it reads the body, and a bad row must cost nothing — no account
+	// probe, no slot, no worktree, no stamp. nil = the kind's profile applies.
+	resources, err := s.docResources(string(doc), info.DocPath)
+	if err != nil {
+		return "", err
+	}
+	// The two doc-declared gates a run cannot get past by working (phase-run
+	// outcomes plan, phase 3): a date that has not come, and criteria only a human
+	// can close. Together they were 16 of the 24 repeated no-progress runs the
+	// review counted — each one a full spawn ending PHASE BLOCKED. Admission
+	// verdicts like the model/effort ones: read from the doc already in hand,
+	// before the slot, the worktree and any stamp. Force does NOT lift them (it
+	// overrides the blocked re-run guard and nothing else); the operator edits the
+	// doc instead — the gate is IN the doc.
+	if err := admitDocGates(string(doc), opts.Returned, s.clock); err != nil {
+		return "", err
+	}
 	// Resolve the repository BEFORE anything hands a path to git: projects.path is
 	// the project ROOT, which for a multi-repo project is not a checkout at all, and
 	// handing it to the branch probe is what made every run in such a project die
@@ -545,13 +1010,57 @@ func (s *Service) Start(phaseID int64, model, effort string) (sessionUUID string
 	if err != nil {
 		return "", err
 	}
+	// Where the run starts. The dependency gate above accepts TICKED criteria, and
+	// a dependency can be fully ticked on a run branch nobody merged — so the tree
+	// this run would get from the repo's branch tip may not contain the work it
+	// depends on. Base resolution answers with a dependency branch to stack on, or
+	// refuses (*DepsUnmergedError) when the unmerged branches diverged and there is
+	// no single commit to start from. Still an admission verdict: read-only, ahead
+	// of the slot, the worktree and every stamp. It sits here because it is the
+	// first line that knows the repository, and ahead of the two account gates
+	// because those can spend a probe on an account this run would never use.
+	base, err := s.resolveRunBase(info)
+	if err != nil {
+		return "", err
+	}
+	// The decision hold (verify-not-trust phase 2): a phase whose doc declares
+	// `**Depends on decisions:**` on a decision still undecided AND expensive to
+	// change must not be built on a guess. Right after deps-unmerged — both answer
+	// "is what this phase stands on settled?" — and, like it, read-only and ahead of
+	// the slot, the worktree and every stamp. (The model gate cannot come after it:
+	// resolveModel runs first by design, see above.) Force does not lift it.
+	if hold, err := DecisionHold(s.DB, phaseID); err != nil {
+		return "", err
+	} else if hold != nil {
+		return "", hold
+	}
+	// The blocked re-run guard: a phase whose last run ended blocked, re-run with
+	// nothing changed, reaches the same block at the price of a full run. Refused
+	// here — after base resolution, because where the run would start is one of the
+	// things that may have changed — unless the operator forces it or the cooldown
+	// has lapsed (blocked.go).
+	// A returned phase bypasses it like a forced one: the operator's feedback IS
+	// the change since the block.
+	if err := s.checkBlockedUnchanged(info, base, string(doc), opts.Force || opts.Returned); err != nil {
+		return "", err
+	}
 	// Account quota: the last admission verdict before the slot. A fresh reading
 	// below the floor is refused as itself (*runcore.LowQuotaError — the API
 	// renders 429 with the reset time); unknown headroom admits. Nothing is
 	// stamped and no slot is taken, exactly like ErrNoSlot. Wall-clock time, not
 	// s.clock(): account_quota's fetched_at is the poller's wall time, and the
 	// service clock is the run's stamp source (budget.Started reads it below).
-	if err := runcore.CheckQuotaWith(s.QuotaCheck, s.DB, runcore.AccountFor(info.ProjectPath), time.Now()); err != nil {
+	account := runcore.AccountFor(info.ProjectPath)
+	if err := runcore.CheckQuotaWith(s.QuotaCheck, s.DB, account, time.Now()); err != nil {
+		return "", err
+	}
+	// Account circuit breaker: the same posture one gate later. An account that
+	// cannot run — its login is gone, its access was refused, it hit a usage
+	// limit — is refused as itself (*runcore.AccountBreakerError — the API
+	// renders 409 account-breaker), before the slot and the worktree, so a phase
+	// is never spent on it. It may first probe the account (once per account per
+	// SWARMERY_PREFLIGHT_TTL); an account it cannot judge is admitted.
+	if err := runcore.CheckAccountWith(context.Background(), s.AccountCheck, s.DB, account, time.Now()); err != nil {
 		return "", err
 	}
 
@@ -560,23 +1069,33 @@ func (s *Service) Start(phaseID int64, model, effort string) (sessionUUID string
 	// daemon-wide (runcore.Slots), so this is also where a phase run finally
 	// respects a budget: it used to be bounded by nothing, and ten phases started
 	// from the UI were ten `claude` processes on one machine.
+	//
+	// A phase run reserves the "phase" share of the pool. Reject, not queue
+	// (README A-6): a full pool is answered at once, for the reason
+	// runcore.Slots.TryAcquire's comment gives.
 	uuid := s.UUID()
 	ctx, cancel := context.WithCancel(context.Background())
-	releaseSlot, err := s.Slots.TryAcquire(s.slotKey(phaseID), uuid, cancel)
+	releaseSlot, grant, err := s.reserve(s.slotKey(phaseID), uuid, poolcfg.KindPhase, resources, cancel)
 	if err != nil {
 		cancel()
 		// ErrBusy is this phase already running — the sentinel the API already
 		// renders as "already-running". ErrNoSlot is a FULL POOL, a different answer
-		// that travels as itself (it names its holders) and must never be reported as
-		// a failed run: nothing was stamped, and the caller may simply retry.
+		// that travels as itself (it names the short resource and its holders) and
+		// must never be reported as a failed run: nothing was stamped, and the caller
+		// may simply retry.
 		if errors.Is(err, runcore.ErrBusy) {
 			return "", ErrRunning
 		}
 		return "", err
 	}
 
+	// The executor owns the phase doc from here until the run's exit is stamped
+	// (ExecutorInFlight): set with the slot, so an answer can never slip in between
+	// the slot and the spawn. Every admission refusal below clears it with the slot.
+	s.executing.Store(phaseID, struct{}{})
 	release := func() {
 		cancel()
+		s.executing.Delete(phaseID)
 		releaseSlot()
 	}
 
@@ -587,14 +1106,32 @@ func (s *Service) Start(phaseID int64, model, effort string) (sessionUUID string
 	// The name comes from runcore, which owns the one derivation worktree.Acquire
 	// performs (taskName ⇒ swarm/<taskName>): the pair below must agree, and when the
 	// literals were spelled out here that agreement was a comment rather than code.
+	//
+	// Both reclaims below measure against the start point the previous run RECORDED
+	// (run_start_point), when there is one. A previous run that was stacked on a
+	// dependency branch left a branch carrying that dependency's commits; counted
+	// against the repo's base branch alone they read as this phase's unmerged work,
+	// and a retry of a run that committed nothing is refused as a dirty branch.
 	taskName := runcore.PhaseTaskName(phaseID)
 	branch := runcore.PhaseBranch(phaseID)
-	ahead, err := s.Wt.ReclaimEmptyBranch(info.RepoRoot, branch)
+	ahead, err := s.reclaimEmptyBranch(info.RepoRoot, branch, info.RunStartPoint)
 	if err != nil {
 		release()
 		return "", fmt.Errorf("reclaim run branch: %w", err)
 	}
-	if ahead > 0 {
+	// A RETURNED phase's branch holding commits is not a collision: those commits
+	// are the work the operator reviewed and sent back, and the run continues on
+	// them (continueOwnBranch). Every other run still refuses. No Git seam ⇒ no tip
+	// to continue from ⇒ the refusal stands.
+	//
+	// The same holds for the re-run of a phase whose blocked run's stop the operator
+	// has since answered (stopdecision.go): the stopped run's partial commits are
+	// what the answer lets the next run finish.
+	ownTip := ""
+	if ahead > 0 && (opts.Returned || s.stopAnsweredSinceBlock(phaseID, info)) {
+		ownTip = s.branchTip(info.RepoRoot, branch)
+	}
+	if ahead > 0 && ownTip == "" {
 		release()
 		return "", &BranchDirtyError{Branch: branch, CommitsAhead: ahead, Base: s.baseBranch(info.RepoRoot)}
 	}
@@ -607,7 +1144,7 @@ func (s *Service) Start(phaseID int64, model, effort string) (sessionUUID string
 	// contract the deterministic branch gets, applied to the branch that actually holds
 	// the commits.
 	if prev := info.RunBranch; prev != "" && prev != branch {
-		prevAhead, err := s.Wt.ReclaimEmptyBranch(info.RepoRoot, prev)
+		prevAhead, err := s.reclaimEmptyBranch(info.RepoRoot, prev, info.RunStartPoint)
 		if err != nil {
 			release()
 			return "", fmt.Errorf("reclaim previous run branch %s: %w", prev, err)
@@ -618,10 +1155,49 @@ func (s *Service) Start(phaseID int64, model, effort string) (sessionUUID string
 		}
 	}
 
-	acq, err := s.Wt.Acquire(info.RepoRoot, info.ProjectSlug, taskName)
+	// Pinned to the dependency tip base resolution chose, or to the repo's current
+	// branch tip when it chose none (StartRef "" — exactly the old Acquire).
+	// A returned run continuing on its own branch starts at that branch's tip
+	// instead — which already contains whatever it was stacked on.
+	startRef := base.StartRef
+	var acq worktree.Acquired
+	if ownTip != "" {
+		startRef = ownTip
+		acq, err = s.continueOwnBranch(info.RepoRoot, info.ProjectSlug, taskName, branch, ownTip)
+	} else {
+		acq, err = s.acquire(info.RepoRoot, info.ProjectSlug, taskName, startRef)
+	}
 	if err != nil {
 		release()
 		return "", fmt.Errorf("worktree acquire: %w", err)
+	}
+	// A FRESH worktree is cut from base.StartRef, so its start point is that SHA.
+	// A different start point means the manager WARM-REUSED a leftover worktree of
+	// this phase (a crashed run's), whose branch forks from the dependency earlier
+	// than the dependency's current tip — AcquireAt reports that fork point. The
+	// tree is then missing dependency work the run was resolved to start on, and
+	// the prompt below would call it "stacked" regardless. Refuse instead.
+	//
+	// The worktree is deliberately NOT removed: this call did not create it, and it
+	// may hold the only copy of the crashed run's uncommitted work. The slot is
+	// released and nothing is stamped, exactly as for every refusal above.
+	if startRef != "" && acq.StartPoint != startRef {
+		release()
+		return "", fmt.Errorf("worktree acquire: %w: a leftover worktree of this phase at %s (branch %s) forks from %s at %s "+
+			"and does not contain that branch's current tip %s — finish or remove the leftover worktree "+
+			"(`git worktree remove`, after saving anything in it worth keeping), then run the phase again",
+			ErrCannotStack, acq.Path, acq.Branch, base.StackedOn, acq.StartPoint, startRef)
+	}
+	// The continued run's own start point is the one the phase's work started
+	// after — the previous run's recorded start, not the tip it continues from —
+	// so the verifier, the review diff and the landing body keep measuring the
+	// WHOLE phase rather than only what this run adds.
+	if ownTip != "" && info.RunStartPoint != "" {
+		acq.StartPoint = info.RunStartPoint
+	}
+	if ownTip != "" {
+		log.Printf("phaserun: phase=%d returned or stop answered by the operator: continuing on its own branch %s at %s (%d commit(s) of earlier work)",
+			phaseID, branch, ownTip, ahead)
 	}
 
 	// run_checkboxes_before=checkboxes_done snapshots the ticked-criteria baseline
@@ -649,15 +1225,37 @@ func (s *Service) Start(phaseID int64, model, effort string) (sessionUUID string
 	// the deadline for the whole loop rather than giving each continuation a fresh
 	// full window. Reading the clock a second time would put the prompt's
 	// "started" a tick after the column's, for no gain.
+	//
+	// run_blocked_fingerprint is cleared in the same statement: it describes the
+	// situation the PREVIOUS run blocked in, and a row that is running has no
+	// blocked run to guard against. stamp() writes a new one if this run blocks too.
 	budget := runcore.Budget{Timeout: timeoutFromEnv(), Started: s.clock()}
+	// The phase's effective quality level, stamped with the run that it describes
+	// (quality.go). Resolved here, after admission, so a refused start stamps
+	// nothing.
+	qres := s.resolveQuality(phaseID, info, string(doc))
 	if _, err := s.DB.Exec(`
 		UPDATE epic_phases
 		   SET run_state='running', run_session_uuid=?, run_started_at=?,
 		       run_error=NULL, run_ended_at=NULL, run_branch=?,
 		       run_start_point=NULLIF(?, ''),
 		       run_checkboxes_before=checkboxes_done, run_checkboxes_after=NULL,
-		       run_effort=NULLIF(?, '')
-		 WHERE id=?`, uuid, budget.Started.UTC().Format(time.RFC3339), branch, acq.StartPoint, runEffort, phaseID); err != nil {
+		       run_effort=NULLIF(?, ''), run_blocked_fingerprint=NULL,
+		       review_fix_round=CASE WHEN ? = 1 THEN review_fix_round ELSE 0 END,
+		       tdd_fix_round=CASE WHEN ? = 1 THEN tdd_fix_round ELSE 0 END,
+		       tdd_verdict=CASE WHEN ? = 1 THEN tdd_verdict ELSE '' END,
+		       tdd_detail=CASE WHEN ? = 1 THEN tdd_detail ELSE '' END,
+		       tdd_head=CASE WHEN ? = 1 THEN tdd_head ELSE '' END,
+		       quality_level=?, quality_source=?
+		 WHERE id=?`, uuid, budget.Started.UTC().Format(time.RFC3339), branch, acq.StartPoint, runEffort,
+		boolInt(opts.ReviewFix), boolInt(opts.TDDFix),
+		// The test-first verdict describes ONE run's history. Every run but a TDD
+		// fix round — which is answering that very verdict and whose prompt quotes
+		// it — clears it as it opens, so a run that then ends short of `done` (and
+		// is never checked) cannot leave an older `pass` standing for a branch that
+		// has changed since.
+		boolInt(opts.TDDFix), boolInt(opts.TDDFix), boolInt(opts.TDDFix),
+		string(qres.Level), qres.Source, phaseID); err != nil {
 		// Worktree FIRST, slot LAST — the same invariant runAndHandle's defer
 		// enforces. Releasing the slot while the worktree still exists lets a
 		// concurrent Start warm-reuse (worktree invariant 4) the deterministic
@@ -676,7 +1274,27 @@ func (s *Service) Start(phaseID int64, model, effort string) (sessionUUID string
 	// already stamped. runAndHandle links again at exit.
 	runcore.LinkSession(s.DB, Engine, info.WorkspaceTaskID, uuid)
 
-	log.Printf("phaserun: start phase=%d task=%d uuid=%s worktree=%q", phaseID, info.WorkspaceTaskID, uuid, acq.Path)
+	log.Printf("phaserun: start phase=%d task=%d uuid=%s worktree=%q quality=%s/%s", phaseID, info.WorkspaceTaskID, uuid, acq.Path,
+		qres.Level, qres.Source)
+	info.QualityLevel = qres.Level
+	// The strict test-writer stage (testwriter.go), decided ONCE per run start
+	// from the level just resolved and logged with its inputs. A run that starts
+	// a fresh branch forgets the previous run's stage: its commit is not on this
+	// branch. A continued branch keeps its record — its first commit is still the
+	// stage's.
+	if ownTip == "" {
+		s.clearTestWriter(phaseID)
+	}
+	if info.TDDMode == TDDOn || qres.Level == quality.Strict {
+		suites := tddcheck.Suites(projectJSONPaths(info)...)
+		applies, why := testWriterApplies(qres.Level, info.TDDMode, suites, ownTip == "")
+		if applies && s.TestWriter == nil {
+			log.Printf("warning: phaserun: phase=%d the test-writer stage applies (%s) but is not wired — the executor writes its own tests", phaseID, why)
+			applies = false
+		}
+		info.TestWriter, info.TestWriterSuites = applies, suites
+		log.Printf("phaserun: phase=%d test-writer=%v (%s source=%s)", phaseID, applies, why, qres.Source)
+	}
 	s.notify(info.WorkspaceTaskID)
 
 	// Lend the phase doc INTO the worktree and quote it by its relative path.
@@ -688,8 +1306,18 @@ func (s *Service) Start(phaseID int64, model, effort string) (sessionUUID string
 	docRel, lendErr := worktree.LendPlanDoc(acq.Path, info.DocPath)
 	if lendErr != nil {
 		log.Printf("warning: phaserun: phase=%d could not lend the plan doc into %s: %v", phaseID, acq.Path, lendErr)
+	} else if lent, err := os.ReadFile(filepath.Join(acq.Path, docRel)); err == nil {
+		info.LentDoc = string(lent)
 	}
-	prompt := BuildPromptIn(docRel, filepath.Base(info.DocPath), string(doc), info.RepoRoot, info.ProjectPath, acq.Path, budget)
+	if base.StackedOn != "" {
+		log.Printf("phaserun: phase=%d stacked on %s at %s (its dependency is not merged into %q)",
+			phaseID, base.StackedOn, acq.StartPoint, base.BaseBranch)
+	}
+	// The decisions this run builds on (stopdecision.go): the cheap ones its doc
+	// depends on that nobody answered, and the operator's answers to this phase's
+	// earlier stops. "" for most phases, which keeps their prompt unchanged.
+	prompt := buildPromptLeveled(info.QualityLevel, docRel, filepath.Base(info.DocPath), string(doc), info.RepoRoot, info.ProjectPath, acq.Path, base.StackedOn, s.runNoteFor(phaseID, info, opts),
+		s.decisionsNoteFor(phaseID, info.WorkspaceTaskID), budget)
 	// After run_session_uuid is stamped (so every lesson_uses row names a run the
 	// pending-session registry already answers for) and before the spawn.
 	if s.InjectLessons != nil {
@@ -712,6 +1340,11 @@ func (s *Service) Start(phaseID int64, model, effort string) (sessionUUID string
 		// operator asked for "off". Continuations copy this whole spec, so they
 		// inherit both picks.
 		Effort: runEffort,
+		// The operator sent this phase back; the prompt above already says so.
+		Returned: opts.Returned,
+		// The admission grant: the session budget fixed at the reservation above.
+		// Continuations copy the spec, so a resumed session keeps it too.
+		Grant: grant,
 	}
 	if spec.SettingsFile != "" {
 		log.Printf("phaserun: phase=%d inheriting project settings %s (worktree is a checkout of %s)",
@@ -724,7 +1357,7 @@ func (s *Service) Start(phaseID int64, model, effort string) (sessionUUID string
 	// model/effort ladders have been walked, so a refused Start leaves no row and
 	// the record names exactly what spec carries. Never changes spec; off ⇒
 	// nothing computed or written.
-	s.recordRoute(phaseID, model, effort, string(doc), info, spec, rt)
+	s.recordRoute(phaseID, model, info, spec, rt)
 	s.spawn(func() { s.runAndHandle(ctx, cancel, releaseSlot, phaseID, info, acq, spec, docRel, budget) })
 	return uuid, nil
 }
@@ -736,6 +1369,10 @@ func (s *Service) runAndHandle(ctx context.Context, cancel context.CancelFunc, r
 	// worth grading: a cancelled or crashed executor may have left the tree mid-edit,
 	// and a verdict on that measures the interruption, not the work.
 	endState := ""
+	// How the run settled, beyond its state: the stamped reason and whether D1
+	// read a `partial` run as asking the operator a question. The stop stage
+	// turns every run that ends waiting on the operator into a decision.
+	endDetail, endAsked := "", false
 	// The executor ticks and writes its report in the LENT copy inside the
 	// worktree; returnDoc copies that back over the workspace document. It runs
 	// once, as early as the run's exit allows, because two readers downstream
@@ -757,9 +1394,30 @@ func (s *Service) runAndHandle(ctx context.Context, cancel context.CancelFunc, r
 	// copy-back: a continuation ticks further criteria inside the worktree, and
 	// the next iteration decides from the workspace copy, so a once-only closure
 	// would make every continuation invisible to the very check that ordered it.
-	returnDocNow := func() {
+	//
+	// The copy-back is held under the doc's lock, so it never interleaves with a
+	// daemon-side rewrite of the same doc (rewriteDoc).
+	//
+	// At quality standard and above it freezes the acceptance criteria
+	// (criteria_freeze.go): the lent labels come back, the executor's ticks stay,
+	// and what was undone is recorded on the run for the reviewer. nil below
+	// standard, where the copy-back is byte for byte what it always was.
+	freeze := newCriteriaFreeze(info)
+	// The copy-back merges (doc_conflict.go): the doc as lent is the first base,
+	// and each copy-back advances it. It reports whether the returned copy
+	// conflicted with edits made to the workspace doc during the run — nothing
+	// was written then, and a doc-conflict decision is open.
+	dr := &docReturn{base: info.LentDoc}
+	returnDocNow := func() (conflict bool) {
 		docReturned = true
-		worktree.ReturnPlanDocLogged(fmt.Sprintf("phaserun phase=%d", phaseID), acq.Path, docRel, info.DocPath)
+		conflict = s.copyBack(phaseID, info, spec.SessionUUID, acq.Path, docRel, freeze, dr)
+		// The final phase may also write the plan's SUMMARY.md beside its lent
+		// doc (phase-guard.sh lends exactly that path); carry it into the plan
+		// directory. A no-op for every phase that wrote none.
+		if info.DocPath != "" {
+			worktree.ReturnPlanSummaryLogged(fmt.Sprintf("phaserun phase=%d", phaseID), acq.Path, filepath.Dir(info.DocPath))
+		}
+		return conflict
 	}
 	returnDoc := func() {
 		if docReturned {
@@ -767,17 +1425,82 @@ func (s *Service) runAndHandle(ctx context.Context, cancel context.CancelFunc, r
 		}
 		returnDocNow()
 	}
+	// The plan branch review (plan_review.go) must read the tips this phase hands
+	// over, so a run never fires it from the stamp: it fires from the tail of the
+	// defer, after the review stage, the verifier and releaseSlot. Two reasons.
+	// A `**Review:** on` phase waits for its own review — and, on a FAIL, for the
+	// fix re-run, whose completion triggers it instead — or the plan review would
+	// read a tip the phase reviewer may reject and fire again on the re-run. And
+	// planComplete treats a sibling whose slot is still held as in flight, so a
+	// phase that fired while holding its own slot through a minutes-long verify
+	// could leave two siblings each seeing the other busy and nobody firing: the
+	// last one to release its slot fires instead. Stamps outside a run (an adopted
+	// orphan, an operator's own stamp) keep the hook in stamp.
+	planReviewDue := false
+	// The strict test-writer stage's session (testwriter.go), "" when it did not
+	// run: linked to the plan at the exit, like the run's own, so its cost counts.
+	twSession := ""
+	stampRun := func(state, runError string) {
+		// The executor has handed the doc back for good: every arm stamps only
+		// after its last copy-back, and settle stamps only once it has decided not
+		// to resume the session again (a continuation edits the lent copy, and the
+		// copy-back after it would overwrite an answer written in between — which
+		// is why the copy-back itself does not clear this). From here an answer to a
+		// phase decision is accepted while review/verify still hold the slot.
+		s.executing.Delete(phaseID)
+		planReviewDue = s.stampRow(phaseID, info.DocPath, state, runError) && state == "done"
+	}
 	defer func() {
 		cancel()
 		// Safety net only: the normal path already returned the doc before
-		// stamping. Must stay AHEAD of verifyRun and removeWorktree.
+		// stamping. Must stay AHEAD of reviewRun, verifyRun and removeWorktree.
 		returnDoc()
+		// Idempotent: stampRun has normally cleared it; a panic before the stamp
+		// must not leave the phase looking executor-owned for ever.
+		s.executing.Delete(phaseID)
+		// The independent review FIRST, then the verifier: both read the worktree,
+		// and the review may leave it dirty only if the reviewer broke its
+		// read-only contract, in which case reviewRun has already restored it so
+		// the verifier grades the tree the executor left. A FAIL that asks for a
+		// fix re-run is acted on at the very END of this defer — the re-run needs
+		// this run's slot, which is released only below.
+		// The guard check before the review: the reviewer's prompt opens with what
+		// it found, and a run that touched protected paths raises its decision
+		// whatever it reported (D25 — no kill mid-run, the decision comes after).
+		guard := s.guardStage(phaseID, info, acq.StartPoint, acq.Path)
+		// An agent-declared stop (a blocked run's `kind: stop` block) becomes its
+		// decision right after the guard check, so a protected-path stop and the
+		// guard's own finding on the same run share one open decision.
+		s.stopStage(phaseID, info, runEnd{State: endState, Detail: endDetail, Asked: endAsked}, spec.SessionUUID, acq.Path, guard)
+		// The deterministic test-first check BEFORE the two agent stages: a phase
+		// whose history is not test-first already has its answer from git, and
+		// grading it first would spend two sessions on a verdict the operator is
+		// going to act on anyway. It reads its own temp worktree, never this one —
+		// see tdd.go.
+		tddVerdict, tddRan := s.tddStage(phaseID, info, acq, endState)
+		// A `**TDD:** off` phase has no red commit; its trace reads the tagged
+		// test files the run changed instead (spectrace.go). A TDD-on phase was
+		// traced inside the check, from the verdict it stamped.
+		if !tddRan {
+			s.specTraceUntested(phaseID, info, acq, endState)
+		}
+		// What the verdict leads to: nothing, the operator's decision, or one more
+		// round for the executor. A round that is going back to the executor is not
+		// graded — the review and the verifier would each spend a session on a
+		// tree the next round is about to change.
+		tddFix := s.tddFollowUp(phaseID, info, tddVerdict, tddRan)
+		reviewFix := false
+		if !tddFix {
+			_, reviewFix = s.guardedReviewRun(phaseID, info, acq, endState, guard)
+		}
 		// Verify BEFORE the worktree goes away — the worktree IS the thing being
 		// graded, and removeWorktree below deletes the only copy of it. This is the
 		// same ordering argument as worktree-before-slot, one step earlier in the
 		// sequence, and it is why verification lives in the defer at all rather than
 		// after the switch: every exit path has to pass through it in this order.
-		s.verifyRun(phaseID, info, acq, endState)
+		if !tddFix {
+			s.verifyRun(phaseID, info, acq, endState)
+		}
 		// After the verdict, before the slot: see the Actuals field. The branch
 		// survives removeWorktree (keepBranch), so the order against it is free.
 		if s.Actuals != nil {
@@ -790,7 +1513,9 @@ func (s *Service) runAndHandle(ctx context.Context, cancel context.CancelFunc, r
 		}
 		// After the score (Actuals computes it), before the worktree goes: an
 		// auto-verification grades the worktree exactly as verifyRun does.
-		s.surpriseVerifyRun(phaseID, spec.SessionUUID, info, acq, endState)
+		if !tddFix {
+			s.surpriseVerifyRun(phaseID, spec.SessionUUID, info, acq, endState)
+		}
 		// Worktree FIRST, slot LAST. stamp() has already moved the row off
 		// 'running', so the DB gate in Start is open; releasing the single-flight
 		// slot before the (git shell-out, tens of ms) removal opens a window where a
@@ -803,8 +1528,47 @@ func (s *Service) runAndHandle(ctx context.Context, cancel context.CancelFunc, r
 		// usually actually lands. Still not guaranteed — ingest is a separate pipeline
 		// with its own lag — which is why wsingest converges the rest.
 		runcore.LinkSession(s.DB, Engine, info.WorkspaceTaskID, spec.SessionUUID)
+		runcore.LinkSession(s.DB, Engine, info.WorkspaceTaskID, twSession)
 		s.notify(info.WorkspaceTaskID)
+		// After releaseSlot, never before: StartWith takes this phase's
+		// single-flight slot, and from inside the slot it would be refused as
+		// already running.
+		// The held plan review, last of all: the phase review has settled and the
+		// worktree is gone (the branch, which is what it reads, is kept). A FAIL
+		// that started a fix re-run hands it to that re-run's own `done`.
+		switch {
+		case tddFix:
+			s.startTDDFix(phaseID)
+		case reviewFix:
+			s.startReviewFix(phaseID)
+		case planReviewDue:
+			s.maybePlanReview(phaseID, info.DocPath)
+		}
 	}()
+
+	// The strict test-writer stage, BEFORE the executor (testwriter.go): in this
+	// worktree, inside this run's slot. A failed stage hands the phase to the
+	// operator — the run is stamped blocked with cause test-writer, the defer's
+	// stop stage turns that into the operator's decision — and the executor never
+	// starts. A successful one leaves the failing tests as the branch's first
+	// commit, and the executor's prompt says they are frozen.
+	if info.TestWriter {
+		tw := s.testWriterStage(ctx, phaseID, info, acq, spec.Model, spec.Effort)
+		twSession = tw.SessionUUID
+		if !tw.OK {
+			returnDoc()
+			if errors.Is(ctx.Err(), context.Canceled) {
+				log.Printf("phaserun: phase=%d uuid=%s cancelled during the test-writer stage", phaseID, spec.SessionUUID)
+				endState = "failed"
+				stampRun("failed", "cancelled")
+				return
+			}
+			endState, endDetail = "blocked", HandoverTestWriter+": "+tw.Reason
+			stampRun(endState, endDetail)
+			return
+		}
+		spec.Prompt = withTestWriterNote(spec.Prompt, testFirstNote(info.TestWriterSuites), TestWriterNote(tw.Commit))
+	}
 
 	res, err := s.Run.Start(ctx, spec)
 	// Before the switch: every arm below stamps, and stamp counts the ticks in the
@@ -816,15 +1580,15 @@ func (s *Service) runAndHandle(ctx context.Context, cancel context.CancelFunc, r
 		// user cancellation.
 		log.Printf("phaserun: phase=%d uuid=%s cancelled", phaseID, spec.SessionUUID)
 		endState = "failed"
-		s.stamp(phaseID, info.DocPath, "failed", "cancelled")
+		stampRun("failed", "cancelled")
 	case err != nil:
 		log.Printf("error: phaserun: phase=%d uuid=%s could not start: %v", phaseID, spec.SessionUUID, err)
 		endState = "failed"
-		s.stamp(phaseID, info.DocPath, "failed", err.Error())
+		stampRun("failed", err.Error())
 	case res.TimedOut:
 		log.Printf("warning: phaserun: phase=%d uuid=%s timed out", phaseID, spec.SessionUUID)
 		endState = "failed"
-		s.stamp(phaseID, info.DocPath, "failed", "timeout")
+		stampRun("failed", "timeout")
 	case res.ExitCode != 0:
 		log.Printf("warning: phaserun: phase=%d uuid=%s exited %d: %s", phaseID, spec.SessionUUID, res.ExitCode, res.Stderr)
 		msg := res.Stderr
@@ -832,15 +1596,15 @@ func (s *Service) runAndHandle(ctx context.Context, cancel context.CancelFunc, r
 			msg = fmt.Sprintf("exit %d", res.ExitCode)
 		}
 		endState = "failed"
-		s.stamp(phaseID, info.DocPath, "failed", msg)
+		stampRun("failed", msg)
 	default:
 		// A clean exit is the START of the decision, not the end of it. settle
 		// reads the doc and the transcript, may resume the session, and hands back
 		// the state that is actually true: done, blocked, or partial.
 		log.Printf("phaserun: phase=%d uuid=%s exited 0 in %s, settling", phaseID, spec.SessionUUID, res.Duration)
-		state, detail := s.settle(ctx, phaseID, info, spec, budget, returnDocNow)
-		endState = state
-		s.stamp(phaseID, info.DocPath, state, detail)
+		state, detail, asked := s.settle(ctx, phaseID, info, spec, budget, returnDocNow)
+		endState, endDetail, endAsked = state, detail, asked
+		stampRun(state, detail)
 	}
 }
 
@@ -877,7 +1641,9 @@ func (s *Service) verifyRun(phaseID int64, info phaseInfo, acq worktree.Acquired
 		return
 	}
 	// The doc as it stands NOW: the executor's ticks are part of what is being
-	// graded, and the criteria list is the contract the verifier judges against.
+	// graded, and the criteria list is the contract the verifier judges against —
+	// handed over through verifierContract, without the executor's report, its
+	// posterior or the review rounds (grader_doc.go).
 	// Unreadable ⇒ nothing to grade against, so skip rather than send an empty
 	// contract the verifier would have to guess at.
 	doc, err := os.ReadFile(info.DocPath)
@@ -890,15 +1656,20 @@ func (s *Service) verifyRun(phaseID int64, info phaseInfo, acq worktree.Acquired
 	// and this is a NEW read-only run with its own timeout — reusing the dead child's
 	// cancelled context would kill the verifier before it started.
 	if err := s.Verify.VerifyPhase(context.Background(), runcore.PhaseVerifyRequest{
-		PhaseID:         phaseID,
-		WorkspaceTaskID: info.WorkspaceTaskID,
-		Mode:            info.VerifyMode,
-		WorktreePath:    acq.Path,
-		Branch:          acq.Branch,
-		StartPoint:      acq.StartPoint,
-		Title:           info.Name,
-		Prompt:          string(doc),
-		ProjectPath:     info.ProjectPath,
+		PhaseID:          phaseID,
+		WorkspaceTaskID:  info.WorkspaceTaskID,
+		Mode:             info.VerifyMode,
+		WorktreePath:     acq.Path,
+		Branch:           acq.Branch,
+		StartPoint:       s.verifyBaseFor(phaseID, acq.Path, acq.StartPoint, acq.Branch),
+		Title:            info.Name,
+		Prompt:           verifierContract(string(doc)),
+		CompletionReport: wsingest.ParseCompletionReport(string(doc)),
+		ProjectPath:      info.ProjectPath,
+		ExtraDenied:      lentDocDenials(info.DocPath),
+		Inputs:           verifierInputs(string(doc), ""),
+		// Inside the phase's own reservation, still held here (see stageGrant).
+		Grant: s.stageGrant(phaseID, ""),
 	}); err != nil {
 		log.Printf("error: phaserun: phase=%d verify: %v", phaseID, err)
 	}
@@ -932,16 +1703,20 @@ func (s *Service) surpriseVerifyRun(phaseID int64, sessionUUID string, info phas
 	}
 	log.Printf("phaserun: phase=%d surprise auto-verify worktree=%q", phaseID, acq.Path)
 	if err := s.Verify.VerifyPhase(context.Background(), runcore.PhaseVerifyRequest{
-		PhaseID:         phaseID,
-		WorkspaceTaskID: info.WorkspaceTaskID,
-		Mode:            wsingest.VerifyNormal,
-		WorktreePath:    acq.Path,
-		Branch:          acq.Branch,
-		StartPoint:      acq.StartPoint,
-		Title:           info.Name,
-		Prompt:          string(doc),
-		ProjectPath:     info.ProjectPath,
-		FocusHint:       hint,
+		PhaseID:          phaseID,
+		WorkspaceTaskID:  info.WorkspaceTaskID,
+		Mode:             wsingest.VerifyNormal,
+		WorktreePath:     acq.Path,
+		Branch:           acq.Branch,
+		StartPoint:       s.verifyBaseFor(phaseID, acq.Path, acq.StartPoint, acq.Branch),
+		Title:            info.Name,
+		Prompt:           verifierContract(string(doc)),
+		CompletionReport: wsingest.ParseCompletionReport(string(doc)),
+		ProjectPath:      info.ProjectPath,
+		FocusHint:        hint,
+		ExtraDenied:      lentDocDenials(info.DocPath),
+		Inputs:           verifierInputs(string(doc), hint),
+		Grant:            s.stageGrant(phaseID, ""),
 	}); err != nil {
 		log.Printf("error: phaserun: phase=%d surprise verify: %v", phaseID, err)
 	}
@@ -965,13 +1740,31 @@ func tickedInDoc(docPath string) (int, bool) {
 }
 
 // criteria is what the phase doc says about its own completion at one instant:
-// how many acceptance checkboxes are ticked, how many there are, and the LABELS
-// of the ones that are not. ok=false when the doc cannot be read, and then the
-// completion loop refuses to conclude anything from it.
+// how many acceptance checkboxes are ticked, how many there are, how many of the
+// open ones are `[LAND]` / `[MANUAL]` (wsingest.CriteriaCounts, decision D3), and
+// the LABELS of the open ones the executor can still close. ok=false when the doc
+// cannot be read, and then the completion loop refuses to conclude anything from it.
 type criteria struct {
-	Done     int
-	Total    int
+	wsingest.CriteriaCounts
+	// Unticked is wsingest.UntickedExecutable: the [LAND] / [MANUAL] criteria are
+	// never in it, so a continuation never asks the executor to push a branch or
+	// check a production console.
 	Unticked []string
+}
+
+// classDetail is the run_error a `done` run carries when classed criteria are
+// still open: they are what is left, and they are not the executor's. "" when
+// none are open. The [LAND] half is what makes the card read "ready to land"
+// (landing_state 'ready' is derived from run_state='done', decision D2).
+func (c criteria) classDetail() string {
+	var parts []string
+	if c.LandOpen > 0 {
+		parts = append(parts, fmt.Sprintf("%d [LAND] criteria left for landing", c.LandOpen))
+	}
+	if c.ManualOpen > 0 {
+		parts = append(parts, fmt.Sprintf("%d [MANUAL] criteria left for the operator", c.ManualOpen))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // criteriaInDoc reads the phase doc as it stands on disk right now. Same parser
@@ -989,8 +1782,33 @@ func criteriaInDoc(docPath string) (criteria, bool) {
 	if err != nil {
 		return criteria{}, false
 	}
-	done, total := wsingest.CountCheckboxes(string(body))
-	return criteria{Done: done, Total: total, Unticked: wsingest.UntickedCheckboxes(string(body))}, true
+	return criteria{
+		CriteriaCounts: wsingest.CountCriteria(string(body)),
+		Unticked:       wsingest.UntickedExecutable(string(body)),
+	}, true
+}
+
+// admitDocGates refuses a start the phase doc itself says cannot succeed now:
+// *NotYetEarliestError while the doc's `Earliest:` date is in the future, and
+// *ManualOnlyError when no open criterion is the executor's and at least one is
+// [MANUAL]. A RETURNED run skips the manual-only gate: the operator's feedback is
+// the work that run is for, whatever the checkboxes say.
+//
+// now is read only when the doc declares a date, so an ungated doc costs no
+// clock read (the service clock is also the run's stamp source).
+func admitDocGates(doc string, returned bool, now func() time.Time) error {
+	if wsingest.ParseEarliest(doc) != "" {
+		if date, gated := wsingest.EarliestNotReached(doc, now()); gated {
+			return &NotYetEarliestError{Earliest: date}
+		}
+	}
+	if returned {
+		return nil
+	}
+	if c := wsingest.CountCriteria(doc); c.ManualOpen > 0 && len(wsingest.UntickedExecutable(doc)) == 0 {
+		return &ManualOnlyError{ManualOpen: c.ManualOpen}
+	}
+	return nil
 }
 
 // blockedSentinel is the ending this engine's prompt asks for, echoed back in
@@ -1020,13 +1838,48 @@ const blockedSentinel = "PHASE BLOCKED"
 //  3. Classify, and either settle or resume.
 //
 // Returns the run_state to stamp; the caller stamps it, because stamping is also
-// what every other exit path does and the two must stay in one place.
-func (s *Service) settle(ctx context.Context, phaseID int64, info phaseInfo, spec RunSpec, budget runcore.Budget, returnDocNow func()) (state, detail string) {
+// what every other exit path does and the two must stay in one place. asked is
+// true only for a `partial` run D1 handed to the operator because it asked a
+// question (decide.D1Outcome.Asked): the stop stage raises it as a decision so
+// the question is not lost.
+//
+// A run that ends `blocked` or `partial` gets one more look (decision D-4,
+// autoland.go): when every criterion it left open and unmarked is worded as a
+// landing step it could never take, those criteria are marked `[LAND]` with an
+// `(auto: land)` D-n and the run settles `done`. The doc is copied back once more
+// first — a continuation that failed to start or timed out returns here without
+// the loop's own copy-back, and the pass must judge what the executor wrote. A
+// run that asked a question skips the pass: the question must reach the operator,
+// not be settled away as `done`.
+func (s *Service) settle(ctx context.Context, phaseID int64, info phaseInfo, spec RunSpec, budget runcore.Budget, returnDocNow func() bool) (state, detail string, asked bool) {
+	state, detail, asked = s.settleLoop(ctx, phaseID, info, spec, budget, returnDocNow)
+	if asked || (state != "blocked" && state != "partial") {
+		return state, detail, asked
+	}
+	if why, owned := s.endingOwnedByAgent(spec.SessionUUID); owned {
+		log.Printf("phaserun: phase=%d uuid=%s auto-[LAND] skipped: %s", phaseID, spec.SessionUUID, why)
+		return state, detail, false
+	}
+	if returnDocNow() {
+		// The doc did not come back (a doc conflict): the pass would judge — and
+		// rewrite — a workspace doc the operator has yet to reconcile.
+		return state, detail, false
+	}
+	if st, d, ok := s.settleAutoLand(phaseID, info, spec.SessionUUID); ok {
+		log.Printf("phaserun: phase=%d uuid=%s %s → done after the auto-[LAND] pass (was: %s)",
+			phaseID, spec.SessionUUID, state, detail)
+		return st, d, false
+	}
+	return state, detail, false
+}
+
+// settleLoop is settle's completion loop proper (see settle).
+func (s *Service) settleLoop(ctx context.Context, phaseID int64, info phaseInfo, spec RunSpec, budget runcore.Budget, returnDocNow func() bool) (state, detail string, asked bool) {
 	// D1 ground truth (phase 9.3): what a continuation achieved, recorded
 	// against the decision taken just before it. No-op without a classifier.
 	d1 := s.Decide.Tracker()
 	for attempt := 0; ; attempt++ {
-		returnDocNow()
+		docConflict := returnDocNow()
 
 		// The TRANSCRIPT is read first and classified first. A `PHASE BLOCKED:`
 		// ending is evidence in its own right and must win even when the document
@@ -1051,7 +1904,7 @@ func (s *Service) settle(ctx context.Context, phaseID int64, info phaseInfo, spe
 				s.event(phaseID, spec.SessionUUID, runcore.EventBlocked, 0, reason)
 				log.Printf("phaserun: phase=%d uuid=%s blocked (doc %q unreadable): %s",
 					phaseID, spec.SessionUUID, info.DocPath, reason)
-				return "blocked", reason
+				return "blocked", reason, false
 			}
 			// No doc and no blocked line: the tick count is UNKNOWN, and an unknown
 			// tick count is not evidence of completion. Continuing is impossible too
@@ -1061,16 +1914,18 @@ func (s *Service) settle(ctx context.Context, phaseID int64, info phaseInfo, spe
 			detail := fmt.Sprintf("phase doc unreadable at exit: %s", info.DocPath)
 			s.event(phaseID, spec.SessionUUID, runcore.EventPartial, attempt, detail)
 			log.Printf("warning: phaserun: phase=%d uuid=%s partial: %s", phaseID, spec.SessionUUID, detail)
-			return "partial", detail
+			return "partial", detail, false
 		}
 
-		end, reason := runcore.ClassifyRunEnd(text, stop, refusalCat, c.Done, c.Total)
+		// The EFFECTIVE total: open [LAND] / [MANUAL] criteria are not the run's to
+		// close (decision D3), so a run that ticked everything else is done.
+		end, reason := runcore.ClassifyRunEnd(text, stop, refusalCat, c.Done, c.Executable())
 		d1.Observe(string(end), c.Done)
 		switch end {
 		case runcore.EndBlocked:
 			s.event(phaseID, spec.SessionUUID, runcore.EventBlocked, 0, reason)
 			log.Printf("phaserun: phase=%d uuid=%s blocked: %s", phaseID, spec.SessionUUID, reason)
-			return "blocked", reason
+			return "blocked", reason, false
 		case runcore.EndDone:
 			// Recorded only when the loop actually intervened. A run that finished
 			// on its first turn has no timeline worth showing, and writing one event
@@ -1079,7 +1934,19 @@ func (s *Service) settle(ctx context.Context, phaseID int64, info phaseInfo, spe
 			if attempt > 0 {
 				s.event(phaseID, spec.SessionUUID, runcore.EventDone, attempt, fmt.Sprintf("%d/%d criteria ticked after %d continuations", c.Done, c.Total, attempt))
 			}
-			return "done", ""
+			return "done", c.classDetail(), false
+		}
+
+		// The copy-back conflicted with edits made to the workspace doc during
+		// the run (doc_conflict.go): the doc shows none of the executor's ticks,
+		// so a continuation could only repeat work already done. The run settles
+		// partial and waits on the operator's doc-conflict decision.
+		if docConflict {
+			detail := "the phase doc was edited during the run in the same section as the run's copy; " +
+				"nothing was copied back — answer the doc-conflict decision"
+			s.event(phaseID, spec.SessionUUID, runcore.EventPartial, attempt, detail)
+			log.Printf("warning: phaserun: phase=%d uuid=%s partial: %s", phaseID, spec.SessionUUID, detail)
+			return "partial", detail, false
 		}
 
 		// Measured BEFORE the classifier: its latency (up to the local backend's
@@ -1092,15 +1959,15 @@ func (s *Service) settle(ctx context.Context, phaseID int64, info phaseInfo, spe
 		// blocked; any other answer (and every shadow/unconfigured call) lets the
 		// rules' continuation stand.
 		switch o := d1.Decide(ctx, decide.D1Input{Engine: Engine, SubjectID: phaseID, SessionUUID: spec.SessionUUID,
-			LastText: text, StopReason: stop, Done: c.Done, Total: c.Total, Attempt: attempt}); o.Action {
+			LastText: text, StopReason: stop, Done: c.Done, Total: c.Executable(), Attempt: attempt}); o.Action {
 		case decide.StampBlocked:
 			s.event(phaseID, spec.SessionUUID, runcore.EventBlocked, 0, o.Detail)
 			log.Printf("phaserun: phase=%d uuid=%s blocked by classifier: %s", phaseID, spec.SessionUUID, o.Detail)
-			return "blocked", o.Detail
+			return "blocked", o.Detail, false
 		case decide.NotifyOperator:
 			s.event(phaseID, spec.SessionUUID, runcore.EventPartial, attempt, o.Detail)
 			log.Printf("phaserun: phase=%d uuid=%s handed to operator by classifier: %s", phaseID, spec.SessionUUID, o.Detail)
-			return "partial", o.Detail
+			return "partial", o.Detail, o.Asked
 		}
 
 		// From here the run stopped with work left. Three things can stop us
@@ -1110,7 +1977,7 @@ func (s *Service) settle(ctx context.Context, phaseID int64, info phaseInfo, spe
 			detail := fmt.Sprintf("%d of %d criteria ticked after %d continuations", c.Done, c.Total, attempt)
 			s.event(phaseID, spec.SessionUUID, runcore.EventPartial, attempt, detail)
 			log.Printf("phaserun: phase=%d uuid=%s partial: %s", phaseID, spec.SessionUUID, detail)
-			return "partial", detail
+			return "partial", detail, false
 		case budget.Timeout > 0 && budget.Timeout-elapsed < runcore.MinContinuationWindow:
 			// Not enough wall clock left to be worth a billed turn. The guard used to
 			// be `elapsed >= budget.Timeout`, which let a run with seconds left spawn
@@ -1119,7 +1986,7 @@ func (s *Service) settle(ctx context.Context, phaseID int64, info phaseInfo, spe
 			detail := fmt.Sprintf("%d of %d criteria ticked with less than %s left of the %s budget",
 				c.Done, c.Total, runcore.MinContinuationWindow, budget.Timeout)
 			s.event(phaseID, spec.SessionUUID, runcore.EventPartial, attempt, detail)
-			return "partial", detail
+			return "partial", detail, false
 		}
 
 		msg := runcore.ContinuationMessage(c.Unticked, blockedSentinel, elapsed, budget.Timeout)
@@ -1144,16 +2011,16 @@ func (s *Service) settle(ctx context.Context, phaseID int64, info phaseInfo, spe
 		ccancel()
 		switch {
 		case errors.Is(ctx.Err(), context.Canceled):
-			return "failed", "cancelled"
+			return "failed", "cancelled", false
 		case err != nil:
 			log.Printf("error: phaserun: phase=%d uuid=%s continuation could not start: %v", phaseID, spec.SessionUUID, err)
-			return "partial", "continuation could not start: " + err.Error()
+			return "partial", "continuation could not start: " + err.Error(), false
 		case res == nil:
-			return "partial", "continuation returned no result"
+			return "partial", "continuation returned no result", false
 		case res.TimedOut:
-			return "partial", "continuation timed out"
+			return "partial", "continuation timed out", false
 		case res.ExitCode != 0:
-			return "partial", fmt.Sprintf("continuation exited %d: %s", res.ExitCode, runcore.Tail(res.Stderr, 512))
+			return "partial", fmt.Sprintf("continuation exited %d: %s", res.ExitCode, runcore.Tail(res.Stderr, 512)), false
 		}
 	}
 }
@@ -1176,6 +2043,19 @@ func (s *Service) event(phaseID int64, uuid, kind string, attempt int, detail st
 	runcore.RecordRunEvent(s.DB, Engine, phaseID, uuid, kind, attempt, detail, s.ts())
 }
 
+// landingAfterReturnedRun is the SET fragment every terminal write of a phase run
+// carries (stamp, HealStale): a phase the operator RETURNED leaves `returned` once
+// the run its feedback started is over, however it ended. It goes back to where
+// its landing actually stands — `pr_open` when a change request was opened before
+// the return (pr_url survives the return; a re-push of the new commits updates that
+// same change request, so a second `land pr` must not try to open another), `none`
+// otherwise (which reads `ready` again when the run finished: a previously pushed
+// branch now carries commits the remote has not seen, so it needs a re-push).
+// Every other landing state is left alone.
+const landingAfterReturnedRun = `landing_state = CASE WHEN landing_state = 'returned'
+		       THEN CASE WHEN pr_url IS NOT NULL AND pr_url <> '' THEN 'pr_open' ELSE 'none' END
+		       ELSE landing_state END`
+
 // stamp writes the terminal run state; runError "" ⇒ NULL. run_ended_at is set on
 // every terminal transition so the UI can show a duration, and
 // run_checkboxes_after closes the measurement interval opened by
@@ -1194,7 +2074,29 @@ func (s *Service) event(phaseID int64, uuid, kind string, attempt int, detail st
 // plan rescan mid-run) still closes the interval on the live count, because leaving
 // run_checkboxes_after NULL would hand the outcome back to the column that keeps
 // moving.
+//
+// run_blocked_fingerprint (migration 0092) is written in the same statement: the
+// situation's fingerprint when state is `blocked`, NULL on every other terminal
+// state. One statement, so there is never a row that says `blocked` with a stale
+// fingerprint or `done` with a leftover one. It is computed BEFORE the write and
+// after the lent doc came home (every caller returns the doc first), because the
+// doc body and its ticks are two of the things it hashes.
 func (s *Service) stamp(phaseID int64, docPath, state, runError string) {
+	// The plan branch review (plan_review.go): a `done` that may have finished the
+	// plan. Here rather than in runAndHandle so every path that settles a phase
+	// run — the operator's own Start, a plan's next phase, an adopted orphan —
+	// reaches it. It only spawns; it never runs inside the caller's slot. The one
+	// exception is a run through runAndHandle: it writes its stamp with stampRow and
+	// holds the hook until its review stage has settled and its slot is released
+	// (see the comment at stampRun).
+	if s.stampRow(phaseID, docPath, state, runError) && state == "done" {
+		s.maybePlanReview(phaseID, docPath)
+	}
+}
+
+// stampRow is stamp's write without the plan review hook. It reports whether the
+// row was written; false when the write failed or the row vanished mid-run.
+func (s *Service) stampRow(phaseID int64, docPath, state, runError string) bool {
 	var re any
 	if runError != "" {
 		re = runError
@@ -1206,14 +2108,26 @@ func (s *Service) stamp(phaseID int64, docPath, state, runError string) {
 		log.Printf("warning: phaserun: stamp phase=%d: phase doc %q unreadable, closing the run interval on the live count instead",
 			phaseID, docPath)
 	}
+	var fingerprint any // NULL unless the run blocked AND its situation could be read
+	if state == "blocked" {
+		if fp := s.fingerprintForStamp(phaseID, docPath); fp != "" {
+			fingerprint = fp
+		}
+	}
+	// landing_state 'returned' (migration 0103) lasts exactly as long as the run
+	// the operator's feedback started: once that run reaches ANY terminal state the
+	// phase leaves `returned` in the same statement (landingAfterReturnedRun), so
+	// no reader sees a settled run still marked returned.
 	res, err := s.DB.Exec(`
 		UPDATE epic_phases
 		   SET run_state=?, run_error=?, run_ended_at=?,
-		       run_checkboxes_after=COALESCE(?, checkboxes_done)
-		 WHERE id=?`, state, re, s.ts(), after, phaseID)
+		       run_checkboxes_after=COALESCE(?, checkboxes_done),
+		       run_blocked_fingerprint=?,
+		       `+landingAfterReturnedRun+`
+		 WHERE id=?`, state, re, s.ts(), after, fingerprint, phaseID)
 	if err != nil {
 		log.Printf("error: phaserun: stamp phase=%d state=%s: %v", phaseID, state, err)
-		return
+		return false
 	}
 	// Zero rows means the phase row vanished mid-run — historically a rescan
 	// deleting and re-inserting it. Silent data loss; log it loudly. The driver
@@ -1226,7 +2140,9 @@ func (s *Service) stamp(phaseID int64, docPath, state, runError string) {
 		log.Printf("error: phaserun: stamp phase=%d state=%s: rows affected unavailable: %v", phaseID, state, err)
 	case n == 0:
 		log.Printf("error: phaserun: stamp phase=%d state=%s: row vanished mid-run", phaseID, state)
+		return false
 	}
+	return true
 }
 
 // baseBranch names the repo's current checkout — the branch
@@ -1245,6 +2161,54 @@ func (s *Service) baseBranch(repoRoot string) string {
 	return strings.TrimSpace(out)
 }
 
+// branchTip is the commit refs/heads/<branch> points at, or "" when it cannot be
+// read (no Git seam, missing branch, git failure) — and "" keeps the caller on its
+// refusing path.
+func (s *Service) branchTip(repoRoot, branch string) string {
+	if s.Git == nil || repoRoot == "" {
+		return ""
+	}
+	out, err := s.Git.Run(repoRoot, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch+"^{commit}")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// continueOwnBranch gives a RETURNED run a worktree on its own run branch, which
+// still holds the previous run's commits — the work the operator sent back.
+//
+// A manager that can check an existing branch out (ExistingBranchWorktrees —
+// *worktree.Manager can) does exactly that: no ref is deleted or re-created, so
+// there is no moment at which the returned work is unnamed.
+//
+// A manager that only ever cuts a branch fresh (`worktree add -b`) gets the
+// fallback: the ref is released and re-cut AT ITS OWN TIP (tip, read before the
+// release), so the branch ends up naming the same commit and the run builds on
+// top. Branch and tip are logged BEFORE the release — the daemon log then always
+// holds the recovery command, even if the process dies between the delete and
+// the re-cut — and a failed acquire restores the ref at tip (logged loudly with
+// the recovery command if even that fails).
+func (s *Service) continueOwnBranch(repoRoot, projectSlug, taskName, branch, tip string) (worktree.Acquired, error) {
+	if ex, ok := s.Wt.(ExistingBranchWorktrees); ok {
+		return ex.AcquireExisting(repoRoot, projectSlug, taskName)
+	}
+	log.Printf("warning: phaserun: releasing %s (tip %s) to re-cut it at the same commit for a returned run — "+
+		"if it is missing afterwards, recover it with `git branch %s %s`", branch, tip, branch, tip)
+	if _, err := s.Wt.DeleteBranch(repoRoot, branch); err != nil {
+		return worktree.Acquired{}, fmt.Errorf("release %s to continue on it: %w", branch, err)
+	}
+	acq, err := s.acquire(repoRoot, projectSlug, taskName, tip)
+	if err != nil {
+		if _, rerr := s.Git.Run(repoRoot, "branch", branch, tip); rerr != nil {
+			log.Printf("error: phaserun: could not restore %s at %s after a failed acquire (%v): %v — recover it with `git branch %s %s`",
+				branch, tip, err, rerr, branch, tip)
+		}
+		return worktree.Acquired{}, err
+	}
+	return acq, nil
+}
+
 // removeWorktree best-effort removes the run's worktree, KEEPING the branch
 // (its commits stay reachable for the user — mirrors dispatch.removeWorktree).
 func (s *Service) removeWorktree(repoRoot string, acq worktree.Acquired) {
@@ -1254,6 +2218,29 @@ func (s *Service) removeWorktree(repoRoot string, acq worktree.Acquired) {
 	if err := s.Wt.Remove(repoRoot, acq, true /* keepBranch */); err != nil {
 		log.Printf("warning: phaserun: remove worktree %s: %v", acq.Path, err)
 	}
+}
+
+// InFlight reports whether the service still holds the phase's run slot: a run
+// is executing, or its teardown (doc return, verification, actuals, worktree
+// removal) has not finished yet. run_state turns terminal BEFORE that teardown, so
+// a caller about to change what the next run will read — the phase doc, the
+// landing state — must ask this rather than trust run_state alone.
+func (s *Service) InFlight(phaseID int64) bool {
+	return s.Slots.IsActive(s.slotKey(phaseID))
+}
+
+// ExecutorInFlight is the narrower InFlight: the run's EXECUTOR still owns the
+// phase doc — it is running, or settle may still resume it for a continuation
+// whose copy-back would overwrite the workspace doc. Once the run's exit state is
+// stamped, the rest of the run (guard, review, verify, actuals) only reads the
+// doc or writes it under lockDoc, so an operator's answer to a phase decision can
+// land then without a copy-back clobbering it.
+func (s *Service) ExecutorInFlight(phaseID int64) bool {
+	if !s.InFlight(phaseID) {
+		return false
+	}
+	_, ok := s.executing.Load(phaseID)
+	return ok
 }
 
 // Cancel aborts an in-flight run: the context cancel kills the child claude,
@@ -1276,6 +2263,9 @@ func (s *Service) Cancel(phaseID int64) bool {
 // way — the UI then clears its dirty-branch banner on nothing. Same shape as
 // planrun.DeleteRunBranch, so the two run surfaces never disagree.
 func (s *Service) DeleteRunBranch(phaseID int64) (branch string, existed bool, err error) {
+	if s.Wt == nil {
+		return "", false, ErrNoWorktrees
+	}
 	info, err := s.loadPhase(phaseID)
 	if err != nil {
 		return "", false, err
@@ -1303,14 +2293,68 @@ func (s *Service) DeleteRunBranch(phaseID int64) (branch string, existed bool, e
 	if err != nil {
 		return "", false, err
 	}
+	tip := "<unknown>"
+	if tipper, ok := s.Wt.(branchTipper); ok {
+		if t, tErr := tipper.BranchTip(root, branch); tErr == nil && t != "" {
+			tip = t
+		}
+	}
+	if tip != "<unknown>" {
+		s.archiveLandedTip(phaseID, root, branch, tip)
+	}
 	existed, err = s.Wt.DeleteBranch(root, branch)
 	if err != nil {
 		return "", false, err
 	}
 	if existed {
-		log.Printf("phaserun: deleted run branch %s (phase=%d)", branch, phaseID)
+		log.Printf("phaserun: deleted run branch %s at %s (phase=%d)", branch, tip, phaseID)
 	}
 	return branch, existed, nil
+}
+
+// branchTipper is the optional part of the worktree manager DeleteRunBranch
+// uses to name a deleted branch's last commit in its log line. Optional
+// rather than a runcore.WorktreeManager method so the read-only probe does
+// not widen every engine's seam — the same posture branchProber below takes.
+type branchTipper interface {
+	BranchTip(repoRoot, branch string) (string, error)
+}
+
+// branchProber is the optional part of the worktree manager RunBranchGone needs
+// (*worktree.Manager implements it). Optional rather than a runcore.WorktreeManager
+// method so the read-only probe does not widen every engine's seam.
+type branchProber interface {
+	BranchPresent(repoRoot, branch string) (bool, error)
+}
+
+// RunBranchGone reports whether a phase's stamped run branch is absent from the
+// repository its run resolved to — neither a local branch nor origin/<branch>.
+// The landing poller reads it to settle a phase whose work reached the base by
+// another road (a hand-made PR, a local merge): the same rule resolveBase uses,
+// a deleted run branch is the operator saying its work is accounted for.
+// ErrNoWorktrees without a worktree manager that can probe branches
+// (branchProber); ErrNoRunBranch when none is stamped.
+func (s *Service) RunBranchGone(phaseID int64) (bool, error) {
+	prober, ok := s.Wt.(branchProber)
+	if !ok {
+		return false, ErrNoWorktrees
+	}
+	info, err := s.loadPhase(phaseID)
+	if err != nil {
+		return false, err
+	}
+	if info.RunBranch == "" {
+		return false, ErrNoRunBranch
+	}
+	root, err := s.runRoot(info)
+	if err != nil {
+		return false, err
+	}
+	present, err := prober.BranchPresent(root, info.RunBranch)
+	if err != nil {
+		return false, err
+	}
+	return !present, nil
 }
 
 // HealStale settles every epic_phases row left 'running' by a crashed or
@@ -1342,9 +2386,12 @@ func (s *Service) HealStale() error {
 	// three engines each re-derived: `NOT IN ()` is invalid SQL and `id NOT IN
 	// (NULL)` is never true, so the clause may only exist when there is something to
 	// exclude.
+	// Healing is a terminal write like stamp(), so a RETURNED phase whose run the
+	// restart orphaned leaves `returned` here too (landingAfterReturnedRun).
 	n, err := runcore.HealExcluding(s.DB, `UPDATE epic_phases
 		   SET run_state='failed', run_error='daemon restart', run_ended_at=?,
-		       run_checkboxes_after=checkboxes_done
+		       run_checkboxes_after=checkboxes_done,
+		       `+landingAfterReturnedRun+`
 		 WHERE run_state='running'`, "id", adopted, s.ts())
 	if err != nil {
 		return err
@@ -1352,6 +2399,20 @@ func (s *Service) HealStale() error {
 	if n > 0 {
 		log.Printf("swarmery phaserun: healed %d orphaned running phase(s) to failed", n)
 	}
+	// A test-writer stage the restart cut short (testwriter.go) stays `running`
+	// on its row for ever otherwise: its run was just healed to failed (the
+	// executor never started, so there was nothing to adopt). An adopted survivor
+	// is still running and keeps its record.
+	if _, err := s.DB.Exec(`UPDATE epic_phases
+		   SET testwriter_state = ?, testwriter_reason = 'the daemon restarted during the test-writer stage',
+		       testwriter_finished_at = ?
+		 WHERE testwriter_state = ? AND run_state <> 'running'`, TestWriterFailed, s.ts(), TestWriterRunning); err != nil {
+		log.Printf("warning: swarmery phaserun: heal orphaned test-writer stages: %v", err)
+	}
+	// A `blocked` whose criteria were all ticked or whose branch was merged after
+	// the run is stale (D-7, heal_blocked.go). After the orphan heal: a row it
+	// just moved to `failed` is not `blocked`, and adopted survivors hold a slot.
+	s.HealResolvedBlocked(0)
 	return nil
 }
 
@@ -1360,10 +2421,16 @@ func (s *Service) HealStale() error {
 // table. DB, not the slot registry: a plan run started by a PREVIOUS daemon and
 // adopted after a restart is 'running' in plan_runs, and the honest answer to
 // "is something already driving this plan" must include it.
+//
+// An ORCHESTRATED plan run (mode 'orchestrate', planrun.ModeOrchestrate) is not
+// counted: it edits no docs and has no worktree — its whole job is to start
+// this plan's phase runs, so refusing them would make it unable to do anything.
+// The literal mirrors planrun.ModeOrchestrate; phaserun does not import planrun.
 func (s *Service) planRunActive(workspaceTaskID int64) (bool, error) {
 	var n int
 	err := s.DB.QueryRow(
-		`SELECT COUNT(*) FROM plan_runs WHERE workspace_task_id = ? AND run_state = 'running'`,
+		`SELECT COUNT(*) FROM plan_runs
+		  WHERE workspace_task_id = ? AND run_state = 'running' AND mode <> 'orchestrate'`,
 		workspaceTaskID).Scan(&n)
 	return n > 0, err
 }
@@ -1380,40 +2447,61 @@ func (s *Service) loadPhase(phaseID int64) (phaseInfo, error) {
 		// NULL for every phase whose doc declares no `**Model:**` — which is every
 		// phase predating migration 0069.
 		docModel sql.NullString
+		// The previous run's facts; NULL for a phase that never ran (and the
+		// fingerprint for one that never blocked).
+		startPoint, runError, endedAt, fingerprint sql.NullString
+		// The doc's `**TDD allow:**` as the scan stored it (0142), '[]' when none.
+		tddAllowJSON string
 	)
 	// LEFT JOIN workspaces: the overlay's project.json is a repo-hint source, and a
 	// project with no workspace mapped must still load (the join is advisory).
 	err := s.DB.QueryRow(`
 		SELECT e.workspace_task_id, e.seq, e.name, e.doc_path, e.depends_on, e.run_state,
-		       e.run_branch, e.repo, e.verify_mode, e.doc_model, p.path, p.slug, w.root_path
+		       e.run_branch, e.repo, e.verify_mode, e.doc_model, p.path, p.slug, w.root_path,
+		       e.run_start_point, e.run_error, e.run_ended_at, e.run_blocked_fingerprint,
+		       COALESCE(e.landing_state, ''), COALESCE(e.review_mode, 'off'),
+		       COALESCE(e.tdd_mode, 'off'), COALESCE(e.tdd_allow, '[]')
 		  FROM epic_phases e
 		  JOIN tasks t ON t.id = e.workspace_task_id
 		  JOIN projects p ON p.id = t.project_id
 		  LEFT JOIN workspaces w ON w.project_id = p.id
 		 WHERE e.id = ?`, phaseID).Scan(
 		&info.WorkspaceTaskID, &info.Seq, &info.Name, &info.DocPath, &depsJSON,
-		&info.RunState, &runBranch, &repo, &info.VerifyMode, &docModel, &path, &info.ProjectSlug, &wsRoot)
+		&info.RunState, &runBranch, &repo, &info.VerifyMode, &docModel, &path, &info.ProjectSlug, &wsRoot,
+		&startPoint, &runError, &endedAt, &fingerprint, &info.LandingState, &info.ReviewMode,
+		&info.TDDMode, &tddAllowJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return info, ErrPhaseNotFound
 	}
 	if err != nil {
 		return info, err
 	}
+	info.ID = phaseID
 	info.ProjectPath = path.String
 	info.WorkspaceRoot = wsRoot.String
 	info.Repo = repo.String
 	info.DocModel = docModel.String
 	info.RunBranch = runBranch.String
+	info.RunStartPoint = startPoint.String
+	info.RunError = runError.String
+	info.RunEndedAt = endedAt.String
+	info.RunBlockedFingerprint = fingerprint.String
 	if err := json.Unmarshal([]byte(depsJSON), &info.DependsOn); err != nil {
 		info.DependsOn = nil // garbage depends_on ⇒ no gate (same posture as epics.go decodeIntList)
+	}
+	if err := json.Unmarshal([]byte(tddAllowJSON), &info.TDDAllow); err != nil {
+		// Same posture, and the conservative direction: an unreadable allow list
+		// releases NOTHING, so a broken column cannot widen what a phase may edit.
+		info.TDDAllow = nil
 	}
 	return info, nil
 }
 
 // unmetDeps returns the dependency seqs of info that are NOT yet satisfied. A
-// dep seq is satisfied when a sibling phase row with that seq is complete via
-// one of the two paths: all checkboxes ticked (total>0); or a legacy activated
-// board task that is done/archived.
+// dep seq is satisfied when a sibling phase row with that seq passes
+// phasegate.DependencySatisfied: every checkbox a run can close is ticked
+// (total>0, open [MANUAL] hand checks allowed — D-3) and its grade is not owed;
+// or it is a legacy activated board task that is done/archived.
 func (s *Service) unmetDeps(info phaseInfo) ([]int, error) {
 	var unmet []int
 	for _, dep := range info.DependsOn {
@@ -1428,27 +2516,33 @@ func (s *Service) unmetDeps(info phaseInfo) ([]int, error) {
 	return unmet, nil
 }
 
-// depSatisfied reports whether the sibling phase at seq is complete. Completion is
-// proven by TICKED ACCEPTANCE CRITERIA, never by run_state: a headless run that
+// depSatisfied reports whether the sibling phase at seq is far enough along for
+// a dependent to start on top of it. That is proven by TICKED ACCEPTANCE
+// CRITERIA — every one a run can close, with only [MANUAL] hand checks allowed to
+// stay open (D-3) — never by run_state: a headless run that
 // exits 0 without ticking anything (failed precondition, refused work) is not a
 // completed phase, and treating it as one let phases start on top of empty
 // dependencies. Legacy activated board tasks still count via their column.
 //
-// The completion question itself is phasegate.Check's, not this function's — the
-// same gate the Plans page and the diagnosis modal go through, so a dependency
+// The question itself is phasegate.DependencySatisfied's, not this function's —
+// Check's verification and review rules, the same gate the Plans page and the
+// diagnosis modal go through, so a dependency
 // cannot read as satisfied here while reading as unverified there. Concretely: a
 // phase that ASKED to be graded and carries no verdict (the verifier never
 // started; the store holds such rows) no longer unblocks its dependents. A phase
 // that never opted into verification is unaffected.
 func (s *Service) depSatisfied(taskID int64, seq int) (bool, error) {
 	rows, err := s.DB.Query(`
-		SELECT e.checkboxes_done, e.checkboxes_total,
+		SELECT e.checkboxes_done, e.checkboxes_total, COALESCE(e.criteria_manual_open, 0),
 		       COALESCE(e.verify_mode,''), COALESCE(e.verify_verdict,''),
-		       COALESCE(e.completion_report,''),
+		       COALESCE(e.completion_report,''), e.run_started_at IS NOT NULL,
 		       COALESCE(bt.board_column,''), bt.archived_at IS NOT NULL,
 		       EXISTS (SELECT 1 FROM retro_lessons l
 		                 JOIN task_retros r ON r.id = l.retro_id
-		                WHERE r.task_id = e.workspace_task_id)
+		                WHERE r.task_id = e.workspace_task_id),
+		       `+phasegate.ReviewHoldSQL+`, e.legacy_review, `+phasegate.ReviewDecisionSQL+`,
+		       `+phasegate.SkipReleasedSQL+`,
+		       COALESCE(e.tdd_mode, 'off'), COALESCE(e.tdd_verdict, ''), `+phasegate.TDDDecisionSQL+`
 		  FROM epic_phases e
 		  LEFT JOIN tasks bt ON bt.id = e.activated_board_task_id
 		 WHERE e.workspace_task_id = ? AND e.seq = ?`, taskID, seq)
@@ -1462,10 +2556,19 @@ func (s *Service) depSatisfied(taskID int64, seq int) (bool, error) {
 			verifyMode, verdict string
 			report              string
 			done, total         int
+			manualOpen          int
+			dispatched          bool
 			archived, lesson    bool
+			reviewHold          string
+			legacyReview        bool
+			reviewDecision      string
+			skipReleased        bool
+			tddMode, tddVerdict string
+			tddDecision         string
 		)
-		if err := rows.Scan(&done, &total, &verifyMode, &verdict, &report,
-			&boardCol, &archived, &lesson); err != nil {
+		if err := rows.Scan(&done, &total, &manualOpen, &verifyMode, &verdict, &report, &dispatched,
+			&boardCol, &archived, &lesson, &reviewHold, &legacyReview, &reviewDecision, &skipReleased,
+			&tddMode, &tddVerdict, &tddDecision); err != nil {
 			return false, err
 		}
 		// ClosureRequired is deliberately FALSE here, and this is the one place
@@ -1483,15 +2586,35 @@ func (s *Service) depSatisfied(taskID int64, seq int) (bool, error) {
 		// report and lesson are still SELECTed above so this decision is visible
 		// beside the data it declines to use, rather than hidden as an absent column.
 		_, _ = report, lesson
-		gate := phasegate.Check(phasegate.Input{
-			CriteriaDone:    done,
-			CriteriaTotal:   total,
+		openDecision, accepted := phasegate.ParseReviewDecision(reviewDecision)
+		tddOpen, tddAccepted := phasegate.ParseTDDDecision(tddDecision)
+		// D-3: the dependency's open [MANUAL] hand checks do not hold this
+		// phase back; an open [LAND] still does (DependencySatisfied).
+		satisfied := phasegate.DependencySatisfied(phasegate.Input{
+			CriteriaDone:  done,
+			CriteriaTotal: total,
+			ManualOpen:    manualOpen,
+			// D-5: a skipped dependency whose dependents were released.
+			SkipReleased:    skipReleased,
 			VerifyMode:      verifyMode,
 			VerifyVerdict:   verdict,
+			Dispatched:      dispatched,
 			LegacyDone:      boardCol == "done" || archived,
 			ClosureRequired: false,
+			// An incomplete review is unconfirmed work, like a missing verdict:
+			// it gates what may start on top of it.
+			ReviewHold:         reviewHold,
+			ReviewAccepted:     accepted,
+			ReviewDecisionOpen: openDecision,
+			LegacyReview:       legacyReview,
+			// The test-first check gates what may start on top of the phase for the
+			// same reason a missing verdict does: a claim nobody could confirm.
+			TDDMode:         tddMode,
+			TDDVerdict:      tddVerdict,
+			TDDAccepted:     tddAccepted,
+			TDDDecisionOpen: tddOpen,
 		})
-		if gate.Complete() {
+		if satisfied {
 			return true, nil
 		}
 	}

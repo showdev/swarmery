@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/decide"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/poolcfg"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/repopath"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/runcore"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/worktree"
@@ -112,7 +113,7 @@ func (e *BranchDirtyError) Is(target error) bool { return target == ErrBranchDir
 type PlanSpansReposError struct{ Repos []string }
 
 func (e *PlanSpansReposError) Error() string {
-	return fmt.Sprintf("plan spans %d repositories (%s) — run its phases individually",
+	return fmt.Sprintf("plan spans %d repositories (%s) — run it in orchestrate mode, or run its phases individually",
 		len(e.Repos), strings.Join(e.Repos, ", "))
 }
 
@@ -169,12 +170,29 @@ type Service struct {
 	// all. NewService gives every Service its own pool (hermetic unit tests); the
 	// daemon replaces it with the one instance dispatch and phaserun also hold.
 	Slots *runcore.Slots
+	// Requests sizes one admission from the live resource settings
+	// (poolcfg.Snapshot.Request, wired by the daemon): the share of the pool a
+	// run reserves and the budget its session is told. An orchestrating
+	// controller (ModeOrchestrate — it writes no code and runs no tests) is kind
+	// "orchestrator"; a controller that executes the phases itself is kind
+	// "phase". nil — every unit test that never wires it — admits through
+	// Slots.TryAcquire at the pool's default share, and the spawn carries no
+	// grant (the landed per-spawn budget), exactly as before the pool existed.
+	Requests func(kind string, override *runcore.Share) runcore.Request
 	// adoptPoll overrides runcore.AdoptPollInterval when > 0 (tests shrink it).
 	adoptPoll time.Duration
 	// QuotaCheck is the account-quota admission gate (runcore.CheckQuota), run
 	// before the slot: a fresh reading below the floor refuses Start with a
 	// *runcore.LowQuotaError and stamps nothing. nil ⇒ runcore.CheckQuota.
 	QuotaCheck runcore.QuotaCheckFunc
+	// AccountCheck is the account circuit-breaker gate (runcore.CheckAccount), run
+	// right after QuotaCheck and before the slot: an account whose breaker is open
+	// refuses Start with a *runcore.AccountBreakerError and stamps nothing.
+	// nil ⇒ runcore.CheckAccount.
+	AccountCheck runcore.AccountCheckFunc
+	// SwarmeryBin overrides the binary path written into the orchestrate prompt
+	// (see swarmeryBin). "" ⇒ os.Executable().
+	SwarmeryBin string
 }
 
 // NewService builds a plan-run service. The caller wires DB + Run
@@ -182,13 +200,14 @@ type Service struct {
 // production impls.
 func NewService(db *sql.DB, r Runner, wt runcore.WorktreeManager) *Service {
 	return &Service{
-		DB:         db,
-		Run:        r,
-		Wt:         wt,
-		UUID:       runcore.NewUUID,
-		now:        time.Now,
-		Slots:      runcore.NewSlots(0),
-		QuotaCheck: runcore.CheckQuota,
+		DB:           db,
+		Run:          r,
+		Wt:           wt,
+		UUID:         runcore.NewUUID,
+		now:          time.Now,
+		Slots:        runcore.NewSlots(0),
+		QuotaCheck:   runcore.CheckQuota,
+		AccountCheck: runcore.CheckAccount,
 	}
 }
 
@@ -196,6 +215,40 @@ func NewService(db *sql.DB, r Runner, wt runcore.WorktreeManager) *Service {
 const Engine = "planrun"
 
 func (s *Service) slotKey(taskID int64) string { return runcore.SlotKey(Engine, taskID) }
+
+// poolKind is the profile a plan run of mode reserves: an orchestrating
+// controller only routes and starts phase runs (each of which reserves its own
+// share), so it asks for the orchestrator's; every other mode executes phases
+// in its own worktree and asks for a phase run's.
+func poolKind(mode Mode) string {
+	if mode == ModeOrchestrate {
+		return poolcfg.KindOrchestrator
+	}
+	return poolcfg.KindPhase
+}
+
+// reserve admits one run of kind under key: a typed reservation from the
+// Requests seam, or — with none wired — TryAcquire, the pre-pool admission.
+// Both answer at once (ErrBusy, a *runcore.NoSlotError, or a ledger failure);
+// neither ever waits for room.
+//
+// The returned grant is what the spawn carries (runcore.Spec.Grant). It is nil
+// on the TryAcquire path: that grant records no budget, and reading its zeros
+// as one would switch every rule off for the session — runcore's adoptedBudget
+// treats it the same way.
+func (s *Service) reserve(key, uuid, kind string, cancel context.CancelFunc) (release func(), grant *runcore.Grant, err error) {
+	if s.Requests == nil {
+		release, err = s.Slots.TryAcquire(key, uuid, cancel)
+		return release, nil, err
+	}
+	req := s.Requests(kind, nil)
+	req.Key, req.UUID, req.Cancel = key, uuid, cancel
+	g, release, err := s.Slots.Reserve(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	return release, &g, nil
+}
 
 func (s *Service) clock() time.Time {
 	if s.now != nil {
@@ -303,12 +356,18 @@ func (s *Service) Start(taskID int64, agent, mode string) (sessionUUID string, e
 	if allComplete(info.Phases) {
 		return "", ErrComplete
 	}
-	busy, err := s.phaseRunActive(taskID)
-	if err != nil {
-		return "", err
-	}
-	if busy {
-		return "", ErrPhaseRunning
+	runMode := ValidMode(mode)
+	// An orchestrating controller drives the phase runs itself, so phase runs
+	// already in flight are its own work (a resumed orchestration) and not a
+	// competing mechanism editing the same docs.
+	if runMode != ModeOrchestrate {
+		busy, err := s.phaseRunActive(taskID)
+		if err != nil {
+			return "", err
+		}
+		if busy {
+			return "", ErrPhaseRunning
+		}
 	}
 	state, err := s.runState(taskID)
 	if err != nil {
@@ -355,9 +414,25 @@ func (s *Service) Start(taskID int64, agent, mode string) (sessionUUID string, e
 	// die during admission with git's "fatal: not a git repository". Still ahead of
 	// the single-flight slot — a resolution failure is an admission verdict and
 	// must leave no state behind.
-	info.RepoRoot, err = s.runRoot(info)
-	if err != nil {
-		return "", err
+	//
+	// An orchestrating controller has no repository: it writes no code and each
+	// phase run it starts resolves its own repo, so a plan spanning repos is
+	// exactly what it is for and the one-worktree refusal does not apply.
+	//
+	// ModeAuto means "the skill picks the route", and for a plan spanning repos the
+	// only route that can run it is orchestration — so auto is promoted rather than
+	// refused. A caller that explicitly forced subagents/inline still gets the
+	// refusal: those modes need the one worktree this plan cannot have.
+	if runMode != ModeOrchestrate {
+		info.RepoRoot, err = s.runRoot(info)
+		var spans *PlanSpansReposError
+		if runMode == ModeAuto && errors.As(err, &spans) {
+			log.Printf("planrun: plan=%d spans %v — auto promoted to orchestrate", taskID, spans.Repos)
+			runMode, info.RepoRoot, err = ModeOrchestrate, "", nil
+		}
+		if err != nil {
+			return "", err
+		}
 	}
 	// Account quota: the last admission verdict before the slot. A fresh reading
 	// below the floor is refused as itself (*runcore.LowQuotaError — the API
@@ -365,27 +440,43 @@ func (s *Service) Start(taskID int64, agent, mode string) (sessionUUID string, e
 	// stamped and no slot is taken, exactly like ErrNoSlot. Wall-clock time, not
 	// s.clock(): account_quota's fetched_at is the poller's wall time, and the
 	// service clock is the run's stamp source (budget.Started reads it below).
-	if err := runcore.CheckQuotaWith(s.QuotaCheck, s.DB, runcore.AccountFor(info.ProjectPath), time.Now()); err != nil {
+	account := runcore.AccountFor(info.ProjectPath)
+	if err := runcore.CheckQuotaWith(s.QuotaCheck, s.DB, account, time.Now()); err != nil {
+		return "", err
+	}
+	// Account circuit breaker: the same posture one gate later. An account that
+	// cannot run — its login is gone, its access was refused, it hit a usage
+	// limit — is refused as itself (*runcore.AccountBreakerError — the API
+	// renders 409 account-breaker), before the slot and the worktree, so an
+	// eight-hour plan run is never started on it. It may first probe the account
+	// (once per account per SWARMERY_PREFLIGHT_TTL); an account it cannot judge
+	// is admitted.
+	if err := runcore.CheckAccountWith(context.Background(), s.AccountCheck, s.DB, account, time.Now()); err != nil {
 		return "", err
 	}
 	if agent == "" {
 		agent = DefaultAgent()
 	}
-	runMode := ValidMode(mode)
 
 	// Run slot BEFORE the (slow, git-touching) Acquire so a concurrent Start cannot
 	// double-spawn; released on any admission failure below. The slot is now
 	// daemon-wide (runcore.Slots): a plan run is the most expensive thing the daemon
 	// starts, and it used to draw against no budget at all.
+	//
+	// The kind follows the mode as resolved above (an auto run promoted to
+	// orchestrate reserves as an orchestrator). Reject, not queue (README A-6): a
+	// full pool is answered at once, for the reason runcore.Slots.TryAcquire's
+	// comment gives.
 	uuid := s.UUID()
 	ctx, cancel := context.WithCancel(context.Background())
-	releaseSlot, err := s.Slots.TryAcquire(s.slotKey(taskID), uuid, cancel)
+	releaseSlot, grant, err := s.reserve(s.slotKey(taskID), uuid, poolKind(runMode), cancel)
 	if err != nil {
 		cancel()
 		// ErrBusy is this plan already running — the sentinel the API renders as
 		// "already-running". ErrNoSlot is a FULL POOL, a different answer that
-		// travels as itself (it names its holders) and must never be reported as a
-		// failed run: nothing was stamped, and the caller may simply retry.
+		// travels as itself (it names the short resource and its holders) and must
+		// never be reported as a failed run: nothing was stamped, and the caller may
+		// simply retry.
 		if errors.Is(err, runcore.ErrBusy) {
 			return "", ErrRunning
 		}
@@ -403,22 +494,30 @@ func (s *Service) Start(taskID int64, agent, mode string) (sessionUUID string, e
 	// when it is empty; refuse loudly when it holds work. The literal below must
 	// come from runcore, which owns the derivation worktree.Acquire performs
 	// Acquire derives from the taskName passed just after.
-	taskName := runcore.PlanTaskName(taskID)
-	branch := runcore.PlanBranch(taskID)
-	ahead, err := s.Wt.ReclaimEmptyBranch(info.RepoRoot, branch)
-	if err != nil {
-		release()
-		return "", fmt.Errorf("reclaim run branch: %w", err)
-	}
-	if ahead > 0 {
-		release()
-		return "", &BranchDirtyError{Branch: branch, CommitsAhead: ahead, Base: s.baseBranch(info.RepoRoot)}
-	}
+	// An orchestrating controller gets no worktree and no run branch: it runs in
+	// the project root and its only writes are API calls. acq stays zero, which
+	// removeWorktree treats as "nothing to remove".
+	var acq worktree.Acquired
+	cwd := info.ProjectPath
+	if runMode != ModeOrchestrate {
+		taskName := runcore.PlanTaskName(taskID)
+		branch := runcore.PlanBranch(taskID)
+		ahead, err := s.Wt.ReclaimEmptyBranch(info.RepoRoot, branch)
+		if err != nil {
+			release()
+			return "", fmt.Errorf("reclaim run branch: %w", err)
+		}
+		if ahead > 0 {
+			release()
+			return "", &BranchDirtyError{Branch: branch, CommitsAhead: ahead, Base: s.baseBranch(info.RepoRoot)}
+		}
 
-	acq, err := s.Wt.Acquire(info.RepoRoot, info.ProjectSlug, taskName)
-	if err != nil {
-		release()
-		return "", fmt.Errorf("worktree acquire: %w", err)
+		acq, err = s.Wt.Acquire(info.RepoRoot, info.ProjectSlug, taskName)
+		if err != nil {
+			release()
+			return "", fmt.Errorf("worktree acquire: %w", err)
+		}
+		cwd = acq.Path
 	}
 
 	// Resolved ONCE and from the SAME instant run_started_at records: the prompt
@@ -442,21 +541,33 @@ func (s *Service) Start(taskID int64, agent, mode string) (sessionUUID string, e
 	// at exit and wsingest's reconcile pass converges whatever is still missing.
 	runcore.LinkSession(s.DB, Engine, taskID, uuid)
 
-	log.Printf("planrun: start plan=%d agent=%s mode=%s uuid=%s worktree=%q phases=%d",
-		taskID, agent, runMode, uuid, acq.Path, len(info.Phases))
+	log.Printf("planrun: start plan=%d agent=%s mode=%s uuid=%s cwd=%q phases=%d",
+		taskID, agent, runMode, uuid, cwd, len(info.Phases))
 	s.notify(taskID)
 
-	prompt := BuildPromptIn(info.PlanDir, string(readme), info.Phases, runMode, info.RepoRoot, info.ProjectPath, acq.Path, budget)
+	var prompt, settingsFile string
+	if runMode == ModeOrchestrate {
+		// cwd IS the project root, so its own .claude settings load as they would
+		// for any session there; there is nothing to inherit.
+		prompt = BuildOrchestratePrompt(taskID, info.PlanDir, string(readme), info.Phases, s.swarmeryBin(), budget)
+	} else {
+		prompt = BuildPromptIn(info.PlanDir, string(readme), info.Phases, runMode, info.RepoRoot, info.ProjectPath, acq.Path, budget)
+		settingsFile = repopath.InheritedSettings(info.ProjectPath, info.RepoRoot, acq.Path)
+	}
 	if s.InjectLessons != nil {
 		prompt += s.InjectLessons(taskID, uuid)
 	}
 	spec := RunSpec{
 		Prompt:       prompt,
 		SessionUUID:  uuid,
-		Cwd:          acq.Path,
+		Cwd:          cwd,
 		Agent:        agent,
-		SettingsFile: repopath.InheritedSettings(info.ProjectPath, info.RepoRoot, acq.Path),
+		SettingsFile: settingsFile,
 		ProjectPath:  info.ProjectPath,
+		Orchestrate:  runMode == ModeOrchestrate,
+		// The admission grant: the session budget fixed at the reservation above.
+		// Continuations copy the spec, so a resumed controller keeps it too.
+		Grant: grant,
 	}
 	if spec.SettingsFile != "" {
 		log.Printf("planrun: plan=%d inheriting project settings %s (worktree is a checkout of %s)",
@@ -466,6 +577,20 @@ func (s *Service) Start(taskID int64, agent, mode string) (sessionUUID string, e
 	runcore.ClearRunEvents(s.DB, Engine, taskID)
 	s.spawn(func() { s.runAndHandle(ctx, cancel, releaseSlot, info, acq, spec, budget) })
 	return uuid, nil
+}
+
+// SwarmeryBin is the absolute path of the swarmery binary an orchestrating
+// controller calls (`<bin> api …`) to start and land phase runs. "" ⇒ the
+// running executable (the daemon itself), falling back to "swarmery" on PATH.
+// A field so tests pin it.
+func (s *Service) swarmeryBin() string {
+	if s.SwarmeryBin != "" {
+		return s.SwarmeryBin
+	}
+	if exe, err := os.Executable(); err == nil {
+		return exe
+	}
+	return "swarmery"
 }
 
 // allComplete reports whether every phase already has all its criteria ticked.
@@ -534,6 +659,21 @@ func (s *Service) runAndHandle(ctx context.Context, cancel context.CancelFunc, r
 // qualifier the contract adds is free-form to runcore.ClassifyEnd's matcher.
 const blockedSentinel = "PLAN BLOCKED at phase <n>"
 
+// planCounts is what the plan's phase docs say about their completion at one
+// instant: the summed wsingest.CriteriaCounts (Executable() is the total a plan
+// run is measured against — open [LAND] / [MANUAL] criteria are not its to
+// close) and the labels of the open criteria the controller can still close.
+type planCounts struct {
+	wsingest.CriteriaCounts
+	// Unticked is wsingest.UntickedExecutable over every doc: the [LAND] /
+	// [MANUAL] criteria are never in it, so a continuation never asks the
+	// controller to push a branch or look at production.
+	Unticked []string
+}
+
+// classOpen is how many open criteria carry a class marker.
+func (c planCounts) classOpen() int { return c.LandOpen + c.ManualOpen }
+
 // planCriteria aggregates the plan's acceptance criteria across every phase doc
 // AS THEY STAND ON DISK RIGHT NOW.
 //
@@ -547,7 +687,7 @@ const blockedSentinel = "PLAN BLOCKED at phase <n>"
 // Unticked labels are prefixed with their phase so the continuation message says
 // WHERE the work is — a bare criterion text is ambiguous across ten phase docs
 // that often word their gates identically ("typecheck passes").
-func planCriteria(phases []Phase) (done, total int, unticked []string, ok bool) {
+func planCriteria(phases []Phase) (c planCounts, ok bool) {
 	for _, p := range phases {
 		body, err := os.ReadFile(p.DocPath)
 		if err != nil {
@@ -555,13 +695,16 @@ func planCriteria(phases []Phase) (done, total int, unticked []string, ok bool) 
 			continue
 		}
 		ok = true
-		d, t := wsingest.CountCheckboxes(string(body))
-		done, total = done+d, total+t
-		for _, label := range wsingest.UntickedCheckboxes(string(body)) {
-			unticked = append(unticked, fmt.Sprintf("phase %d — %s", p.Seq, label))
+		cc := wsingest.CountCriteria(string(body))
+		c.Done += cc.Done
+		c.Total += cc.Total
+		c.LandOpen += cc.LandOpen
+		c.ManualOpen += cc.ManualOpen
+		for _, label := range wsingest.UntickedExecutable(string(body)) {
+			c.Unticked = append(c.Unticked, fmt.Sprintf("phase %d — %s", p.Seq, label))
 		}
 	}
-	return done, total, unticked, ok
+	return c, ok
 }
 
 // settle is the plan-run completion loop — phaserun.settle's twin, and
@@ -586,7 +729,7 @@ func (s *Service) settle(ctx context.Context, info planInfo, spec RunSpec, budge
 		stop := runcore.LastStopReason(s.DB, spec.SessionUUID)
 		refusalCat := runcore.RefusalCategory(s.DB, spec.SessionUUID)
 
-		done, total, unticked, ok := planCriteria(info.Phases)
+		c, ok := planCriteria(info.Phases)
 		if !ok {
 			if reason, blocked := runcore.BlockedOrRefused(text, stop, refusalCat); blocked {
 				s.event(info.TaskID, spec.SessionUUID, runcore.EventBlocked, 0, reason)
@@ -602,7 +745,16 @@ func (s *Service) settle(ctx context.Context, info planInfo, spec RunSpec, budge
 			return "partial", detail
 		}
 
-		end, reason := runcore.ClassifyRunEnd(text, stop, refusalCat, done, total)
+		// The class rule (settledOnExecutable) comes first: with every executable
+		// criterion ticked and only [LAND] / [MANUAL] open, a `PLAN BLOCKED … needs
+		// push` ending is the controller naming a step that is not its own, and the
+		// run is done. Otherwise the EFFECTIVE total decides, as in phaserun.
+		c, finished := s.settledOnExecutable(info.TaskID, spec.SessionUUID, info.Phases, c)
+		end, reason := runcore.EndDone, ""
+		if !finished {
+			end, reason = runcore.ClassifyRunEnd(text, stop, refusalCat, c.Done, c.Executable())
+		}
+		done, total, unticked := c.Done, c.Executable(), c.Unticked
 		d1.Observe(string(end), done)
 		switch end {
 		case runcore.EndBlocked:
@@ -615,6 +767,7 @@ func (s *Service) settle(ctx context.Context, info planInfo, spec RunSpec, budge
 			if attempt > 0 {
 				s.event(info.TaskID, spec.SessionUUID, runcore.EventDone, attempt, fmt.Sprintf("%d/%d criteria ticked after %d continuations", done, total, attempt))
 			}
+			s.awaitingOperator(info.TaskID, spec.SessionUUID, c)
 			return "done", ""
 		}
 
@@ -747,7 +900,9 @@ func (s *Service) baseBranch(repoRoot string) string {
 // removeWorktree best-effort removes the run's worktree, KEEPING the branch
 // (its commits stay reachable for the user — mirrors phaserun.removeWorktree).
 func (s *Service) removeWorktree(repoRoot string, acq worktree.Acquired) {
-	if s.Wt == nil {
+	// A zero acq is an orchestrated run, which never had a worktree. Guarded here
+	// rather than at the call sites so no path can hand Remove an empty path.
+	if s.Wt == nil || acq.Path == "" {
 		return
 	}
 	if err := s.Wt.Remove(repoRoot, acq, true /* keepBranch */); err != nil {
@@ -897,7 +1052,7 @@ func (s *Service) loadPlan(taskID int64) (planInfo, error) {
 // loadPhases reads the plan's phases in execution order.
 func (s *Service) loadPhases(taskID int64) ([]Phase, error) {
 	rows, err := s.DB.Query(`
-		SELECT seq, name, doc_path, depends_on, checkboxes_done, checkboxes_total, repo
+		SELECT id, seq, name, doc_path, depends_on, checkboxes_done, checkboxes_total, repo
 		  FROM epic_phases
 		 WHERE workspace_task_id = ?
 		 ORDER BY seq, id`, taskID)
@@ -912,7 +1067,7 @@ func (s *Service) loadPhases(taskID int64) ([]Phase, error) {
 			depsJSON string
 			repo     sql.NullString
 		)
-		if err := rows.Scan(&p.Seq, &p.Name, &p.DocPath, &depsJSON, &p.Done, &p.Total, &repo); err != nil {
+		if err := rows.Scan(&p.ID, &p.Seq, &p.Name, &p.DocPath, &depsJSON, &p.Done, &p.Total, &repo); err != nil {
 			return nil, err
 		}
 		p.Repo = repo.String

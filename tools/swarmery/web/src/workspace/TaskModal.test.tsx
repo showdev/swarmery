@@ -12,13 +12,10 @@
 //      not touch follows the server, and a field they DID touch is never
 //      written over a server change that landed underneath it.
 //
-// The web app ships no committed test runner (CI is `npm run build` only, and
-// the Go coverage gate excludes web/), so this suite is dev-only. Run it with
-//   npx vitest run --environment jsdom src/workspace/TaskModal.test.tsx
-// after fetching the runner on demand:
-//   npm i --no-save vitest jsdom @testing-library/react @testing-library/dom
+// Runs with the rest of the web suite: `npm test` (vitest, also a swarmery-ci
+// step). On its own: `npx vitest run src/workspace/TaskModal.test.tsx`.
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '../test/render';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BoardTask } from '../api/types';
@@ -154,6 +151,20 @@ describe('a card that has never run', () => {
       'false',
     );
     expect(screen.queryByText('Save')).toBeNull();
+  });
+});
+
+describe('the micro-plan chip', () => {
+  it('links to that one plan on its project (canonical /p/<slug>/plans/<externalId>)', () => {
+    renderModal(makeTask({ planExternalId: '2026-07-18-plan-doc-lifecycle' }));
+    expect(screen.getByRole('link', { name: 'plan' }).getAttribute('href')).toBe(
+      '/p/swarmery/plans/2026-07-18-plan-doc-lifecycle',
+    );
+  });
+
+  it('is left out, not linked to a 404, when the card has no project slug', () => {
+    renderModal(makeTask({ planExternalId: '2026-07-18-plan-doc-lifecycle', projectSlug: null }));
+    expect(screen.queryByRole('link', { name: 'plan' })).toBeNull();
   });
 });
 

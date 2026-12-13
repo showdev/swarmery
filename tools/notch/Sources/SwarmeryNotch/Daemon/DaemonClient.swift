@@ -13,11 +13,14 @@ public struct DaemonSnapshot: Equatable, Sendable {
     public let sessions: [Session]
     public let approvals: [PermissionRequest]
     public let usage: UsageReport?
+    /// `GET /api/needs-you` items (every kind; the model keeps the phase ones).
+    public let needsYou: [NeedsYouItem]
 
-    public init(sessions: [Session], approvals: [PermissionRequest], usage: UsageReport?) {
+    public init(sessions: [Session], approvals: [PermissionRequest], usage: UsageReport?, needsYou: [NeedsYouItem] = []) {
         self.sessions = sessions
         self.approvals = approvals
         self.usage = usage
+        self.needsYou = needsYou
     }
 }
 
@@ -44,11 +47,15 @@ public struct DaemonClient: Sendable {
     public let baseURL: URL
     private let session: URLSession
     private let decoder: JSONDecoder
+    /// Signs every POST with the link token: the daemon takes a write that
+    /// carries no browser Origin only with link auth.
+    public let signer: LinkSigner
 
-    public init(baseURL: URL? = nil, session: URLSession = .shared) {
+    public init(baseURL: URL? = nil, session: URLSession = .shared, signer: LinkSigner = LinkSigner()) {
         self.baseURL = Self.normalize(baseURL ?? Self.resolveBaseURL())
         self.session = session
         self.decoder = JSONDecoder()
+        self.signer = signer
     }
 
     /// `SWARMERY_URL` overrides the default `http://127.0.0.1:7777` — the
@@ -81,14 +88,27 @@ public struct DaemonClient: Sendable {
 
     // MARK: - Snapshot
 
-    /// Fans out to the three read endpoints concurrently. A failure in any one
-    /// fails the whole snapshot — the attention model has no meaningful
-    /// partial state to render (see AttentionModel.reduce(_:.snapshot)).
+    /// Fans out to the read endpoints concurrently. A failure in sessions,
+    /// approvals or usage fails the whole snapshot — the attention model has
+    /// no meaningful partial state to render (see
+    /// AttentionModel.reduce(_:.snapshot)). `GET /api/needs-you` is the one
+    /// exception: a daemon that predates it (or fails it) leaves the phase
+    /// row empty instead of taking the whole panel offline.
     public func snapshot() async throws -> DaemonSnapshot {
         async let sessions = fetchActiveSessions()
         async let approvals = fetchApprovals()
         async let usage = fetchUsage()
-        return try await DaemonSnapshot(sessions: sessions, approvals: approvals, usage: usage)
+        async let needsYou = try? fetchNeedsYou()
+        return try await DaemonSnapshot(
+            sessions: sessions, approvals: approvals, usage: usage, needsYou: needsYou ?? []
+        )
+    }
+
+    /// `GET /api/needs-you` — everything blocked on the operator, oldest
+    /// blocker first (the daemon's internal/api/needs_you.go).
+    public func fetchNeedsYou() async throws -> [NeedsYouItem] {
+        let response: NeedsYouResponse = try await get(path: "/api/needs-you", query: [])
+        return response.items
     }
 
     private struct SessionsPageDTO: Decodable {
@@ -177,6 +197,7 @@ public struct DaemonClient: Sendable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        signer.sign(&request)
         let (data, response) = try await session.data(for: request)
         try Self.checkHTTPStatus(response)
         return data

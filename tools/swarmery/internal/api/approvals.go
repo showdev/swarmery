@@ -11,11 +11,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/approvals"
@@ -49,16 +46,24 @@ type permissionRequestDTO struct {
 	ResolvedVia *string `json:"resolvedVia"`
 	Reason      *string `json:"reason"`
 	ExpiresAt   string  `json:"expiresAt"`
+	// RiskClass is '' (ordinary) or 'prod-deploy' (approvals.RiskProdDeploy):
+	// a production deploy that only the session's terminal may confirm.
+	RiskClass string `json:"riskClass"`
+	// Channel is the hook channel that delivered the request (additive,
+	// mods-link phase 5): 'shim' (POST /api/hooks/permission-request) or
+	// 'mod' (POST /api/link/permission). resolvedVia still says who decided.
+	Channel string `json:"channel"`
 }
 
 const permissionRequestSelect = `
 	SELECT id, session_id, tool_name, request_json, status,
-	       requested_at, resolved_at, resolved_via, reason, COALESCE(expires_at, '')
+	       requested_at, resolved_at, resolved_via, reason, COALESCE(expires_at, ''),
+	       COALESCE(risk_class, ''), COALESCE(channel, 'shim')
 	FROM permission_requests`
 
 func scanPermissionRequest(scan func(...any) error, p *permissionRequestDTO) error {
 	return scan(&p.ID, &p.SessionID, &p.ToolName, &p.RequestJSON, &p.Status,
-		&p.RequestedAt, &p.ResolvedAt, &p.ResolvedVia, &p.Reason, &p.ExpiresAt)
+		&p.RequestedAt, &p.ResolvedAt, &p.ResolvedVia, &p.Reason, &p.ExpiresAt, &p.RiskClass, &p.Channel)
 }
 
 func (h *Handler) permissionRequestByID(id int64) (*permissionRequestDTO, error) {
@@ -72,90 +77,6 @@ func (h *Handler) permissionRequestByID(id int64) (*permissionRequestDTO, error)
 		return nil, err
 	}
 	return &p, nil
-}
-
-// ── D4: origin check middleware ──────────────────────────────────────────────
-
-// requireLocalOrigin rejects state-changing requests that carry a foreign
-// browser Origin (DNS-rebinding / CSRF hardening, D4). Requests without an
-// Origin header (the shim, curl) pass — localhost trust is the v1 model.
-func requireLocalOrigin(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if o := r.Header.Get("Origin"); o != "" && !isLocalOrigin(o) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			json.NewEncoder(w).Encode(map[string]string{"error": "cross-origin request rejected"})
-			return
-		}
-		next(w, r)
-	}
-}
-
-// trustedOrigins is the OPT-IN allow-list of extra browser origins that pass
-// requireLocalOrigin, parsed from SWARMERY_TRUSTED_ORIGINS. Empty by default,
-// and deliberately so: the daemon controls no name beyond the loopback ones.
-// A bare friendly hostname like "swarmery" resolves wherever the resolver says
-// — a DNS search domain can expand it to swarmery.<corp>, and a page served
-// from THAT host would then pass the CSRF fence. So an alias is trusted only
-// when the operator names it, and it is matched as a full origin
-// (scheme://host[:port]): trusting http://swarmery:7777 does not also trust
-// https://swarmery:9999.
-var trustedOrigins map[string]bool
-
-// AttachTrustedOrigins installs the opt-in allow-list (startup, before serve).
-// Entries that are not http(s) origins are dropped rather than half-matched.
-func AttachTrustedOrigins(origins []string) {
-	m := make(map[string]bool, len(origins))
-	for _, o := range origins {
-		if n, ok := normalizeOrigin(o); ok {
-			m[n] = true
-		}
-	}
-	trustedOrigins = m
-}
-
-// normalizeOrigin reduces an origin to lowercase scheme://host[:port] with the
-// scheme's default port dropped (browsers omit it), or reports false when the
-// string is not an http(s) origin.
-func normalizeOrigin(origin string) (string, bool) {
-	u, err := url.Parse(strings.TrimSpace(origin))
-	if err != nil {
-		return "", false
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return "", false
-	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" {
-		return "", false
-	}
-	port := u.Port()
-	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-		port = ""
-	}
-	if port != "" {
-		host = net.JoinHostPort(host, port)
-	} else if strings.Contains(host, ":") {
-		host = "[" + host + "]"
-	}
-	return scheme + "://" + host, true
-}
-
-func isLocalOrigin(origin string) bool {
-	u, err := url.Parse(origin)
-	if err != nil {
-		return false
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return false
-	}
-	switch u.Hostname() {
-	case "localhost", "127.0.0.1", "::1":
-		return true
-	}
-	n, ok := normalizeOrigin(origin)
-	return ok && trustedOrigins[n]
 }
 
 // ── POST /api/hooks/permission-request (long-poll) ───────────────────────────
@@ -189,20 +110,7 @@ func (h *Handler) hookPermissionRequest(w http.ResponseWriter, r *http.Request) 
 	}
 
 	id, ch, _, err := approvalsSvc.Open(in)
-	switch {
-	case errors.Is(err, approvals.ErrExcludedProject):
-		// Excluded cwd: still served, but nothing is persisted — no decision,
-		// the shim fails open to the native dialog (same contract as expiry).
-		w.WriteHeader(http.StatusNoContent)
-		return
-	case errors.Is(err, approvals.ErrTooManyPending):
-		http.Error(w, `{"error":"too many pending requests for session"}`, http.StatusTooManyRequests)
-		return
-	case errors.Is(err, approvals.ErrBadRequest):
-		http.Error(w, `{"error":"malformed hook payload"}`, http.StatusBadRequest)
-		return
-	case err != nil:
-		writeErr(w, err)
+	if writeOpenErr(w, err) {
 		return
 	}
 
@@ -257,6 +165,28 @@ func (h *Handler) hookPermissionRequest(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
+// writeOpenErr answers the failure modes of opening a permission request,
+// shared by both hook channels (the shim's POST /api/hooks/permission-request
+// and the mod's POST /api/link/permission). It reports false, writing
+// nothing, when err is nil.
+func writeOpenErr(w http.ResponseWriter, err error) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, approvals.ErrExcludedProject):
+		// Excluded cwd: still served, but nothing is persisted — no decision,
+		// the hook fails open to the native dialog (same contract as expiry).
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, approvals.ErrTooManyPending):
+		http.Error(w, `{"error":"too many pending requests for session"}`, http.StatusTooManyRequests)
+	case errors.Is(err, approvals.ErrBadRequest):
+		http.Error(w, `{"error":"malformed hook payload"}`, http.StatusBadRequest)
+	default:
+		writeErr(w, err)
+	}
+	return true
+}
+
 // ── POST /api/hooks/stop ─────────────────────────────────────────────────────
 
 // hookStop is the heartbeat + phase-2.5 readiness channel: always 202,
@@ -290,11 +220,30 @@ func (h *Handler) resolveApproval(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"invalid JSON body"}`, http.StatusBadRequest)
 		return
 	}
+	// Production deploys are confirmed only in the session's own terminal: no
+	// remote approve or answer, whatever state the row is in.
+	if body.Action == "approve" || body.Action == "answer" {
+		var risk string
+		err := h.DB.QueryRow(
+			`SELECT COALESCE(risk_class, '') FROM permission_requests WHERE id = ?`, id).Scan(&risk)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, err)
+			return
+		}
+		if risk == approvals.RiskProdDeploy {
+			writeLocalOnly(w)
+			return
+		}
+	}
+	// Every action goes through the waiter-aware entry points (Decide /
+	// Answer): a decision is only recorded when a long-poll in THIS process
+	// can deliver it. A pending row with no waiter — its hook died with a
+	// previous daemon (hooks-protocol amendment 3) — answers 410 below.
 	switch body.Action {
 	case "approve":
-		err = approvalsSvc.Resolve(id, approvals.StatusApproved, "dashboard", body.Reason)
+		err = approvalsSvc.Decide(id, approvals.StatusApproved, "dashboard", body.Reason)
 	case "deny":
-		err = approvalsSvc.Resolve(id, approvals.StatusDenied, "dashboard", body.Reason)
+		err = approvalsSvc.Decide(id, approvals.StatusDenied, "dashboard", body.Reason)
 	case "answer":
 		// AskUserQuestion answers (hooks-protocol amendment 1, spike E12).
 		err = approvalsSvc.Answer(id, body.Answers)
@@ -303,18 +252,28 @@ func (h *Handler) resolveApproval(w http.ResponseWriter, r *http.Request) {
 		// would resolve AskUserQuestion with empty answers (E12d). The row
 		// resolves as resolved_elsewhere so the long-poll answers 204, the
 		// shim fails open, and the native selector renders (E12e).
-		err = approvalsSvc.Resolve(id, approvals.StatusResolvedElsewhere, "dashboard", "handed off to terminal")
+		err = approvalsSvc.Decide(id, approvals.StatusResolvedElsewhere, "dashboard", "handed off to terminal")
 	default:
 		http.Error(w, `{"error":"action must be 'approve', 'deny', 'answer' or 'terminal'"}`, http.StatusBadRequest)
 		return
 	}
 
 	switch {
+	case errors.Is(err, approvals.ErrLocalOnly):
+		writeLocalOnly(w)
+		return
 	case errors.Is(err, approvals.ErrNotFound):
 		http.Error(w, `{"error":"permission request not found"}`, http.StatusNotFound)
 		return
 	case errors.Is(err, approvals.ErrAlreadyResolved):
 		http.Error(w, `{"error":"permission request already resolved"}`, http.StatusConflict)
+		return
+	case errors.Is(err, approvals.ErrNoWaiter):
+		// 410, not 409: the row is still pending, but the hook that asked is
+		// gone from this daemon (it died with a previous process, or belongs
+		// to another daemon on the same DB). Recording a decision here would
+		// reach no one; the row is left for the sweeper / its owner.
+		http.Error(w, `{"error":"permission request has no live hook waiter — its hook died with a previous daemon process; answer it in the terminal"}`, http.StatusGone)
 		return
 	case errors.Is(err, approvals.ErrInvalidAnswer):
 		w.Header().Set("Content-Type", "application/json")
@@ -327,6 +286,16 @@ func (h *Handler) resolveApproval(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := h.permissionRequestByID(id)
 	writeJSON(w, p, err)
+}
+
+// writeLocalOnly answers a remote approve/answer on a production deploy.
+func writeLocalOnly(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	json.NewEncoder(w).Encode(map[string]string{
+		"error": "production deploys must be confirmed in the session's terminal",
+		"code":  "prod_deploy_local_only",
+	})
 }
 
 // ── GET /api/approvals?status=&limit= ────────────────────────────────────────
@@ -343,7 +312,7 @@ func (h *Handler) listApprovals(w http.ResponseWriter, r *http.Request) {
 	query := `
 		SELECT pr.id, pr.session_id, pr.tool_name, pr.request_json, pr.status,
 		       pr.requested_at, pr.resolved_at, pr.resolved_via, pr.reason,
-		       COALESCE(pr.expires_at, '')
+		       COALESCE(pr.expires_at, ''), COALESCE(pr.risk_class, ''), COALESCE(pr.channel, 'shim')
 		FROM permission_requests pr
 		JOIN sessions s ON s.id = pr.session_id
 		JOIN projects p ON p.id = s.project_id
@@ -381,7 +350,7 @@ func (h *Handler) listApprovals(w http.ResponseWriter, r *http.Request) {
 		args = append(args, n)
 	}
 
-	rows, err := h.DB.Query(query, args...)
+	rows, err := h.rdb().Query(query, args...)
 	if err != nil {
 		writeErr(w, err)
 		return

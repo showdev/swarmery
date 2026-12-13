@@ -1,3 +1,4 @@
+// @vitest-environment node
 // The nav model's two contracts:
 //
 //   1. hrefs per scope — fleet (slug null) vs project, including the
@@ -7,11 +8,13 @@
 //      itself, so adding a route without extending a place's segments fails
 //      here instead of rendering a page with no highlighted sidebar row.
 //
-// Dev-only suite (web/tsconfig.json excludes *.test.ts). Run with
-//   npx vitest run src/lib/nav.test.ts
-// after `npm i --no-save vitest`.
+// Runs with the rest of the web suite: `npm test` (vitest, also a swarmery-ci
+// step). On its own: `npx vitest run src/lib/nav.test.ts`.
+// web/tsconfig.json EXCLUDES *.test.ts, and vitest transpiles without type
+// checking, so NOTHING type-checks this file — treat its types as documentation.
 
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { PLACES, activePlace, placeSegment, placesIn, resolvePlaceHref, type PlaceId } from './nav';
 
@@ -22,10 +25,11 @@ function place(id: PlaceId) {
 }
 
 describe('nav model', () => {
-  it('defines exactly the ten places, grouped main / improve / bottom', () => {
+  it('defines exactly the eleven places, grouped main / improve / bottom', () => {
     expect(PLACES.map((p) => p.id)).toEqual([
       'today',
       'inbox',
+      'needs-you',
       'sessions',
       'plans',
       'health',
@@ -35,7 +39,7 @@ describe('nav model', () => {
       'system',
       'settings',
     ]);
-    expect(placesIn('main').map((p) => p.label)).toEqual(['Today', 'Inbox', 'Sessions', 'Plans']);
+    expect(placesIn('main').map((p) => p.label)).toEqual(['Today', 'Inbox', 'Needs you', 'Sessions', 'Plans']);
     expect(placesIn('improve').map((p) => p.label)).toEqual(['Health', 'Learning', 'Knowledge']);
     expect(placesIn('bottom').map((p) => p.label)).toEqual(['Docs', 'System', 'Settings']);
     expect(PLACES.filter((p) => p.projectOnly).map((p) => p.id)).toEqual(['plans', 'knowledge']);
@@ -45,6 +49,7 @@ describe('nav model', () => {
     const cases: [PlaceId, string, string][] = [
       ['today', '/', '/p/shop'],
       ['inbox', '/inbox', '/p/shop/inbox'],
+      ['needs-you', '/needs-you', '/p/shop/needs-you'],
       ['sessions', '/sessions', '/p/shop/sessions'],
       ['plans', '/projects', '/p/shop/plans'],
       ['health', '/health', '/p/shop/health'],
@@ -81,7 +86,7 @@ describe('nav model', () => {
 
 /** Every `path: '…'` literal in the router table, as concrete pathnames. */
 function routedPaths(): string[] {
-  const source = readFileSync(new URL('../main.tsx', import.meta.url), 'utf8');
+  const source = readFileSync(fileURLToPath(new URL('../main.tsx', import.meta.url)), 'utf8');
   const literals = [...source.matchAll(/path: '([^']+)'/g)].map((m) => m[1] ?? '');
   expect(literals.length).toBeGreaterThan(30); // the regex still sees the table
   const concrete = (p: string): string => p.replace(/:[a-zA-Z]+/g, 'x').replace(/\*/g, 'x');

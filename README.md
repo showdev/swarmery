@@ -1,39 +1,32 @@
 <div align="center">
 
-# SW◆RMERY
+<a href="https://atretyak1985.github.io/swarmery/"><img src="site/favicon.svg" width="72" alt="Swarmery"></a>
 
-**Run your Claude Code agents like a fleet — not like a pile of terminal tabs.**
+# Swarmery
 
-A local-first control plane for Claude Code sessions. One Go binary, no cloud, no account. Ships with
-a versioned plugin marketplace so your agents live in one place and every project pulls them with `/plugin update`.
+### Run your Claude Code agents like a fleet — not like a pile of terminal tabs.
+
+**English** · [Українська](README.uk.md)
+
+A local-first control plane for Claude Code sessions: plan the work through an interview, run it in isolated
+worktrees, answer every waiting agent from one queue, and see what it cost. One Go binary, no cloud, no account —
+plus a versioned plugin marketplace so your agents live in one place and every project pulls them with `/plugin update`.
+
+**[Website](https://atretyak1985.github.io/swarmery/)** · **[Features](https://atretyak1985.github.io/swarmery/features/)** · **[Videos](https://atretyak1985.github.io/swarmery/videos/)** · **[Plugins](https://atretyak1985.github.io/swarmery/plugins/)** · **[Get started](https://atretyak1985.github.io/swarmery/install/)** · **[Docs](docs/TOUR.md)** · **[Blog](https://swarmery.substack.com)** · **[X @SwarmeryDev](https://x.com/SwarmeryDev)**
 
 [![Framework: Apache-2.0](https://img.shields.io/badge/framework-Apache--2.0-blue)](LICENSE) [![Control plane: PolyForm NC](https://img.shields.io/badge/control%20plane-PolyForm%20NC%201.0.0-blue)](tools/swarmery/LICENSE) [![Marketplace CI](https://github.com/atretyak1985/swarmery/actions/workflows/ci.yml/badge.svg)](https://github.com/atretyak1985/swarmery/actions/workflows/ci.yml) [![Control plane CI](https://github.com/atretyak1985/swarmery/actions/workflows/swarmery-ci.yml/badge.svg)](https://github.com/atretyak1985/swarmery/actions/workflows/swarmery-ci.yml) ![Local only](https://img.shields.io/badge/data-100%25%20local-brightgreen) ![Go](https://img.shields.io/badge/Go-1.25-00ADD8) ![React](https://img.shields.io/badge/React-19-61DAFB)
 
+<a href="https://atretyak1985.github.io/swarmery/videos/"><img src="docs/screenshots/hero-loop.gif" width="800" alt="Swarmery dashboard loop: every session live, the Inbox of decisions waiting on you, a plan phased and handed off, and the cost before the bill"></a>
+
+<sub>Every session. Every decision. Every plan. Every dollar. — the <a href="https://atretyak1985.github.io/swarmery/videos/">75-second tour and six feature episodes</a> play on the website.</sub>
+
 </div>
+
+## Quick start
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/atretyak1985/swarmery/main/scripts/install.sh | bash
 swarmery serve                            # listens on :7777
-```
-
-<div align="center">
-
-![Swarmery demo](docs/screenshots/demo.gif)
-
-</div>
-
-## Install
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/atretyak1985/swarmery/main/scripts/install.sh | bash
-swarmery serve                            # listens on :7777
-```
-
-Prefer to read what you run (recommended — a piped script executes whatever the server returns):
-
-```bash
-url=https://raw.githubusercontent.com/atretyak1985/swarmery/main/scripts/install.sh
-curl -fsSL "$url" -o install.sh && less install.sh && bash install.sh
 ```
 
 ```bash
@@ -41,21 +34,63 @@ curl -s http://localhost:7777/api/health  # → {"status":"ok",…}
 open http://localhost:7777
 ```
 
+Sessions you have already run show up immediately — the daemon backfills from the JSONL transcripts Claude Code
+already writes under `~/.claude/projects/`. Nothing to instrument, nothing leaves the machine. Prefer to read what
+you run (a piped script executes whatever the server returns):
+
+```bash
+url=https://raw.githubusercontent.com/atretyak1985/swarmery/main/scripts/install.sh
+curl -fsSL "$url" -o install.sh && less install.sh && bash install.sh
+```
+
+Then [set up a project](#set-up-a-project) — one command writes its `.claude/` config.
+
 ## What it does
 
 - **See everything** — every session across every project, live: tool calls, diffs, cost, sub-agents, errors.
-- **Stop being the bottleneck** — approve or deny permission prompts from one Inbox; turn a recurring prompt into an auto-approve rule.
-- **Delegate, don't babysit** — run a card from the board (Plans → Board); a headless agent moves it through Working to Review in its own git worktree, and a verifier grades the result.
-- **Improve the system, not the prompt** — per-agent scorecards, a rule-based advisor, and agent-rewrite proposals you review as a diff.
+- **Stop being the bottleneck** — approve or deny permission prompts from one Inbox; turn a recurring prompt into an auto-approve rule; an agent clears the part that never needed you.
+- **Delegate, don't babysit** — run a phase, or the whole plan, from Plans; a headless agent executes it in its own git worktree, ticks the acceptance criteria as it goes, and a verifier grades the result.
+- **Improve the system, not the prompt** — per-agent scorecards, a rule-based advisor with evidence, lessons drawn from runs that missed their forecast, and agent-rewrite proposals you review as a diff.
 - **Ship agents once** — a real Claude Code plugin marketplace: `core` + opt-in domain packs, semver'd, adopted with `/plugin update`.
 
-Full tour of every place in the dashboard: [docs/TOUR.md](docs/TOUR.md)
+Each place below has its own page and episode on the [website](https://atretyak1985.github.io/swarmery/features/); the full place-by-place tour
+is [docs/TOUR.md](docs/TOUR.md). Screenshots use fictional projects (TrailMap, Ledgerly API).
 
-## Follow the build
+### Planning — [episode 1](https://atretyak1985.github.io/swarmery/features/planning/)
 
-Build-in-public series on [Substack](https://swarmery.substack.com) · updates on [X @SwarmeryDev](https://x.com/SwarmeryDev)
+Describe what you want in prose. A planner interviews you one question at a time while the plan rebuilds beside it, then lands as phase documents with acceptance criteria, forecasts and dependencies. Run one phase or the whole graph; a phase that lands far from its forecast gets a proposed fix you review as a diff.
 
-If Swarmery is useful to you, a ⭐ helps other people find it.
+<table><tr><td width="50%" valign="top"><a href="site/assets/img/01-planning-1-interview1-pros-lg.webp"><img src="site/assets/img/01-planning-1-interview1-pros.webp" alt="The planner interviews you: options with pros, cons and a recommended pick"></a><br><sub>The planner interviews you: options with pros, cons and a recommended pick</sub></td><td width="50%" valign="top"><a href="site/assets/img/01-planning-3-readme-lg.webp"><img src="site/assets/img/01-planning-3-readme.webp" alt="The plan lands as docs: goal, decisions from the interview, phases and dependencies"></a><br><sub>The plan lands as docs: goal, decisions from the interview, phases and dependencies</sub></td></tr></table>
+
+### Inbox — [episode 2](https://atretyak1985.github.io/swarmery/features/inbox/)
+
+Permission prompts, agent questions, lesson candidates, advisor findings, agent-change proposals and classifier checks — one queue worked from the keyboard (`j`/`k`, `e`, `x`, `s`). A triage agent labels and closes what it can and leaves a suggestion on the rest; approvals, agent changes and alerts always wait for you.
+
+<table><tr><td width="50%" valign="top"><a href="site/assets/img/02-inbox-1-all-lg.webp"><img src="site/assets/img/02-inbox-1-all.webp" alt="Every decision that waits on you, in one queue"></a><br><sub>Every decision that waits on you, in one queue</sub></td><td width="50%" valign="top"><a href="site/assets/img/02-inbox-2-askq-lg.webp"><img src="site/assets/img/02-inbox-2-askq.webp" alt="Agent questions as real choices, not a yes or no"></a><br><sub>Agent questions as real choices, not a yes or no</sub></td></tr></table>
+
+### Health — [episode 3](https://atretyak1985.github.io/swarmery/features/health/)
+
+One date range reduced to one sentence about the fleet and the agents that moved it. Scorecards against the previous window, the friction you can remove today — denied tools, repeated errors, time agents waited on you — and an advisor whose every recommendation carries its evidence. Cost and tokens pivot by project, model or agent.
+
+<table><tr><td width="50%" valign="top"><a href="site/assets/img/03-health-1-overview-lg.webp"><img src="site/assets/img/03-health-1-overview.webp" alt="One sentence about the fleet, and friction you can remove today"></a><br><sub>One sentence about the fleet, and friction you can remove today</sub></td><td width="50%" valign="top"><a href="site/assets/img/03-health-4-advisor-lg.webp"><img src="site/assets/img/03-health-4-advisor.webp" alt="Advisor recommendations with evidence, and agent proposals"></a><br><sub>Advisor recommendations with evidence, and agent proposals</sub></td></tr></table>
+
+### Sessions — [episode 4](https://atretyak1985.github.io/swarmery/features/sessions/)
+
+Every session the daemon indexes, newest first, with a `now:` line that says what the agent is doing this second and a chip that tells working from stuck. Open one as Chat, Timeline and Diffs, reply from the dashboard, and read the rail of models, call tree, files changed and cost.
+
+<table><tr><td width="50%" valign="top"><a href="site/assets/img/04-sessions-2-chattop-lg.webp"><img src="site/assets/img/04-sessions-2-chattop.webp" alt="One session: status, cost, chat and the side panel"></a><br><sub>One session: status, cost, chat and the side panel</sub></td><td width="50%" valign="top"><a href="site/assets/img/04-sessions-4-diffs-lg.webp"><img src="site/assets/img/04-sessions-4-diffs.webp" alt="Diffs: every file changed, changes outside the plan flagged"></a><br><sub>Diffs: every file changed, changes outside the plan flagged</sub></td></tr></table>
+
+### Learning — [episode 5](https://atretyak1985.github.io/swarmery/features/learning/)
+
+A run that lands far from its forecast becomes a lesson candidate with the evidence attached; nothing becomes active without your accept, and active lessons are re-measured and retired when they stop earning their place. A local classifier watches until its answers match yours, and forecast honesty shows who over-promises.
+
+<table><tr><td width="50%" valign="top"><a href="site/assets/img/05-learning-1-lessons-lg.webp"><img src="site/assets/img/05-learning-1-lessons.webp" alt="Lesson candidates with cause and evidence, and a retirement proposal"></a><br><sub>Lesson candidates with cause and evidence, and a retirement proposal</sub></td><td width="50%" valign="top"><a href="site/assets/img/05-learning-2-classifier-lg.webp"><img src="site/assets/img/05-learning-2-classifier.webp" alt="The local classifier and how often it matches you"></a><br><sub>The local classifier and how often it matches you</sub></td></tr></table>
+
+### Knowledge — [episode 6](https://atretyak1985.github.io/swarmery/features/knowledge/)
+
+What one project knows about itself: its instructions, auto-memory and Serena notes in one editor with a conflict guard and a stale-fact lint, and the architecture map embedded with a staleness badge and a one-click rebuild — plus the Serena and Graphify dashboards when their packs are enabled.
+
+<table><tr><td width="50%" valign="top"><a href="site/assets/img/06-knowledge-1-memory-preview-lg.webp"><img src="site/assets/img/06-knowledge-1-memory-preview.webp" alt="Memory: project instructions, auto-memory and Serena notes in one editor"></a><br><sub>Memory: project instructions, auto-memory and Serena notes in one editor</sub></td><td width="50%" valign="top"><a href="site/assets/img/06-knowledge-2-arch-flow-lg.webp"><img src="site/assets/img/06-knowledge-2-arch-flow.webp" alt="Architecture map with a flow traced step by step"></a><br><sub>Architecture map with a flow traced step by step</sub></td></tr></table>
 
 ## Why
 
@@ -67,11 +102,7 @@ Swarmery gives that fleet a single window — and then closes the loop.
 
 ---
 
-## Quickstart
-
-Sessions you have already run show up immediately — the daemon backfills from the JSONL
-transcripts Claude Code already writes under `~/.claude/projects/`. Nothing to instrument,
-no account, nothing leaves the machine.
+## Set up a project
 
 The installer downloads the release binary for your platform (macOS and Linux, amd64 and
 arm64), verifies it against `SHA256SUMS`, and drops it in `~/.local/bin`
@@ -79,7 +110,10 @@ arm64), verifies it against `SHA256SUMS`, and drops it in `~/.local/bin`
 binaries are on the [Releases](https://github.com/atretyak1985/swarmery/releases) page;
 building from source is under [Working on swarmery itself](#working-on-swarmery-itself).
 
-On macOS, `swarmery install` registers a launchd service so the daemon starts with your machine.
+`swarmery install` registers a launchd service (macOS) or a `systemd --user` unit (Linux) so
+the daemon starts with your machine. Re-run it after each release install: the service and the
+project hooks run the copy it keeps under `~/.swarmery/bin`, not the one the installer just
+replaced ([details](tools/swarmery/README.md#install-as-a-service-and-upgrading-it)).
 
 The `claude` CLI is what swarmery watches — install it separately if you have not already.
 
@@ -93,7 +127,7 @@ cd /path/to/your/project
 swarmery onboard <project-slug> [pack ...]
 #   packs: web-pack | iot-pack | uav-pack | infra-pack | lsp-pack
 #          claude-eng-pack | graphify-pack | graft-pack | architecture-pack
-#          jira-pack
+#          jira-pack | accounts-pack | design-pack | review-pack
 ```
 
 Then open a fresh Claude Code session, accept the `swarmery` marketplace trust prompt,
@@ -147,8 +181,9 @@ The CLI `swarmery onboard` always works.
 
 ---
 
-**A place-by-place tour of the dashboard — Today, Inbox, Sessions, Plans, Health,
-Learning, Knowledge, Docs, System, Settings — lives in [docs/TOUR.md](docs/TOUR.md).**
+**A place-by-place tour of the dashboard — Today, Inbox, Needs you, Sessions, Plans, Health,
+Learning, Knowledge, Docs, System, Settings — lives in [docs/TOUR.md](docs/TOUR.md); the
+[website](https://atretyak1985.github.io/swarmery/) has a page and an episode per feature.**
 
 ---
 
@@ -162,7 +197,7 @@ flowchart LR
     APPR --> DB
     DB --> UI["Dashboard :7777"]
     UI -->|approve / deny| CC
-    UI -->|Run card| DISP[Dispatcher]
+    UI -->|Run phase| DISP[Dispatcher]
     DISP -->|git worktree| AGENT["headless claude -p"]
     AGENT --> VER[Verify]
     VER --> DB
@@ -187,7 +222,7 @@ the native Claude Code plugin mechanism — **semver-versioned**, **namespaced**
 <!-- BEGIN generated:packs -->
 | Plugin | What's inside |
 |---|---|
-| **`core`** | The vendor-neutral framework every consumer enables: 13 judgment-style agents (tech-lead, planner, architect, implementation-agent, code-reviewer, … — see `plugins/core/AGENTS.md`), 37 progressively-disclosed skills, 8 commands, lifecycle/safety hooks, the statusline, and the project-aware `agent-work` workspace CLI. |
+| **`core`** | The vendor-neutral framework every consumer enables: 13 judgment-style agents (tech-lead, planner, architect, implementation-agent, code-reviewer, … — see `plugins/core/AGENTS.md`), 37 progressively-disclosed skills, 9 commands, lifecycle/safety hooks, the statusline, and the project-aware `agent-work` workspace CLI. |
 | `uav-pack` | UAV/drone domain pack: MAVLink-style telemetry, mission planning, embedded/edge runtime. |
 | `iot-pack` | IoT domain pack: BLE communication, device telemetry, health-metrics processing. |
 | `web-pack` | Web/marketing domain pack: SEO, i18n, landing-page CRO, Figma-to-code styling. |
@@ -196,13 +231,16 @@ the native Claude Code plugin mechanism — **semver-versioned**, **namespaced**
 | `claude-eng-pack` | Claude-engineering pack: skills for building/auditing Claude agent systems — agent architecture, tool/MCP design, prompt engineering, Claude Code config, context reliability. |
 | `graft-pack` | Context-graph pack: the graft skill plus two hooks — coverage-gated file:line locators injected into a prompt before the first grep, and a blast-radius note after every edit. Requires the graft CLI on the machine. |
 | `graphify-pack` | Knowledge-graph pack: the /graphify skill — repo/folder → persistent knowledge graph with query/path/affected tools and HTML/JSON/Neo4j exports. Requires the graphify CLI on the machine. |
-| `architecture-pack` | Repo-wide architecture map: /architecture-map generates a machine-readable JSON contract (layers, modules, file-anchored flows) + self-contained HTML viewer, freshness-stamped per commit; the swarmery dashboard serves both on its Architecture page. |
+| `architecture-pack` | Repo-wide architecture map: /architecture-map generates a machine-readable JSON contract (layers, modules, file-anchored flows) + self-contained HTML viewer, freshness-stamped per commit; the swarmery dashboard serves both on its Architecture page. Also /visualize: turn a document or an explanation into one interactive, self-contained HTML explainer page. |
 | `jira-pack` | Issue-tracker pack: /jira-fix drives any Jira ticket end-to-end — access preflight, defect-or-change triage, reproduction or test-first evidence, delegated fix/implementation, evidence comment, QA transition. Requires an Atlassian MCP provider enabled on the machine. |
 | `accounts-pack` | Multi-account pack: bind a project to one of several Claude Code accounts and run every session under it — /account, a shell wrapper, an optional shell function, and a wrong-account warning. The binding is machine-local, and a binding file committed to git is ignored. Requires the swarmery CLI. |
 | `design-pack` | Design-handoff pack: /design-implement takes an exported design and re-expresses it in the project's stack pixel-accurately — computed-style token inventory, reuse-vs-create recon, an approval gate, and a measured pixel diff as the completion criterion. |
+| `review-pack` | Pull-request review pack: /pr-review reviews a GitHub PR and posts verified inline findings, or triages the reviewer comments on it — verify each against the code, fix the valid ones behind the repo's gates, rebut the rest with file:line evidence, reply in-thread. Requires the gh CLI. |
+| `swarmery-link` | Live-session sensor mod (function hooks): reports turn boundaries, tool calls by name and input hash, context fill, rate limits and cost to a local swarmery daemon over its token-guarded link API. The sensor never blocks or rewrites anything; silent when the daemon's token file is absent. With the opt-in control option the dashboard can stop the session's running turn and send it prompts; with the opt-in forecast option one haiku call per user turn predicts what the turn will touch and the daemon scores the forecast against the actual (paths and numbers only); with the opt-in approvals option a permission ask goes to the swarmery approvals queue first and an AskUserQuestion can be answered from the dashboard, the shim or the native dialog taking over whenever the daemon does not decide; with the opt-in swarm option it logs messages between sessions, keeps a shared registry of the files each session is editing (an advisory line when two live sessions edit one file), and lets the dashboard message a session; with the opt-in planBand option a band above the prompt shows the session's swarmery plan phase and its checklist (/phase opens it, criteria tick from the terminal) and a line under the answer flags an editing turn that looks off the running phase. Requires the swarmery daemon. |
+| `guard-pack` | Guard mod pack (function hooks): keeps file tools inside the project's roots, redacts secret-shaped values in tool results before Claude sees them (the raw output may still be kept in the local transcript; see the pack README's Limits), routes production-deploy shell commands to the native ask dialog, and can hide agents of packs the project has not enabled. Policy comes from .claude/project.json at runtime. Needs neither core nor the swarmery daemon. |
 <!-- END generated:packs -->
 
-Every pack requires `core` and is opt-in per project.
+Every pack is opt-in per project and requires `core`, except `guard-pack`, which runs on its own.
 
 ### Consuming it
 
@@ -232,6 +270,18 @@ reference overlay in `overlays/example/`). Core agents, skills, and hooks read i
 repos, the main app, cloud settings, and domain terms — **nothing project-specific is ever baked
 into a plugin** (policy: [docs/NEUTRALITY.md](docs/NEUTRALITY.md), enforced in CI by
 `scripts/scan-flavor.sh`, which must report zero hits).
+
+### Mods
+
+`swarmery-link` and `guard-pack` are **mods**: plugins of function hooks (one TypeScript
+hooks module each) that run inside the session rather than as shell scripts, on Claude Code
+2.1.287 or later. `swarmery-link` gives the dashboard a live line into each session — status,
+context fill and cost the moment they change, and with its opt-in options Stop and Send prompt,
+approvals, swarm messages, the plan band above the prompt and a per-turn forecast. `guard-pack`
+keeps file tools inside the project, redacts secrets from tool results and asks before a
+production deploy, with no daemon at all. Both are off until a project enables them; options go
+in your user settings, not the project's. How to enable them, the token file, every option, what
+`claude plugin validate` reports and how each degrades: [docs/MODS.md](docs/MODS.md).
 
 ### Design rules
 
@@ -279,7 +329,7 @@ into a plugin** (policy: [docs/NEUTRALITY.md](docs/NEUTRALITY.md), enforced in C
 | `SWARMERY_WORKSPACE_ROOT` | `~/swarmery-workspace` | Private workspace repo root (plans, tasks). |
 | `SWARMERY_EXCLUDE` | `/tmp/*,/private/tmp/*` | Comma-separated project paths to ignore. |
 | `SWARMERY_ONBOARD_ROOTS` | *(empty — disabled)* | Allow-list of parents the dashboard may onboard under. |
-| `SWARMERY_SETTINGS_OVERLAYS` | `~/.swarmery/overlays.json` | Path to a descriptor of settings files that also apply to given project roots — for projects whose plugin set is injected at CLI precedence (`claude --settings <file>`) instead of being committed to the repo. See [Settings overlays](#settings-overlays) below. A missing or malformed file silently degrades to repo-only detection. |
+| `SWARMERY_SETTINGS_OVERLAYS` | `~/.swarmery/overlays.json` | Path to a descriptor of settings files that also apply to given project roots — for projects whose plugin set is injected at CLI precedence (`claude --settings <file>`) instead of being committed to the repo. See [Settings overlays](#settings-overlays) below. A missing or malformed file silently degrades to repo-only detection. Superseded by the estate binding (`swarmery.estate` in `.claude/settings.local.json`); retained for pre-estate setups. |
 | `SWARMERY_SYSTEM_READONLY` | `0` | `1` refuses **all** config and memory writes — safe for shared machines. |
 | `SWARMERY_DISPATCH` | on | `0`/`false`/`off` disables the board→agent dispatcher. |
 | `SWARMERY_AUTOVERIFY` / `SWARMERY_ROUTINES` / `SWARMERY_AUTOPROVISION` | on | Kill-switches for verification, routines, pack auto-provisioning. |
@@ -367,7 +417,7 @@ cd tools/swarmery
 make build          # snapshot docs → vite bundle → go:embed → single ./swarmery binary
 make test           # go vet ./... && go test ./...
 make dev            # go daemon + vite dev server (proxies /api to :7777)
-make install        # rebuild + swap the launchd-managed binary (macOS)
+make install        # rebuild + swap the service-managed binary and restart it (launchd on macOS, systemd --user on Linux)
 ```
 
 Marketplace-side checks (mirrors [`ci.yml`](.github/workflows/ci.yml)):
@@ -388,6 +438,11 @@ Further reading: [docs/ONBOARDING.md](docs/ONBOARDING.md) ·
 [control plane README](tools/swarmery/README.md) · [SECURITY.md](SECURITY.md)
 
 ---
+
+## Follow the build
+
+Website: [atretyak1985.github.io/swarmery](https://atretyak1985.github.io/swarmery/) · build-in-public series on [Substack](https://swarmery.substack.com) ·
+updates on [X @SwarmeryDev](https://x.com/SwarmeryDev). If Swarmery is useful to you, a ⭐ helps other people find it.
 
 ## License
 

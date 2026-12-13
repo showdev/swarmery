@@ -131,8 +131,9 @@ From `tools/swarmery/`:
 
 Running `./swarmery serve` by hand keeps the daemon in the foreground, which is the
 easiest way to watch it while you are getting your bearings. Once you want it always
-on, `make install` copies the binary to `~/.swarmery/bin/swarmery` and hands it to
-launchd so it starts with your machine.
+on, `./swarmery install` copies the binary to `~/.swarmery/bin/swarmery` and registers
+it with launchd (macOS) or `systemd --user` (Linux) so it starts with your machine;
+from then on `make install` rebuilds, swaps that copy and restarts the service.
 
 The daemon needs no instrumentation, because it reads what Claude Code already
 writes: JSONL session transcripts under `~/.claude/projects/`, watched with
@@ -209,5 +210,6 @@ in detail.
 | `AGENT_WORKSPACE_ROOT` | `$HOME/swarmery-workspace` | Workspace repo root (plugin side) |
 | `SWARMERY_WORKSPACE_ROOT` | `$HOME/swarmery-workspace` | The daemon's twin of the above |
 | `SWARMERY_PORT` | `7777` | Dashboard and API port |
+| `SWARMERY_TERM_DETACH_GRACE` | `15m` | How long a dock terminal nobody is connected to keeps running before the daemon closes it (a Go duration, e.g. `90s`; an invalid or non-positive value falls back to `15m`) |
 | `SWARMERY_PROJECTS_ROOTS` | `~/.claude/projects` | Where transcripts are read from |
 | `SWARMERY_ONBOARD_ROOTS` | unset | Parent dirs the dashboard may write `.claude/` under; unset disables onboarding *and* plugin toggles |

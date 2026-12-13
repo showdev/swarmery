@@ -13,8 +13,15 @@ GET /api/ws        → WebSocket upgrade (RFC 6455), no subprotocol
 ```
 
 - Same host/port as the REST API (default `localhost:7777`).
-- Cross-origin upgrades are allowed (the vite dev server proxies from another
-  origin); the daemon is a localhost-only tool.
+- The upgrade sits behind the same origin fence as every write (D4,
+  `internal/api/origin.go`): a browser `Origin` must be the daemon's own —
+  scheme, host **and** port — or one opted in via `SWARMERY_TRUSTED_ORIGINS`
+  (`make dev` opts the vite dev origin in, since the proxy forwards it). Any
+  other Origin, `localhost` on another port included, is `403` before the
+  upgrade: the stream carries raw prompts, tool input and approval
+  `requestJson`. A dial with no `Origin` (`swarmery console`, the notch
+  companion) upgrades — the fence is against pages, not local processes. The
+  `Host` header must name the daemon too, as on every route.
 - The client never sends application frames; anything it sends is discarded.
 - If the daemon runs without the ingest pipeline (`serve --no-ingest`), the
   endpoint returns `503` instead of upgrading.
@@ -40,7 +47,36 @@ type WSMessage =
   // board task delete:
   | { type: 'task_deleted'; payload: { taskId: number; projectId: number } }
   // learning loop phase 13 — attention:
-  | { type: 'phase_surprise'; payload: PhaseSurpriseAttention };
+  | { type: 'phase_surprise'; payload: PhaseSurpriseAttention }
+  // mods-swarmery-link phase 4 — control channel:
+  | { type: 'link_command'; payload: LinkCommandUpdate }
+  // mods-swarmery-link phase 6 — swarm (see the section at the end):
+  | { type: 'swarm_message'; payload: { sessionId: number; projectId: number } }
+  | { type: 'swarm_claim'; payload: { projectId: number } };
+```
+
+### `link_command` (mods-swarmery-link phase 4)
+
+One transition of a dashboard → mod control command
+([`mods-link-protocol.md`](mods-link-protocol.md) "Commands"), published by
+`internal/link.Commands` (`ingest.NoteLinkCommand`) when a command is queued
+(also: a prompt sent back by a `turn in progress` ack), delivered to the mod's
+poll (again on a re-delivery), acked `done` / `failed`, or expired. The payload
+is carried on the notification, not re-read, so each transition arrives as its
+own frame in order:
+
+```ts
+type LinkCommandUpdate = {
+  sessionId: number;            // sessions.id
+  commandId: number;            // link_commands.id
+  kind: 'stop' | 'prompt';
+  state: 'queued' | 'delivered' | 'done' | 'failed' | 'expired';
+  message?: string;             // the ack message, when there is one
+};
+```
+
+```json
+{"type":"link_command","payload":{"sessionId":12,"commandId":7,"kind":"stop","state":"delivered"}}
 ```
 
 ### `phase_surprise` (learning loop phase 13)
@@ -116,16 +152,27 @@ attach to the existing pending row and do **not** re-emit. The payload is the fu
   "status":"pending",
   "requestedAt":"2026-07-13T10:15:04.000Z",
   "resolvedAt":null,"resolvedVia":null,"reason":null,
-  "expiresAt":"2026-07-13T10:17:04.000Z"}}
+  "expiresAt":"2026-07-13T10:17:04.000Z","riskClass":"","channel":"shim"}}
 ```
+
+Two fields were added later, both additive: `riskClass` (`""` or `"prod-deploy"`,
+needs-you-queue phase 2) and `channel` (`"shim"` or `"mod"`, mods-swarmery-link
+phase 5): the hook channel that delivered the request — the shim's
+`POST /api/hooks/permission-request` or the link mod's `POST /api/link/permission`
+([`mods-link-protocol.md`](mods-link-protocol.md#permission)). A mod row's
+`requestJson` has the same hook-stdin shape, with `"hook_event_name":"tool.check"`.
+`resolvedVia` still says who decided and is never `"mod"`.
 
 ### `permission_resolved` (phase 2)
 
 Emitted by the approvals layer whenever a pending request leaves `pending` — for
 **every** terminal status: `approved`, `denied`, `expired`, and
 `resolved_elsewhere` (expiry and client-disconnect emit it too, so badge counters
-always converge). The payload is the same full `PermissionRequest` DTO with the
-resolution fields populated; clients upsert by `id`.
+always converge). The boot-time heal of requests orphaned by a daemon restart
+emits it as well (`status: "expired"`, `resolvedVia: "restart"` —
+[`hooks-protocol.md`](hooks-protocol.md) amendment 3). The payload is the same
+full `PermissionRequest` DTO with the resolution fields populated; clients
+upsert by `id`.
 
 ```json
 {"type":"permission_resolved","payload":{
@@ -232,6 +279,9 @@ for it.
 | Epic lifecycle endpoint: pause / resume / archive / restore applied | `plan_updated` |
 | Board create / patch (column move, field edit, pause) | `task_updated` |
 | `DELETE /api/board/tasks/{id}`: a queue row permanently removed | `task_deleted` |
+| Link control channel: a command queued / delivered / acked / expired | `link_command` |
+| Link swarm: a `session.send` / `session.receive` stored, a dashboard message queued, acked or expired | `swarm_message` |
+| Link swarm: a `claim` / `release` changed a project's live file claims | `swarm_claim` |
 
 ## BoardTask provenance fields
 
@@ -251,3 +301,53 @@ verdict; `originSessionId` stays as the flat form of `source.sessionId`.
 A captured card's `prompt` no longer carries the session's opening prompt as prose
 (`That session opened with: …`); that text is `source.quote`, and the dispatcher
 appends it to the run exactly once.
+
+## `turn_surprise` (mods-swarmery-link phase 10)
+
+Emitted when a `turn_forecasts` row gets or changes its score, which happens when
+the second half of a turn's `turn.forecast`/`turn.actual` pair arrives through
+`POST /api/link/events` (see [`mods-link-protocol.md`](mods-link-protocol.md),
+Forecast). Advisory: nothing gates on it. The payload is the stored turn, the same
+shape as one `top[]` entry of `GET /api/insights/turn-forecasts`. A row that is gone
+or unscored by the time the frame is built is skipped. Clients that do not know the
+type ignore it.
+
+```json
+{"type":"turn_surprise","payload":{"id":12,"sessionId":1,"sessionUuid":"efaa9b56-…","projectId":1,"runId":"1791885600000-25r6dv","turnSeq":3,"startedAt":"2026-10-14T08:44:30.794Z","surprise":0.73,"top":"tests_miss","model":"haiku"}}
+```
+
+| Trigger | Message |
+|---|---|
+| Link: a turn's forecast and actual are both stored and something was measurable | `turn_surprise` |
+
+## `swarm_message` and `swarm_claim` (mods-swarmery-link phase 6)
+
+Thin hints for the swarm views ([`mods-link-protocol.md`](mods-link-protocol.md),
+Swarm). Both carry ids only, set on the notification itself (no row is re-read), and
+the client refetches the matching REST read. Clients that do not know the types
+ignore them.
+
+`swarm_message` is published by `internal/link` after a `link_messages` row is
+stored by a `POST /api/link/events` batch (`session.send`, `session.receive`; one
+frame per stored event, after the batch commits and after its `session_*` frames),
+and by the command queue when a dashboard message is queued, acked or expires.
+`sessionId` is the session the change belongs to (the sender of a send or a
+dashboard message, the receiver of a receive) and `projectId` its project. Refetch
+`GET /api/swarm/messages`.
+
+```json
+{"type":"swarm_message","payload":{"sessionId":12,"projectId":3}}
+```
+
+`swarm_claim` is published once per project per batch whose `claim` / `release`
+events changed the live claims set (a resent or out-of-date claim that changes no
+row publishes nothing). Refetch `GET /api/swarm/claims`.
+
+```json
+{"type":"swarm_claim","payload":{"projectId":3}}
+```
+
+| Trigger | Message |
+|---|---|
+| Link: a send / receive stored; a dashboard message queued, acked or expired | `swarm_message` |
+| Link: a claim / release changed a project's live claims | `swarm_claim` |

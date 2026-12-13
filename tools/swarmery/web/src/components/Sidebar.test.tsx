@@ -2,34 +2,70 @@
 //
 // The one sidebar (Canvas v3 phase 1). The claims:
 //
-//   1. It renders the ten places in both scopes, and exactly one numeric badge
-//      (Inbox) — every other nav badge was retired with the old rails.
+//   1. It renders the eleven places in both scopes, and numeric badges only on
+//      Inbox, Needs you and Sessions.
 //   2. Under All projects the project-only places (Plans, Knowledge) are still
 //      there, dimmed, and link through the last-visited project — or to the
 //      project list when none was ever opened.
-//   3. Sessions shows a live dot only while a session is live.
+//   3. Sessions shows a live dot while a session is live and nothing needs you.
 //   4. ⌘K / Ctrl+K opens the command palette (the sidebar owns the listener).
-//   5. useSidebarSignals feeds Inbox = the Inbox's own count (useInboxItems).
+//   5. 1–5 go to the main places, t flips the theme, and neither fires in a field.
+//   6. useSidebarSignals feeds Inbox = the non-blocking part of the Inbox's items,
+//      Needs you = the queue's undismissed count, Sessions = the distinct sessions
+//      held up in that queue.
+//   7. The button and `[` collapse the rail to 56px of icon buttons: the Needs you badge
+//      stays, every row keeps a name, and what has no room goes. `]` and `\` reach
+//      the other two panels from here, and the active place's badge is published
+//      for the collapsed list.
 //
-// Dev-only suite (web/tsconfig.json excludes *.test.tsx). Run with
-//   npx vitest run src/components/Sidebar.test.tsx
-// after `npm i --no-save vitest jsdom @testing-library/react @testing-library/dom`.
+// Runs with the rest of the web suite: `npm test` (vitest, also a swarmery-ci
+// step). On its own: `npx vitest run src/components/Sidebar.test.tsx`.
+// web/tsconfig.json EXCLUDES *.test.tsx, and vitest transpiles without type
+// checking, so NOTHING type-checks this file — treat its types as documentation.
 
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { act, cleanup, fireEvent, render, screen, within } from '../test/render';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Sidebar, useSidebarSignals } from './Sidebar';
+import { Sidebar, sessionsNeedingYou, useSidebarSignals } from './Sidebar';
+import { fetchSessions, fetchStatsOverview } from '../api';
+import type { NeedsYouItem } from '../api/types';
+import { reloadPanels, setListBadge, useListBadge, usePanels } from '../lib/panels';
+import { ThemeProvider } from '../lib/theme';
 
 vi.mock('../api', () => ({
   fetchApprovals: vi.fn(async () => [{ id: 1 }, { id: 2 }]),
   fetchStatsOverview: vi.fn(async () => ({ active: 1, waiting_approval: 0 })),
+  fetchSessions: vi.fn(async () => ({ sessions: [{ id: 1 }], nextCursor: null })),
 }));
 
 vi.mock('../lib/ws', () => ({ useLiveUpdates: () => undefined }));
 
-// The badge is the Inbox's six-source aggregate; its own suite covers the sources.
+// The badge counts the Inbox's aggregate minus approvals, which moved to Needs you;
+// its own suite covers the sources.
 vi.mock('../pages/inbox/useInboxItems', () => ({
-  useInboxItems: () => ({ items: [], count: 5, loading: false, errors: [], reload: () => undefined }),
+  useInboxItems: () => ({
+    items: [{ kind: 'lesson' }, { kind: 'advisor' }, { kind: 'approval' }, { kind: 'retire' }],
+    count: 4,
+    loading: false,
+    errors: [],
+    reload: () => undefined,
+  }),
+}));
+
+// The Needs you badge is the queue's own count; NeedsYou.test.tsx covers the queue.
+vi.mock('../lib/useNeedsYou', () => ({
+  useNeedsYou: () => ({
+    items: [
+      { kind: 'approval', sessionId: 7 },
+      { kind: 'question', sessionId: 7 },
+      { kind: 'phase', sessionId: 0 },
+    ],
+    count: 3,
+    loading: false,
+    error: null,
+    reload: () => undefined,
+    dismiss: () => undefined,
+  }),
 }));
 
 // The palette is its own feature; here it only has to appear.
@@ -37,17 +73,35 @@ vi.mock('./CommandPalette', () => ({
   CommandPalette: () => <div role="dialog" aria-label="command palette" />,
 }));
 
+// The footer has its own suite and its own pollers.
+vi.mock('./HealthFooter', () => ({ HealthFooter: () => null }));
+
+function Where(): JSX.Element {
+  return <output aria-label="where">{useLocation().pathname}</output>;
+}
+
 function renderSidebar(
-  props: { slug: string | null; inboxCount?: number; liveSessions?: boolean },
+  props: {
+    slug: string | null;
+    inboxCount?: number;
+    needsYouCount?: number;
+    sessionsNeedCount?: number;
+    liveSessions?: boolean;
+  },
   path = '/',
 ): void {
   render(
     <MemoryRouter initialEntries={[path]}>
-      <Sidebar
-        slug={props.slug}
-        inboxCount={props.inboxCount ?? 0}
-        liveSessions={props.liveSessions ?? false}
-      />
+      <ThemeProvider>
+        <Sidebar
+          slug={props.slug}
+          inboxCount={props.inboxCount ?? 0}
+          needsYouCount={props.needsYouCount ?? 0}
+          sessionsNeedCount={props.sessionsNeedCount ?? 0}
+          liveSessions={props.liveSessions ?? false}
+        />
+        <Where />
+      </ThemeProvider>
     </MemoryRouter>,
   );
 }
@@ -62,13 +116,16 @@ function row(name: string): HTMLElement {
 
 beforeEach(() => {
   window.localStorage.clear();
+  reloadPanels();
+  setListBadge(null);
+  vi.clearAllMocks();
 });
 
 afterEach(cleanup);
 
 describe('Sidebar', () => {
-  it('renders the ten places in both scopes', () => {
-    const labels = ['Today', 'Inbox', 'Sessions', 'Plans', 'Health', 'Learning', 'Knowledge', 'Docs', 'System', 'Settings'];
+  it('renders the eleven places in both scopes', () => {
+    const labels = ['Today', 'Inbox', 'Needs you', 'Sessions', 'Plans', 'Health', 'Learning', 'Knowledge', 'Docs', 'System', 'Settings'];
     renderSidebar({ slug: null });
     for (const label of labels) expect(row(label)).toBeTruthy();
     cleanup();
@@ -76,9 +133,10 @@ describe('Sidebar', () => {
     for (const label of labels) expect(row(label)).toBeTruthy();
     expect(row('Plans').getAttribute('href')).toBe('/p/shop/plans');
     expect(row('Docs').getAttribute('href')).toBe('/docs');
+    expect(row('Needs you').getAttribute('href')).toBe('/p/shop/needs-you');
   });
 
-  it('shows exactly one numeric badge, on Inbox', () => {
+  it('shows only the Inbox badge while nothing needs you', () => {
     renderSidebar({ slug: null, inboxCount: 9, liveSessions: true });
     const numeric = within(rail())
       .getAllByRole('link')
@@ -88,15 +146,52 @@ describe('Sidebar', () => {
     expect(within(row('Inbox')).getByText('9')).toBeTruthy();
   });
 
+  it('shows the Needs you count badge next to the Inbox one, and hides it at zero', () => {
+    renderSidebar({ slug: null, inboxCount: 9, needsYouCount: 4 });
+    const numeric = within(rail())
+      .getAllByRole('link')
+      .filter((a) => /\d/.test(a.textContent ?? ''));
+    expect(numeric.map((a) => a.textContent)).toEqual(['Inbox9', 'Needs you4']);
+    expect(within(row('Needs you')).getByLabelText('4 waiting')).toBeTruthy();
+    cleanup();
+    renderSidebar({ slug: null, needsYouCount: 0 });
+    expect(row('Needs you').textContent).toBe('Needs you');
+  });
+
   it('hides the Inbox badge at zero', () => {
     renderSidebar({ slug: null, inboxCount: 0 });
-    expect(row('Inbox').textContent).toBe('☐Inbox');
+    expect(row('Inbox').textContent).toBe('Inbox');
+  });
+
+  it('keeps amber for what blocks: Needs you and Sessions, never Inbox', () => {
+    renderSidebar({ slug: null, inboxCount: 5, needsYouCount: 7, sessionsNeedCount: 2 });
+    expect(within(row('Needs you')).getByText('7').className).toContain('text-brand');
+    expect(within(row('Sessions')).getByText('2').className).toContain('text-brand');
+    expect(within(row('Inbox')).getByText('5').className).not.toContain('text-brand');
+  });
+
+  it('never badges System', () => {
+    renderSidebar({ slug: null, inboxCount: 5, needsYouCount: 7, sessionsNeedCount: 2 });
+    expect(row('System').textContent).toBe('System');
+  });
+
+  it('is the 196px rail', () => {
+    renderSidebar({ slug: null });
+    expect(rail().className).toContain('w-[196px]');
+  });
+
+  it('carries the wordmark home, on the fleet and inside a project', () => {
+    renderSidebar({ slug: null });
+    expect(within(rail()).getByRole('link', { name: 'swarmery home' }).getAttribute('href')).toBe('/');
+    cleanup();
+    renderSidebar({ slug: 'shop' }, '/p/shop');
+    expect(within(rail()).getByRole('link', { name: 'back to all projects' }).getAttribute('href')).toBe('/');
   });
 
   it('dims project-only places under All projects and routes them through the last project', () => {
     window.localStorage.setItem('swarmery.lastProject', 'shop');
     renderSidebar({ slug: null });
-    for (const name of ['Plans', 'Knowledge']) expect(row(name).className).toContain('opacity-60');
+    for (const name of ['Plans', 'Knowledge']) expect(row(name).getAttribute('title')).toContain('opens in a project');
     for (const name of ['Today', 'Inbox', 'Sessions', 'Health']) {
       expect(row(name).className).not.toContain('opacity-60');
     }
@@ -117,9 +212,13 @@ describe('Sidebar', () => {
     expect(screen.getByRole('button', { name: 'switch project' }).textContent).toContain('shop');
   });
 
-  it('never dims inside a project', () => {
-    renderSidebar({ slug: 'shop' }, '/p/shop');
+  it('renders project-only places like any other row, explaining the hop only under All projects', () => {
+    renderSidebar({ slug: null });
     expect(row('Plans').className).not.toContain('opacity-60');
+    expect(row('Knowledge').className).not.toContain('opacity-60');
+    cleanup();
+    renderSidebar({ slug: 'shop' }, '/p/shop');
+    expect(row('Plans').getAttribute('title')).toBeNull();
   });
 
   it('shows the Sessions live dot only while sessions are live', () => {
@@ -128,6 +227,12 @@ describe('Sidebar', () => {
     cleanup();
     renderSidebar({ slug: null, liveSessions: true });
     expect(within(row('Sessions')).getByRole('img', { name: 'live sessions' })).toBeTruthy();
+  });
+
+  it('gives the Sessions row the badge instead of the dot when sessions need you', () => {
+    renderSidebar({ slug: null, liveSessions: true, sessionsNeedCount: 2 });
+    expect(screen.queryByRole('img', { name: 'live sessions' })).toBeNull();
+    expect(within(row('Sessions')).getByText('2')).toBeTruthy();
   });
 
   it('marks the place owning the current path, including absorbed pages', () => {
@@ -143,18 +248,155 @@ describe('Sidebar', () => {
     expect(screen.getByRole('dialog', { name: 'command palette' })).toBeTruthy();
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true }); // toggles closed
     expect(screen.queryByRole('dialog', { name: 'command palette' })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: /search & actions/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Search & actions/ }));
     expect(screen.getByRole('dialog', { name: 'command palette' })).toBeTruthy();
+  });
+
+  it('goes to the five main places on 1–5, in the design order', () => {
+    renderSidebar({ slug: 'shop' }, '/p/shop');
+    const where = (): string | null => screen.getByRole('status', { name: 'where' }).textContent;
+    const expected: [string, string][] = [
+      ['2', '/p/shop/inbox'],
+      ['3', '/p/shop/needs-you'],
+      ['4', '/p/shop/sessions'],
+      ['5', '/p/shop/plans'],
+      ['1', '/p/shop'],
+    ];
+    for (const [key, path] of expected) {
+      fireEvent.keyDown(window, { key });
+      expect(where()).toBe(path);
+    }
+  });
+
+  it('flips the theme on t and on the rail button', () => {
+    renderSidebar({ slug: null });
+    const before = document.documentElement.dataset.mode;
+    fireEvent.keyDown(window, { key: 't' });
+    const after = document.documentElement.dataset.mode;
+    expect(after).not.toBe(before);
+    fireEvent.click(screen.getByRole('button', { name: 'theme' }));
+    expect(document.documentElement.dataset.mode).toBe(before);
+  });
+
+  it('leaves 1–5 and t alone while typing in a field', () => {
+    renderSidebar({ slug: 'shop' }, '/p/shop');
+    const before = document.documentElement.dataset.mode;
+    const field = document.body.appendChild(document.createElement('input'));
+    fireEvent.keyDown(field, { key: '5' });
+    fireEvent.keyDown(field, { key: 't' });
+    field.remove();
+    expect(screen.getByRole('status', { name: 'where' }).textContent).toBe('/p/shop');
+    expect(document.documentElement.dataset.mode).toBe(before);
   });
 });
 
-function SignalsProbe(): JSX.Element {
-  const s = useSidebarSignals();
-  return <output>{`${s.inboxCount}|${String(s.liveSessions)}`}</output>;
+function PanelsProbe(): JSX.Element {
+  const panels = usePanels();
+  return <output aria-label="panels">{`${panels.nav}|${panels.list}|${panels.rail}|${useListBadge()}`}</output>;
+}
+
+describe('collapsing the rail', () => {
+  function collapse(): void {
+    fireEvent.click(screen.getByRole('button', { name: 'collapse sidebar · [' }));
+  }
+
+  it('collapses to 56px on the button and comes back on `[`', () => {
+    renderSidebar({ slug: null });
+    collapse();
+    expect(rail().className).toContain('w-[56px]');
+    expect(within(rail()).getByRole('link', { name: 'swarmery home' }).textContent).toBe('s');
+    fireEvent.keyDown(window, { key: '[' });
+    expect(rail().className).toContain('w-[196px]');
+    expect(within(rail()).getByRole('link', { name: 'swarmery home' }).textContent).toBe('swarmery');
+  });
+
+  it('keeps the Needs you badge and names every row by its label', () => {
+    renderSidebar({ slug: null, needsYouCount: 4 });
+    collapse();
+    expect(within(row('Needs you')).getByText('4')).toBeTruthy();
+    expect(row('Needs you').getAttribute('aria-label')).toBe('Needs you · 4 waiting');
+    for (const label of ['Today', 'Inbox', 'Sessions', 'Plans', 'Health', 'Docs', 'Settings']) {
+      expect(row(label).getAttribute('aria-label')).toBe(label);
+    }
+    expect(screen.getByRole('button', { name: 'Search & actions' })).toBeTruthy();
+  });
+
+  it('keeps the live dot, and says so in the row name', () => {
+    renderSidebar({ slug: null, liveSessions: true });
+    collapse();
+    expect(row('Sessions').getAttribute('aria-label')).toBe('Sessions · live sessions');
+    expect(screen.getByRole('img', { name: 'live sessions' })).toBeTruthy();
+  });
+
+  it('drops what has no room, and the keyboard still flips the theme', () => {
+    renderSidebar({ slug: null });
+    collapse();
+    expect(screen.queryByText('Improve')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'theme' })).toBeNull();
+    const before = document.documentElement.dataset.mode;
+    fireEvent.keyDown(window, { key: 't' });
+    expect(document.documentElement.dataset.mode).not.toBe(before);
+  });
+
+  it('shows the switcher as its dot and leaves the menu working', () => {
+    renderSidebar({ slug: null });
+    collapse();
+    const trigger = screen.getByRole('button', { name: 'switch project' });
+    expect(trigger.textContent).toBe('');
+    fireEvent.click(trigger);
+    expect(screen.getByRole('textbox', { name: 'search projects' })).toBeTruthy();
+  });
+
+  it('owns the list and rail keys too, and stays out of a field', () => {
+    render(
+      <MemoryRouter>
+        <ThemeProvider>
+          <Sidebar slug={null} inboxCount={0} liveSessions={false} />
+          <PanelsProbe />
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    fireEvent.keyDown(window, { key: ']' });
+    fireEvent.keyDown(window, { key: '\\' });
+    expect(screen.getByRole('status', { name: 'panels' }).textContent).toBe('false|true|true|null');
+    const field = document.body.appendChild(document.createElement('input'));
+    fireEvent.keyDown(field, { key: '[' });
+    field.remove();
+    expect(screen.getByRole('status', { name: 'panels' }).textContent).toBe('false|true|true|null');
+  });
+
+  it('publishes the active place badge for the collapsed list', () => {
+    render(
+      <MemoryRouter initialEntries={['/needs-you']}>
+        <ThemeProvider>
+          <Sidebar slug={null} inboxCount={9} needsYouCount={4} liveSessions={false} />
+          <PanelsProbe />
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole('status', { name: 'panels' }).textContent).toBe('false|false|false|4');
+  });
+});
+
+describe('sessionsNeedingYou', () => {
+  const item = (kind: string, sessionId: number): NeedsYouItem => ({ kind, sessionId }) as NeedsYouItem;
+
+  it('counts one session once, however many requests it holds', () => {
+    expect(sessionsNeedingYou([item('approval', 1), item('question', 1), item('awaiting_reply', 2)])).toBe(2);
+  });
+
+  it('leaves out phases and failures: they wait on you without being held-up sessions', () => {
+    expect(sessionsNeedingYou([item('phase', 0), item('stalled_phase', 0), item('failed', 3)])).toBe(0);
+  });
+});
+
+function SignalsProbe({ scope = null }: { scope?: string | null }): JSX.Element {
+  const s = useSidebarSignals(scope);
+  return <output>{`${s.inboxCount}|${s.needsYouCount}|${s.sessionsNeedCount}|${String(s.liveSessions)}`}</output>;
 }
 
 describe('useSidebarSignals', () => {
-  it('takes the Inbox count from useInboxItems', async () => {
+  it('counts the Inbox without approvals, the whole queue, and the sessions held up in it', async () => {
     render(
       <MemoryRouter>
         <SignalsProbe />
@@ -163,6 +405,50 @@ describe('useSidebarSignals', () => {
     await act(async () => {
       await Promise.resolve();
     });
-    expect(screen.getByRole('status').textContent).toBe('5|true');
+    expect(screen.getByRole('status').textContent).toBe('3|3|1|true');
+  });
+
+  // The live dot is a now-property: one active session is enough. It must come
+  // from the cheap one-row sessions page, never from stats/overview, whose
+  // 14-day series held the daemon's single DB connection for seconds on every
+  // page and every session update.
+  it('asks for one active session, not the overview stats', async () => {
+    render(
+      <MemoryRouter>
+        <SignalsProbe />
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(fetchSessions).toHaveBeenCalledWith({ status: 'active' }, { limit: 1 });
+    expect(fetchStatsOverview).not.toHaveBeenCalled();
+  });
+
+  // Inside a project the list shows that project only, so a live session of
+  // another project must not light the dot over an empty Working tab.
+  it('asks for the scoped project only inside a project', async () => {
+    render(
+      <MemoryRouter>
+        <SignalsProbe scope="carsfinders" />
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(fetchSessions).toHaveBeenCalledWith({ project: 'carsfinders', status: 'active' }, { limit: 1 });
+  });
+
+  it('turns the live dot off when no session is active', async () => {
+    vi.mocked(fetchSessions).mockResolvedValueOnce({ sessions: [], nextCursor: null } as never);
+    render(
+      <MemoryRouter>
+        <SignalsProbe />
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('status').textContent).toBe('3|3|1|false');
   });
 });

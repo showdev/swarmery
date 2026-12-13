@@ -27,7 +27,17 @@ type Consumer struct {
 	// Why documents an exemption. Required when Gated is false, and it must state
 	// what makes the path legitimately different — not merely that it was skipped.
 	Why string
+	// Gate names the gate function a gated path calls: "" means Check (the
+	// completion gate), GateDependency means DependencySatisfied — the START
+	// question a dependency gate asks, which is Check with open [MANUAL]
+	// criteria not holding (D-3). A path may not switch gates silently: the
+	// sweep test holds each row to the one it names.
+	Gate string
 }
+
+// GateDependency is Consumer.Gate for a path that goes through
+// DependencySatisfied instead of Check.
+const GateDependency = "DependencySatisfied"
 
 // Consumers lists them all. Keep it alphabetical by Path.
 var Consumers = []Consumer{
@@ -52,9 +62,49 @@ var Consumers = []Consumer{
 		Gated:  true,
 	},
 	{
+		Path:   "internal/phaserun/heal_blocked.go",
+		Symbol: "HealResolvedBlocked",
+		Gated:  false,
+		Why: "Not a completion decision for an open phase. It only heals the " +
+			"display field run_state from a stale `blocked` to `done` for phases " +
+			"whose branch is already merged or whose every criterion is already " +
+			"ticked — facts recorded elsewhere before it runs. The gate never reads " +
+			"run_state, so the heal unblocks no dependent (depSatisfied is gated) " +
+			"and closes no plan (planStatus is gated); gating it on the verifier's " +
+			"verdict would only keep a merged phase reading `blocked` on the board.",
+	},
+	{
+		Path:   "internal/phaserun/plan_review.go",
+		Symbol: "planComplete",
+		Gated:  false,
+		Why: "Not a completion decision. It only decides WHEN to start the " +
+			"plan-branch review: once every phase is ticked out or marked done " +
+			"and none is still running. The review records nothing about " +
+			"completion and blocks nothing; gating it on the verifier's verdict " +
+			"would hold the seam review behind grades that may never arrive " +
+			"(inconclusive), which is the opposite of what an advisory review " +
+			"is for.",
+	},
+	{
 		Path:   "internal/phaserun/service.go",
 		Symbol: "depSatisfied",
 		Gated:  true,
+		// May a dependent START? A dependency whose only open criteria are
+		// [MANUAL] hand checks unblocks it (D-3); an open [LAND] does not.
+		Gate: GateDependency,
+	},
+	{
+		Path:   "internal/phasestate/facts.go",
+		Symbol: "done",
+		Gated:  false,
+		Why: "Not a recorded completion decision. It only picks the `done` " +
+			"blocker that phasestate.Derive shows on the dashboard and the " +
+			"needs-you queue, and only as the lowest-priority answer: a " +
+			"verify-failed, open decision or landing step outranks it. It writes " +
+			"nothing, unblocks no dependent (depSatisfied is gated) and closes no " +
+			"plan (planStatus is gated); gating the label on the verifier's " +
+			"verdict would only make a phase whose doc already says done read " +
+			"as unfinished.",
 	},
 	{
 		Path:   "internal/planning/revise_seed.go",
@@ -66,6 +116,17 @@ var Consumers = []Consumer{
 			"for revision would let a revision rewrite work that already shipped. " +
 			"Gating this on a verdict would make an ungraded phase editable again, " +
 			"which is the opposite of what the immutability is for.",
+	},
+	{
+		Path:   "internal/api/phase_reopen.go",
+		Symbol: "reopenPhase",
+		Gated:  false,
+		Why: "Not a completion decision. It refuses to REOPEN a phase whose " +
+			"criteria are not all ticked (409 phase-not-done): an open phase needs " +
+			"no ledger row to be worked on. The verdict of the gate is irrelevant " +
+			"here — an unverified but fully ticked phase can still have let a " +
+			"defect through and must be reopenable; gating it on a verifier pass " +
+			"would hide exactly the reopens the baseline report exists to count.",
 	},
 	{
 		Path:   "internal/phasediag/outcome.go",

@@ -34,6 +34,12 @@ const (
 	RuleCacheOrphaned       = "plugin_cache_orphaned"
 	RuleNote                = "plugin_note"
 	RuleDetectorUnavailable = "plugin_detector_unavailable"
+	// RuleModValidateFailed: an enabled plugin is a mod whose last `claude
+	// plugin validate` (the mods table sysscan fills) reported errors.
+	// Advisory only — warn, never error, so it fires no OnNewError webhook and
+	// maps to no per-row plugin status. Evaluated by the Ticker from the DB,
+	// not by Detector.Scan (which only initialises its key).
+	RuleModValidateFailed = "plugin_mod_validate_failed"
 )
 
 // Rules is the full owned set — every pass syncs each one, so a rule with no
@@ -44,6 +50,7 @@ var Rules = []string{
 	RuleCacheOrphaned,
 	RuleNote,
 	RuleDetectorUnavailable,
+	RuleModValidateFailed,
 }
 
 // detectorTarget is the single target used by RuleDetectorUnavailable — the
@@ -226,6 +233,12 @@ func ResolveInstalled(ctx context.Context, r Runner, id, projectPath string) (In
 // resolveFor implements the availability rule: an installed entry counts for
 // this project when it is user-scoped, or scoped to a matching projectPath.
 // Caller-supplied projectPath must already be canonicalised.
+//
+// The FIRST applicable entry wins, by list position — deliberately, with no
+// scope ranking. Claude Code's loader does the same over installed_plugins.json
+// (CLI 2.1.285), so the verdict describes the copy a session actually loads: a
+// stale project-scope record listed after a fresh user-scope one never loads
+// and is not drift. Ranking by scope here would report copies nobody runs.
 //
 // "local" is the CLI's own name for a project-local install (recorded in
 // .claude/settings.local.json rather than settings.json) and carries the same

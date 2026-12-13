@@ -1,4 +1,4 @@
-// The single navigation model (Canvas v3, artboards 2a/2b): ten places in one
+// The single navigation model (Canvas v3, artboards 2a/2b): eleven places in one
 // sidebar, shared by the fleet shell (App.tsx), the project shell
 // (workspace/ProjectWorkspaceLayout.tsx) and both mobile navs. It replaces the
 // two per-shell nav arrays and the Sessions/Projects mode toggle.
@@ -15,11 +15,18 @@
 // and /decisions redirect into it), Knowledge is /p/:slug/knowledge since phase
 // 8, whose System absorbs /routines and whose Settings absorbs /projects.
 // Docs is its own fleet place above System: it documents swarmery itself, not
-// what a project knows, so it left Knowledge's tabs.
+// what a project knows, so it left Knowledge's tabs. Needs you (/needs-you) is
+// the session-blocker queue: approvals, questions, local-only prod deploys,
+// sessions awaiting a typed reply, recent failures (GET /api/needs-you).
+
+import type { MessageDescriptor } from '@lingui/core';
+import { msg } from '@lingui/core/macro';
+import { i18n } from '../i18n';
 
 export type PlaceId =
   | 'today'
   | 'inbox'
+  | 'needs-you'
   | 'sessions'
   | 'plans'
   | 'health'
@@ -33,8 +40,9 @@ export type PlaceSection = 'main' | 'improve' | 'bottom';
 
 export interface Place {
   id: PlaceId;
-  glyph: string;
-  label: string;
+  /** The sidebar label in the active locale (read through i18n on every access,
+   * so a locale switch shows up on the next render). */
+  readonly label: string;
   section: PlaceSection;
   /** Only meaningful inside one project (Plans, Knowledge): under All projects
    * the row renders dimmed and resolves through the last-visited project. */
@@ -54,8 +62,7 @@ export function placeSegment(pathname: string): string {
 
 interface PlaceDef {
   id: PlaceId;
-  glyph: string;
-  label: string;
+  label: MessageDescriptor;
   section: PlaceSection;
   projectOnly: boolean;
   /** Sub-path of the place's landing page ("" = the scope's index). */
@@ -67,25 +74,24 @@ interface PlaceDef {
 }
 
 const DEFS: readonly PlaceDef[] = [
-  { id: 'today', glyph: '◉', label: 'Today', section: 'main', projectOnly: false, path: '', segments: [''] },
+  { id: 'today', label: msg`Today`, section: 'main', projectOnly: false, path: '', segments: [''] },
   // Inbox owns /approvals too: it redirects here, and approvals/manage keeps
   // the rules + history page (phase 3).
-  { id: 'inbox', glyph: '☐', label: 'Inbox', section: 'main', projectOnly: false, path: 'inbox', segments: ['inbox', 'approvals'] },
-  { id: 'sessions', glyph: '❯', label: 'Sessions', section: 'main', projectOnly: false, path: 'sessions', segments: ['sessions'] },
+  { id: 'inbox', label: msg`Inbox`, section: 'main', projectOnly: false, path: 'inbox', segments: ['inbox', 'approvals'] },
+  { id: 'needs-you', label: msg`Needs you`, section: 'main', projectOnly: false, path: 'needs-you', segments: ['needs-you'] },
+  { id: 'sessions', label: msg`Sessions`, section: 'main', projectOnly: false, path: 'sessions', segments: ['sessions'] },
   {
     id: 'plans',
-    glyph: '❐',
-    label: 'Plans',
+    label: msg`Plans`,
     section: 'main',
     projectOnly: true,
     path: 'plans',
     segments: ['planning', 'plans', 'board', 'playbooks'],
   },
-  { id: 'health', glyph: '♡', label: 'Health', section: 'improve', projectOnly: false, path: 'health', segments: ['health', 'analytics', 'retro'] },
+  { id: 'health', label: msg`Health`, section: 'improve', projectOnly: false, path: 'health', segments: ['health', 'analytics', 'retro'] },
   {
     id: 'learning',
-    glyph: '✎',
-    label: 'Learning',
+    label: msg`Learning`,
     section: 'improve',
     projectOnly: false,
     path: 'learning',
@@ -93,8 +99,7 @@ const DEFS: readonly PlaceDef[] = [
   },
   {
     id: 'knowledge',
-    glyph: '❖',
-    label: 'Knowledge',
+    label: msg`Knowledge`,
     section: 'improve',
     projectOnly: true,
     path: 'knowledge',
@@ -105,24 +110,24 @@ const DEFS: readonly PlaceDef[] = [
   },
   // Fleet-wide docs about swarmery itself: /docs and /docs/:slug (glossary deep
   // links) exist only in the fleet shell, so the row ignores the project scope.
-  { id: 'docs', glyph: '§', label: 'Docs', section: 'bottom', projectOnly: false, path: 'docs', fleetOnly: true, segments: ['docs'] },
+  { id: 'docs', label: msg`Docs`, section: 'bottom', projectOnly: false, path: 'docs', fleetOnly: true, segments: ['docs'] },
   {
     id: 'system',
-    glyph: '☷',
-    label: 'System',
+    label: msg`System`,
     section: 'bottom',
     projectOnly: false,
     path: 'system',
     segments: ['system', 'system-hub', 'agents', 'routines'],
   },
-  { id: 'settings', glyph: '⚙', label: 'Settings', section: 'bottom', projectOnly: false, path: 'settings', segments: ['settings', 'projects'] },
+  { id: 'settings', label: msg`Settings`, section: 'bottom', projectOnly: false, path: 'settings', segments: ['settings', 'projects'] },
 ];
 
 function toPlace(def: PlaceDef): Place {
   return {
     id: def.id,
-    glyph: def.glyph,
-    label: def.label,
+    get label() {
+      return i18n._(def.label);
+    },
     section: def.section,
     projectOnly: def.projectOnly,
     href: (slug) => {

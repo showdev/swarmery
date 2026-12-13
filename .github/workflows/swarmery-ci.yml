@@ -1,12 +1,43 @@
 name: swarmery-ci
 
+# push is main-only (2026-10-27): on a feat/** branch the pull_request run
+# already covers the same tree.
 on:
   push:
-    branches: [main, 'feat/**']
-    paths: ['tools/swarmery/**', '.github/workflows/swarmery-ci.yml']
+    branches: [main]
+    paths:
+      - 'tools/swarmery/**'
+      - '.github/workflows/swarmery-ci.yml'
+      # internal/approvals/prodguard_parity_test.go reads these: a change to
+      # either side of the hook/daemon pattern parity must run that test.
+      - 'plugins/core/hooks/lib/prod-deploy-patterns.txt'
+      - 'plugins/core/hooks/prod-deploy-guard.sh'
+      - 'scripts/tests/fixtures/prod-deploy-patterns/**'
+      # internal/approvals/guardpack_parity_test.go and
+      # internal/api/redact_parity_test.go read guard-pack's pattern files and
+      # their TS mirrors: a change to either side must run those tests.
+      - 'plugins/guard-pack/hooks/patterns/**'
+      - 'plugins/guard-pack/hooks/testkit.ts'
   pull_request:
     branches: [main, 'feat/**']
-    paths: ['tools/swarmery/**', '.github/workflows/swarmery-ci.yml']
+    paths:
+      - 'tools/swarmery/**'
+      - '.github/workflows/swarmery-ci.yml'
+      # internal/approvals/prodguard_parity_test.go reads these: a change to
+      # either side of the hook/daemon pattern parity must run that test.
+      - 'plugins/core/hooks/lib/prod-deploy-patterns.txt'
+      - 'plugins/core/hooks/prod-deploy-guard.sh'
+      - 'scripts/tests/fixtures/prod-deploy-patterns/**'
+      # internal/approvals/guardpack_parity_test.go and
+      # internal/api/redact_parity_test.go read guard-pack's pattern files and
+      # their TS mirrors: a change to either side must run those tests.
+      - 'plugins/guard-pack/hooks/patterns/**'
+      - 'plugins/guard-pack/hooks/testkit.ts'
+
+# A new push to a PR branch cancels its now-stale run; main runs always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -19,8 +50,21 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history: the migration-number check needs the merge-base of
+          # the PR and main.
+          fetch-depth: 0
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - name: Migration numbers above main's
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          # Against main even for a PR into feat/**: a stacked branch lands on
+          # main, so main's numbering is the one a new migration must clear.
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          bash scripts/check-migration-numbers.sh --base origin/main
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm
@@ -32,11 +76,26 @@ jobs:
           npm ci
           npm run build
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - name: Test web
+        working-directory: tools/swarmery/web
+        run: npm test
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: tools/swarmery/go.mod
           cache-dependency-path: tools/swarmery/go.sum
           check-latest: true
+
+      - name: gofmt
+        run: |
+          set -euo pipefail
+          # Tracked files only, so nothing vendored under web/node_modules counts.
+          unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
+          if [ -n "$unformatted" ]; then
+            echo "gofmt would reformat these files (run: gofmt -w <file>):"
+            echo "$unformatted"
+            exit 1
+          fi
 
       - name: Vet
         run: go vet ./...
@@ -44,7 +103,7 @@ jobs:
       - name: Test (with coverage floor)
         run: |
           set -euo pipefail
-          go test -coverprofile=coverage.out ./...
+          go test -timeout 30m -coverprofile=coverage.out ./...
           # Coverage-gate scope: the floor measures unit-testable logic only.
           # The CLI entrypoint (cmd/swarmery) and go:embed-only packages
           # (web, internal/docsfs) carry no unit-testable statements — they are

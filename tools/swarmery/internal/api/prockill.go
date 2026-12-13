@@ -2,27 +2,27 @@ package api
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/claudeacct"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/ingest"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/plugindrift"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/procwatch"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/settings"
 )
 
 // killEscalationDelay is how long a graceful SIGTERM is given to work before the
 // process is escalated to SIGKILL. Override with SWARMERY_KILL_ESCALATION (a Go
 // duration, e.g. "8s"); default 5s, and "0" disables escalation entirely.
 func killEscalationDelay() time.Duration {
-	if v := strings.TrimSpace(os.Getenv("SWARMERY_KILL_ESCALATION")); v != "" {
+	if v := strings.TrimSpace(settings.Getenv("SWARMERY_KILL_ESCALATION")); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
 			return d
 		}
@@ -42,6 +42,30 @@ func isSameClaudeProc(info *procwatch.ProcInfo, procStartedAt string) bool {
 		return false
 	}
 	return procStartedAt == "" || info.StartTime == procStartedAt
+}
+
+// killProcInfo resolves process info for the identity re-check immediately
+// before a signal is sent — swappable in tests (pattern: sessionStartProcInfo).
+var killProcInfo = procwatch.OsProvider{}.Info
+
+// killSignal sends the actual signal — swappable in tests so the identity
+// guard can be exercised without signalling a real (or, worse, reused) PID.
+var killSignal = syscall.Kill
+
+// killVerifiedClaude re-verifies that pid is still the exact claude process
+// recorded at procStartedAt (command name + start time, isSameClaudeProc) and
+// only then signals it. Shared by KillSession and the detached-session
+// takeover (session_message.go) so neither path can signal a PID that was
+// recycled to something else since the row was last checked.
+func killVerifiedClaude(pid int, procStartedAt string, sig syscall.Signal) error {
+	info, err := killProcInfo(pid)
+	if err != nil {
+		return fmt.Errorf("process info for pid %d: %w", pid, err)
+	}
+	if !isSameClaudeProc(info, procStartedAt) {
+		return fmt.Errorf("pid %d is not the recorded claude process", pid)
+	}
+	return killSignal(pid, sig)
 }
 
 // escalateKill waits delay, then SIGKILLs pid if it is still the same live
@@ -94,10 +118,24 @@ func (h *Handler) hookSessionStart(w http.ResponseWriter, r *http.Request) {
 			FocusURL string `json:"focusUrl"`
 			BundleID string `json:"bundleId"`
 		} `json:"terminal"`
+		// LaunchAccount is the account the shim's own CLAUDE_CONFIG_DIR names
+		// ("default" when unset) — what this run was LAUNCHED as, stored beside
+		// sessions.account (where its transcript lands). "" from an older shim.
+		LaunchAccount string `json:"launchAccount"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.PID <= 0 || body.SessionID == "" {
-		w.WriteHeader(http.StatusNoContent) // fire-and-forget — never error back
+	if err := decodeJSONLimited(w, r, &body, maxJSONBody); err != nil || body.PID <= 0 || body.SessionID == "" {
+		// Fire-and-forget — never error back, except the 413 an oversized
+		// body already got (no shim sends one).
+		if !isBodyTooLarge(err) {
+			w.WriteHeader(http.StatusNoContent)
+		}
 		return
+	}
+	// launchAccount is an account key from the hook body: one that is not a
+	// usable key is stored as unknown (''), exactly like an older shim's
+	// absent field — never as free text.
+	if !claudeacct.ValidKey(body.LaunchAccount) {
+		body.LaunchAccount = ""
 	}
 
 	info, err := sessionStartProcInfo(body.PID)
@@ -107,27 +145,50 @@ func (h *Handler) hookSessionStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
+	// A resume revives a killed session. 'killed' is terminal for ingest and
+	// procwatch so a dead process's final JSONL flush cannot resurrect it —
+	// but SessionStart is fired only by a process that is starting, so a
+	// verified claude process that is NOT the one we killed (different pid or
+	// start time) is the operator resuming it (`claude --resume`). Without
+	// this the row keeps its "killed" badge for the rest of its life while the
+	// transcript grows. Must run before the UPDATE below overwrites pid.
+	var revivedID int64
+	if err := h.DB.QueryRow(`UPDATE sessions SET status = 'active'
+		WHERE session_uuid = ? AND status = 'killed'
+		  AND (pid IS NULL OR pid <> ? OR COALESCE(proc_started_at, '') <> ?)
+		RETURNING id`,
+		body.SessionID, body.PID, info.StartTime).Scan(&revivedID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		log.Printf("prockill: revive killed session %s on resume: %v", body.SessionID, err)
+	}
 	res, err := h.DB.Exec(`UPDATE sessions SET pid = ?, pid_source = 'hook',
 		proc_started_at = ?, proc_state = 'running', proc_checked_at = ?,
-		term_program = ?, term_focus_url = ?, term_bundle_id = ?, term_tty = ?
+		term_program = ?, term_focus_url = ?, term_bundle_id = ?, term_tty = ?,
+		launch_account = CASE WHEN ? <> '' THEN ? ELSE launch_account END
 		WHERE session_uuid = ?`,
 		body.PID, info.StartTime, now,
 		nullStr(body.Terminal.Program), nullStr(body.Terminal.FocusURL), nullStr(body.Terminal.BundleID), nullStr(info.TTY),
+		body.LaunchAccount, body.LaunchAccount,
 		body.SessionID)
+	if revivedID != 0 {
+		publishSessionUpdated(revivedID)
+	}
 	if err != nil {
 		log.Printf("prockill: bind pid for session %s: %v", body.SessionID, err)
 	} else if n, _ := res.RowsAffected(); n == 0 {
-		// The transcript hasn't been ingested yet, so there is no sessions row
-		// to UPDATE. Park the terminal identity — ingest applies it the moment
-		// it mints the row (session_started path) — so the session does not
-		// lose its terminal to this race. The pid/proc_state columns above are
-		// lost to the same race today; that gap predates this phase and stays
-		// out of scope here.
+		// No sessions row to UPDATE yet. Park everything the UPDATE above
+		// would have written — whichever path mints the row applies it
+		// (ingest.ApplyPendingTerminal: the JSONL tail, or the
+		// PermissionRequest hook's stub when no transcript is ever written),
+		// so neither the terminal nor the pid is lost to this race.
 		ingest.ParkPendingTerminal(body.SessionID, ingest.SessionTerminal{
-			Program:  body.Terminal.Program,
-			FocusURL: body.Terminal.FocusURL,
-			BundleID: body.Terminal.BundleID,
-			TTY:      info.TTY,
+			Program:       body.Terminal.Program,
+			FocusURL:      body.Terminal.FocusURL,
+			BundleID:      body.Terminal.BundleID,
+			TTY:           info.TTY,
+			LaunchAccount: body.LaunchAccount,
+			PID:           body.PID,
+			ProcStartedAt: info.StartTime,
+			ProcCheckedAt: now,
 		})
 	}
 	if ctx := h.driftContext(body.CWD); ctx != "" {
@@ -213,7 +274,11 @@ func (h *Handler) KillSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Force bool `json:"force"`
 	}
-	json.NewDecoder(r.Body).Decode(&req) //nolint:errcheck // empty body → Force=false
+	// An empty or malformed body means Force=false; only an oversized one is
+	// refused (the 413 is already written).
+	if err := decodeJSONLimited(w, r, &req, maxJSONBody); isBodyTooLarge(err) {
+		return
+	}
 
 	idArg := r.PathValue("id")
 	id, err := strconv.ParseInt(idArg, 10, 64)
@@ -249,27 +314,13 @@ func (h *Handler) KillSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Re-verify process identity immediately before signaling.
-	info, err := procwatch.OsProvider{}.Info(int(pid.Int64))
-	if err != nil || info == nil {
-		http.Error(w, `{"error":"process not found"}`, http.StatusConflict)
-		return
-	}
-	if !strings.Contains(strings.ToLower(info.Command), "claude") {
-		http.Error(w, `{"error":"PID does not belong to a claude process"}`, http.StatusConflict)
-		return
-	}
-	if procStartedAt.Valid && procStartedAt.String != "" && info.StartTime != procStartedAt.String {
-		http.Error(w, `{"error":"PID reused — refusing to kill"}`, http.StatusConflict)
-		return
-	}
-
 	sig := syscall.SIGTERM
 	if req.Force {
 		sig = syscall.SIGKILL
 	}
-	if err := syscall.Kill(int(pid.Int64), sig); err != nil {
-		writeErr(w, fmt.Errorf("kill pid %d sig %d: %w", pid.Int64, sig, err))
+	// Re-verify process identity immediately before signaling (killVerifiedClaude).
+	if err := killVerifiedClaude(int(pid.Int64), procStartedAt.String, sig); err != nil {
+		http.Error(w, `{"error":"process not found or no longer the recorded claude process"}`, http.StatusConflict)
 		return
 	}
 	log.Printf("prockill: sent sig %d to pid %d (session %s, force=%v)", sig, pid.Int64, sessionUUID, req.Force)

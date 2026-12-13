@@ -34,8 +34,16 @@
     "commitScopes": { "type": "array", "items": { "type": "string" } },
     "enabledPacks": {
       "type": "array",
-      "items": { "enum": ["uav-pack", "iot-pack", "web-pack", "lsp-pack", "infra-pack"] },
-      "description": "domain packs this project enables (mirrors .claude/settings.json enabledPlugins)"
+      "items": {
+        "enum": [
+          "uav-pack", "iot-pack", "web-pack", "lsp-pack", "infra-pack",
+          "claude-eng-pack", "graft-pack", "graphify-pack", "architecture-pack",
+          "jira-pack", "accounts-pack", "design-pack", "review-pack",
+          "swarmery-link",
+          "guard-pack"
+        ]
+      },
+      "description": "packs and mods this project enables, every plugin in plugins/ except core (mirrors .claude/settings.json enabledPlugins; scripts/tests/init-packs.test.sh keeps it in step with plugins/, scripts/init.sh and internal/onboard KnownPacks)"
     },
     "jira": {
       "type": "object",
@@ -66,6 +74,98 @@
         }
       },
       "required": ["baseUrl", "projectKey", "qaStatus", "repro"]
+    },
+    "vcs": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "How the swarmery daemon lands a finished plan phase (push its branch, optionally open a change request). Every key is optional; precedence is .claude/settings.local.json → swarmery.vcs, then this block, then auto-detection from the git remote. allowPushToBase is normally set in .claude/settings.local.json → swarmery.vcs (a per-machine override), not committed here.",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": ["auto", "github", "gitlab"],
+          "default": "auto",
+          "description": "Hosting provider of the remote. auto detects it from the remote URL."
+        },
+        "baseBranch": {
+          "type": "string",
+          "description": "Branch a phase change request targets, e.g. main. Default: the remote's HEAD branch."
+        },
+        "forkRemote": {
+          "type": "string",
+          "description": "Remote name of a personal fork when the project uses a fork workflow. Landing refuses with fork-workflow-unsupported while this is set."
+        },
+        "allowPushToBase": {
+          "type": "boolean",
+          "default": false,
+          "description": "Permit landing a phase whose branch IS the base branch. Normally set in .claude/settings.local.json → swarmery.vcs."
+        }
+      }
+    },
+    "prReview": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Pull-request review contract consumed by review-pack. Required for /pr-review. This fragment is mirrored in plugins/review-pack/requirements.json, which the dashboard renders the config form from; scripts/check-plugin-requirements.sh fails CI when the two drift, so change both in one commit.",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "GitHub org or user that owns the repos, e.g. <org>"
+        },
+        "worktreeRoot": {
+          "type": "string",
+          "description": "Directory for throwaway review worktrees. Default: pr-review/ under AGENT_WORKSPACE_ROOT, else TMPDIR."
+        },
+        "knowledge": {
+          "type": "string",
+          "description": "Optional path (relative to the project root) of a markdown file with project-specific verification heuristics and known CI flake signatures; /pr-review reads it in full."
+        },
+        "repos": {
+          "type": "object",
+          "description": "One entry per reviewable repo, keyed by the GitHub repo name.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "Absolute path of the local main checkout (never modified; worktrees are cut from it)."
+              },
+              "setup": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Commands run inside a fresh worktree before anything else (submodules, dependency install)."
+              },
+              "gates": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Commands that must all pass before a fix is pushed or a reply is posted."
+              },
+              "reviewSkills": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Skills to load before reviewing a diff in this repo."
+              },
+              "notes": {
+                "type": "string",
+                "description": "Free-text quirks a reviewer must know for this repo."
+              }
+            },
+            "required": [
+              "path",
+              "gates"
+            ]
+          }
+        }
+      },
+      "required": [
+        "owner",
+        "repos"
+      ]
     },
     "design": {
       "type": "object",
@@ -212,6 +312,102 @@
         }
       }
     },
+    "quality": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Proportional quality level, read by the swarmery daemon: how strictly its gates check a phase's work. `off` — no extra checks (a project with no `quality` block behaves exactly as `off`); `standard` and `strict` — the gate set of that level for every phase; `auto` — `strict` for a phase whose prior forecast size band is L or XL, `standard` otherwise. An explicit `standard` or `strict` is a floor: a phase doc's `**Quality:**` header row may raise one phase above it, never lower it, except the operator's own `off — operator`. The daemon env key SWARMERY_QUALITY_GATES=off forces every phase to `off`. This fragment is mirrored in plugins/core/requirements.json, which the dashboard renders the config form from; scripts/check-plugin-requirements.sh fails CI when the two drift, so change both in one commit.",
+      "properties": {
+        "level": {
+          "type": "string",
+          "enum": [
+            "off",
+            "standard",
+            "strict",
+            "auto"
+          ],
+          "default": "off",
+          "description": "The project's quality level: off | standard | strict | auto. Newly onboarded projects start at `auto`; absent means `off`."
+        }
+      }
+    },
+    "tdd": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Deterministic test-first check, read by the swarmery daemon. A phase doc carrying `**TDD:** on` is checked against its own git history after its run settles: the run's first commit must consist only of files these suites match, every touched suite must FAIL at that commit and PASS at the branch tip, and those test files must not change in between (the doc releases exceptions with `**TDD allow:**`). Optional — a project that declares no suites is never checked, and its phases behave exactly as they did before the check existed. This fragment is mirrored in plugins/core/requirements.json, which the dashboard renders the config form from; scripts/check-plugin-requirements.sh fails CI when the two drift, so change both in one commit.",
+      "properties": {
+        "suites": {
+          "type": "array",
+          "description": "The project's test suites, in the order the check runs them. Only the suites the first commit actually touched are run, so a repo with a Go suite and a web suite pays for one when the commit held only web tests.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Short identifier shown on the phase when this suite's run decides the verdict, e.g. `go` or `web`."
+              },
+              "globs": {
+                "type": "array",
+                "description": "Repo-relative globs naming this suite's TEST files, in the same dialect a phase guard's protected_paths uses (`**/*_test.go`, `web/src/**/*.test.tsx`). They define both what counts as a test in the first commit and which suites that commit touched, so they must match test files and nothing else.",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1
+              },
+              "command": {
+                "type": "string",
+                "description": "Argv run to execute the suite, split on whitespace with quotes honoured — NOT a shell line. A project that wants a shell asks for one by name, e.g. `sh -c \"npm test -- --run\"`. It must exit non-zero when the suite fails. Two placeholders target the run at the tests the phase wrote: `{files}` — the first commit's test files of this suite, relative to `cwd` — and `{dirs}` — their directories as `./dir` (e.g. `go test -count=1 {dirs}`, `npm test -- {files}`). Prefer them: a command that runs the whole repository fails `red` and `green` on any test that is broken for a reason of its own. Exit 126/127 (not executable / not found) means the suite never ran and is reported as an error, not as a result."
+              },
+              "setup": {
+                "type": "string",
+                "description": "Optional argv run in the same temporary checkout before `command`, e.g. `npm ci --prefer-offline --no-audit --no-fund` — a fresh checkout has no installed dependencies. Same argv rules as `command`, same `cwd`. A setup that exits non-zero is reported as a check that could not run, never as a failing suite."
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Repo-relative directory the command runs in; omit for the repository root. Joined onto a temporary worktree, never onto the project's own checkout."
+              },
+              "timeoutSeconds": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Wall-clock limit for one run of this suite (and, separately, of its setup). The effective bound is the smaller of this and the daemon's `cmd.timeout`; a suite that times out at the tip counts as failing, one that times out at the first commit as a check that could not run."
+              },
+              "hollow": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Optional per-suite override of the anti-gaming `hollow` check, which runs only at quality standard or strict. Each field replaces its default when set (an empty list switches that sub-rule off); unset fields keep the defaults keyed by the suite's glob extension (`_test.go`, `.test.ts(x)` / `.spec.ts(x)`, `test_*.py` / `*_test.py`). A finding names the file, the line and the pattern; release a file the check flags with `**TDD allow:**`.",
+                "properties": {
+                  "assert": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Regular expressions (Go RE2 syntax), any one of which marks an added line as an assertion. A red-commit test file that adds a test function but no matching line fails no-assert. Default for Go: `\\bt\\.(Error|Errorf|Fatal|Fatalf|Fail|FailNow)\\b|\\b(assert|require)\\.`."
+                  },
+                  "skip": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Regular expressions marking an added line as a skip or focus marker (`t.Skip(`, `it.skip`, `it.only`, `@pytest.mark.skip`). In the run's first commit it is a history failure; added later, a fixable one."
+                  },
+                  "configGlobs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Globs naming the runner's config files (`go.mod`, `vitest.config.*`, `package.json`, `pytest.ini`, …). A glob without `/` matches the base name anywhere in the tree. A matching file changed after the run's first commit, and not released by `**TDD allow:**`, fails runner-config."
+                  },
+                  "testFunc": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Regular expressions (Go RE2 syntax) marking a line that declares one test, read by the `churn` check (quality standard or strict) to notice a test removed from a file that existed before the run. The first non-empty capture group is the test's name. Default for Go: `^func (Test\\w*)\\(` and `\\bt\\.Run\\(\\s*\"([^\"]*)\"`; TS/JS: `it(` / `test(` / `describe(` with a quoted name; Python: `\\bdef (test_\\w*)`. An empty list switches the deleted-test rule off for the suite. The `hollow` check does not read this key."
+                  }
+                }
+              }
+            },
+            "required": [
+              "name",
+              "globs",
+              "command"
+            ]
+          }
+        }
+      }
+    },
     "graft": {
       "type": "object",
       "additionalProperties": false,
@@ -237,6 +433,18 @@
           "minimum": 1,
           "default": 8,
           "description": "Most dependents the blast-radius note lists before it truncates to a `+N more` line. A hook is a nudge, not a report — a long list is scrolled past."
+        }
+      }
+    },
+    "approvals": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Remote-approval policy read by the swarmery daemon. Optional.",
+      "properties": {
+        "prodDeployPatterns": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]*(\\(.+\\))?$" },
+          "description": "Extra approval-rule globs, e.g. `Bash(<deploy-cli> ship*)`, that mark a tool call in this project as a production deploy. They are ADDED to the daemon's built-in defaults, which cannot be turned off. The tool part matches exactly; the argument glob matches case-insensitively and `*` matches any run of characters. A matching call is never auto-approved, cannot be approved from the dashboard or a phone, and is confirmed only in the session's own terminal. The file is re-read when it changes; an invalid entry is skipped and logged."
         }
       }
     }

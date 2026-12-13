@@ -9,14 +9,74 @@ Two things ship from this repository on separate clocks:
   tag. The version headings below are its releases.
 - **Marketplace plugins** each carry their own semver in
   `plugins/<name>/.claude-plugin/plugin.json` and reach consumers through
-  `/plugin update`, not through these tags. Current: `core` 3.9.3,
-  `infra-pack` 1.4.0, `architecture-pack` 1.5.0, `iot-pack` 1.2.1,
-  `uav-pack` 1.3.0, `web-pack` 1.3.0, `claude-eng-pack` 1.1.1,
-  `graphify-pack` 1.1.1, `lsp-pack` 1.0.0, `jira-pack` 0.6.2,
-  `design-pack` 0.4.1, `accounts-pack` 0.3.4, `graft-pack` 0.1.0. The
+  `/plugin update`, not through these tags. Current: `core` 3.12.0,
+  `infra-pack` 1.5.0, `architecture-pack` 1.6.0, `iot-pack` 1.3.0,
+  `uav-pack` 1.4.0, `web-pack` 1.4.0, `claude-eng-pack` 1.1.1,
+  `graphify-pack` 1.1.1, `lsp-pack` 1.0.0, `jira-pack` 0.7.0,
+  `design-pack` 0.5.0, `accounts-pack` 0.3.4, `graft-pack` 0.1.0. The
   marketplace's `metadata.version` tracks `core`.
 
 ## [Unreleased]
+
+### Added
+
+- **Reviewers are briefed blind (core 3.32.0).** `run-plan` gains rule 14: a
+  round-1 reviewer, or a repeat the operator asks for, gets the phase doc
+  without its `## Completion Report`, the executor's posterior forecast and
+  earlier `## Review` rounds — never the executor's final message or the
+  orchestrator's own opinion — and the task is worded neutrally. Ticks stay as
+  claims to check; rule 9's Look-first lines and the round-2 brief are the
+  named exceptions. `plan-format.md` documents what the reviewer is shown, and
+  `code-reviewer`'s headless input describes the blind doc and its
+  `INPUT NOTE`.
+
+- **`/inbox-tidy` clears the Inbox from evidence (core 3.31.0).** A new core
+  command reads the Inbox's sources (lesson candidates, retirements, advisor
+  findings, plan reviews, classifier questions), decides each one from what the
+  daemon and the repos record, and writes the decisions through `swarmery api`.
+  It never confirms a low-confidence lesson, never touches approvals,
+  agent-change proposals or alerts, and leaves a classifier question unanswered
+  when the session's own record does not settle it. `--dry-run` prints the
+  decision table without writing.
+
+- **Fable 5.2 is the current fable.** The planner's and the phase-run picker's
+  `fable` now resolve to `claude-fable-5-2`, the dashboard labels say 5.2, and
+  `claude-fable-5-2` renders as `fable` (5.1 keeps rendering for history).
+  core 3.28.2: `model-tier.sh` takes the bare `fable` alias as generation 52, so
+  a session pinned to `fable` that lands on 5.1 reads as a fallback.
+
+- **The learning loop says what it does not know (harness2 learning upgrades).**
+  Every lesson's measured effect now carries a verdict (`helped`, `hurt`,
+  `no_effect`, `confounded`, `insufficient`) with the confounders that muddied
+  it, a retirement is only proposed on `no_effect` or `hurt`, and injection
+  ranks unmeasured lessons by freshness instead of a score (#704). Lesson
+  generation returns at most one lesson with a confidence and its reason, or a
+  stated reason for none; a `low` one needs a second click (#705). Improve
+  proposals pick the cheapest form on a skill → script → subagent → hook →
+  always-on ladder, may answer KEEP_BASE, and label each hunk procedure or
+  knowledge; the parser fails a proposal that skips any of it (#706). An
+  approved proposal can be probed with its agent's promptfoo suite against the
+  base, with a blind judge only on ties and a USD cap (#709), and optionally on
+  the frozen bench through a plugin copy (#718). Two lint rules,
+  `skill_missing_helper` and `always_on_budget`, join the config linter (#707).
+  All of it is advisory: nothing activates a lesson or applies a proposal
+  without the operator.
+
+- **Criterion classes in plan docs (`core` 3.12.0).** A phase criterion that
+  closes a push / PR / merge is prefixed `[LAND]`; one only a human can perform
+  is `[MANUAL]`. The daemon settles a run against the executable criteria only
+  (a run with just `[LAND]` left ends `done` and the phase is ready to land),
+  refuses to start a phase whose open criteria are all `[MANUAL]`
+  (409 `manual-only`) or whose `Earliest:` date is ahead (409 `not-yet-earliest`),
+  lists manual-only phases in Needs you, ticks `[LAND]` when the branch lands
+  through the Review tab, and offers a "looks like a landing/manual criterion"
+  hint with a one-click marker in the Plans Criteria tab. `**Verify:**` and
+  `**Review:**` header rows are now part of the planner contract (L/XL default
+  to `normal` / `on`). Phase-run baseline report (`swarmery phase-report`,
+  `GET /api/phaseruns/report`, Health → Phase runs) and the phase reopen ledger
+  (`POST /api/epics/{taskId}/phases/{phaseId}/reopen`) landed in #518; the
+  verifier spawns with a non-asking permission mode (#519); the phase-run router
+  can run active for tier M via `swarmery install --route-phaserun active` (#520).
 
 ### Security
 
@@ -31,6 +91,53 @@ Two things ship from this repository on separate clocks:
   Known edges, `/account`).
 
 ### Added
+
+- **Production deploys ask first, even when allowlisted or in bypass mode (core 3.11.0,
+  #480, #483, #485).** A new `PreToolUse(Bash)` hook, `prod-deploy-guard.sh`, answers
+  `permissionDecision: "ask"` for any command that matches a production-deploy pattern,
+  so Claude Code shows its own confirmation dialog in the terminal regardless of allow
+  rules, auto mode or `bypassPermissions`. In a headless `-p` run nobody can answer, so
+  the call is denied, which is the intended result — **this includes daemon plan and
+  phase runs, dispatched cards and scheduled `-p` jobs**: a deploy step they used to run
+  unattended now fails, and there is no switch to turn the guard off (project patterns
+  only add). Run such deploys from an interactive session. Patterns come from
+  `hooks/lib/prod-deploy-patterns.txt` plus the project's
+  `approvals.prodDeployPatterns` in `.claude/project.json`, in the daemon's
+  `Tool(argGlob)` grammar. A Go parity test keeps that list identical to the daemon's
+  `DefaultProdDeployPatterns`, and both matchers run the same
+  `scripts/tests/fixtures/prod-deploy-patterns/cases.tsv`. Every failure path asks
+  rather than allows: a missing defaults file asks on every Bash call, a malformed
+  `project.json` falls back to the defaults, and without `jq` the hook matches against
+  the raw payload. The hook never emits `allow`. The mode table comes from
+  `scripts/tests/prod-deploy-ask-probe.sh` (claude 2.1.291, headless legs measured,
+  interactive legs pending). Burn-in follows `docs/GATE-HARDENING.md`: rule `ask` is
+  enforced from this release, and rule `deny-fallback` stays in `warn`. Decisions are
+  logged to `prod-deploy-guard.jsonl`, which `scripts/guard-hits.sh --log` reads.
+
+- **The task modal's agent picker groups agents by role (core 3.10.0, design-pack 0.5.0,
+  infra-pack 1.5.0, iot-pack 1.3.0, jira-pack 0.7.0, uav-pack 1.4.0, web-pack 1.4.0).**
+  Every pack with agents now ships `agents/roles.json` (`{"<agent>": "<role>"}`, role ∈
+  `orchestrate | implement | review | research | ops | domain`); agent frontmatter is
+  unchanged. A project can add its own `.claude/agents/roles.json`. The daemon's
+  `GET /api/agents/hub` reads the file next to each agent (`role`, `domain` when missing)
+  and reports `enabledInProject` against the project's effective `enabledPlugins`. The
+  picker's first option is now `Без агента — лише стейджі playbook`, agents sit in one
+  `<optgroup>` per role, packs disabled in the project are hidden, a project override
+  gets a badge, the `· global` suffix is gone, and a search box appears past 12 agents.
+  `scripts/tests/agent-roles.test.sh` fails CI when an agent has no role or a role names
+  a missing agent.
+
+- **Explainer pages from a document: `/visualize` and the `visual-explainer` skill (architecture-pack 1.6.0).**
+  The skill turns a markdown file, several files or an explanation from the conversation into
+  one self-contained HTML page: a plain-language thesis, one diagram, chart or table per
+  chapter, glossary tooltips, and a side drawer for the technical depth. Pages start from
+  `templates/explainer-shell.html` — overridable per project at
+  `.claude/templates/explainer-shell.html` — which owns navigation, theming, the drawer,
+  tooltips, tabs, a step-through player, scenario switches and filters, and never parses a
+  string as HTML. `scripts/check.mjs` (static) and `scripts/probe.js` (inside the page) measure
+  the result at 1440 and 400 px in light and dark; `scripts/serve.mjs` serves just that one page
+  on 127.0.0.1 and stops by itself. System fonts by default, so the file works offline. Covered
+  by `scripts/tests/visual-explainer.test.sh`, which runs `probe.js` in headless Chrome.
 
 - **Plain-language plan summary (core 3.9.2).** `session-closeout` now also
   writes `plan/SUMMARY.md`: the overview the dashboard shows at the top of a
@@ -51,6 +158,58 @@ Two things ship from this repository on separate clocks:
 
 ### Fixed
 
+- **Plan runs no longer end blocked over `[LAND]` / `[MANUAL]` criteria.** A
+  whole-plan run now counts only the criteria it can close, as a phase run
+  does. When every other criterion is ticked it settles `done`, even over a
+  `PLAN BLOCKED … needs push` ending, and records an `awaiting-operator` run
+  event with the open counts. A `kind: stop` block or a safeguard refusal still
+  settles `blocked`. Continuations list only the criteria the run can close.
+  An open, unmarked criterion worded as a landing step ("PR merged into main")
+  is marked `[LAND]` with an `(auto: land)` decision, as phase runs already do.
+  Both plan prompts now say these criteria are not the controller's.
+
+- **Stepping down from fable to opus is no longer blocked (core 3.14.1).**
+  `lib/model-tier.sh` ranked fable and mythos level with opus and then compared
+  generation numbers across families, so `claude-fable-5-1` → `claude-opus-5-5`
+  read as an upgrade (51 < 55) and `pre-model-switch.sh` refused it with "no
+  recorded validation" in every session that started on fable. fable and mythos
+  now rank above opus in both the hooks and `internal/modelid.FamilyTier`, and
+  generations compare only within one family, as `modelid.IsFallback` already
+  did. A move from opus up to fable is now gated like any other upgrade, and the
+  dashboard's "fell back" chip now lights for a session that went fable → opus.
+
+- **The SessionStart hooks find the active task card again (core 3.9.7).**
+  `session-start.sh`, `task-session-log.sh` and `session-context-bridge.sh`
+  selected the active task by grepping its README for the substring `Status:`,
+  but the card `agent-work.sh init` writes said `- **Статус**: active` and the
+  daemon's said `- **Status**: active` — neither contains that substring (the
+  colon follows the closing `**`), so the in-flight banner stayed empty, the
+  explicit task↔session link was never written and the bridge could carry a
+  finished task's NEXT.md into a cold session. The canonical status line is now
+  `- **Status**: <value>`: `agent-work.sh init` and the README card template
+  write it, and the daemon's lifecycle inserts it on a card that has none.
+  Every reader accepts it alongside the legacy `**Статус**` label and the
+  hand-written `Status:` / `**Status:**` forms: the three hooks,
+  `agent-work.sh pause|resume|complete|restore|list|index|metrics` (which edit
+  a legacy card in place and keep its label) and the daemon's card parser.
+  Guarded by `scripts/tests/task-card-status.test.sh`, which drives the real
+  `init` against the real hooks.
+- **Linux `make install` restarted the service on the old binary.** The
+  Makefile installed the rebuilt daemon into `~/.local/bin/swarmery`, while the
+  `systemd --user` unit that `swarmery install` writes and the hook entries that
+  `swarmery hooks install` writes both run `~/.swarmery/bin/swarmery` — so the
+  restart brought the previous build back up and every hook kept using it.
+  `make install` now installs into `~/.swarmery/bin` on both platforms, with the
+  same copy-then-rename as macOS, restarts the unit whenever the user manager
+  has it loaded, and prints the build the service came back up on. The
+  control-plane README now says that a release install (`scripts/install.sh`
+  only replaces `~/.local/bin/swarmery`) needs a `swarmery install` afterwards
+  so the service and hooks pick up the new binary — the installer prints that
+  reminder when it finds a service definition — and its Rollback section no
+  longer claims an older binary refuses a newer database: migrations are
+  forward-only and an older binary opens the newer schema without complaint,
+  so an incompatibility shows up as runtime SQL errors and the clean rollback
+  is restoring the pre-upgrade snapshot.
 - **Micro-plans go into the onboarded workspace (#386).** A dispatched card's
   micro-plan used to go into a duplicate tree. It now goes into the project's own
   workspace namespace: the most recently scanned mapping, the same one its repo
@@ -72,6 +231,11 @@ Two things ship from this repository on separate clocks:
 
 ### Changed
 
+- **planner switches from reading to writing before its turn ceiling (core
+  3.10.1).** A new "Turn budget" section caps code reading at ~60% of
+  `maxTurns`, has the agent write `plan/README.md` first and then one phase doc
+  per turn, and records still-unknown facts as open questions. Before this, a
+  wide brief could spend all 40 turns on research and leave no file on disk.
 - **Agent effort from a measured sweep (core 3.9.0).** An Opus 5.5 effort sweep
   over the eval suites (low / medium / high) set: tech-lead, planner,
   code-reviewer and security-auditor to `medium` (same pass rate as `high`,

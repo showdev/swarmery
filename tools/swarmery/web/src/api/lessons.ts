@@ -3,9 +3,37 @@
 // active ONLY through acceptLesson — the operator's action. MOCK mode serves a
 // fixture queue so the page renders offline.
 
+import { t } from '@lingui/core/macro';
 import { MOCK } from '../api';
+import { apiFetch } from '../lib/dashboardSession';
 
 export type LessonStatus = 'candidate' | 'active' | 'retired' | 'dismissed' | 'merged';
+
+/** The generator's own grade of a lesson (surprise_lessons.confidence, 0134).
+ *  Accepting a `low` one needs the operator's explicit confirm. */
+export type LessonConfidence = 'high' | 'medium' | 'low';
+
+/** Who proposed the lesson: a run far from its forecast, or a review finding
+ *  that repeated across phases (verify-not-trust phase 8). */
+export type LessonSource = 'surprise' | 'review';
+
+/** One review finding a lesson cites as evidence `finding:<id>` (review_findings). */
+export interface LessonFinding {
+  id: number;
+  taskId: number;
+  projectSlug: string;
+  planId: string;
+  phaseId: number;
+  /** 0 when the finding's doc resolved to no phase. */
+  phaseSeq: number;
+  phaseName: string;
+  round: string;
+  /** The review block's own id, e.g. R1-2. */
+  findingId: string;
+  type: string;
+  file: string;
+  line: number;
+}
 
 export interface LessonMatch {
   kind: 'retro' | 'surprise';
@@ -47,6 +75,54 @@ export interface Lesson {
   matches: LessonMatch[];
   /** Stored verification row (phase 16); null until the first verification pass. */
   effectiveness?: LessonEffectiveness | null;
+  source: LessonSource;
+  /** A review lesson's group: the finding type and the area its files lie in; '' otherwise. */
+  reviewType: string;
+  reviewArea: string;
+  /** The `finding:<id>` evidence resolved for links; findings whose rows are gone are omitted. */
+  findings: LessonFinding[];
+  /** Ungraded rows (before 0134) read `medium`. */
+  confidence: LessonConfidence;
+  /** The generator's one-sentence why; '' when ungraded. */
+  confidenceReason: string;
+}
+
+/** One rejected (or dropped) lesson of a generation. */
+export interface GenerationRejection {
+  title: string;
+  reason: string;
+}
+
+/** One lesson_generations row: an eligible run and what its generation produced. */
+export interface LessonGeneration {
+  sourcePhaseRun: string;
+  phaseId: number;
+  phaseName: string;
+  planId: string;
+  state: 'running' | 'done' | 'failed';
+  inserted: number;
+  linked: number;
+  rejected: GenerationRejection[];
+  error: string;
+  /** The model's "nothing transferable here" answer; '' when it returned a lesson. */
+  noEntryReason: string;
+  model: string;
+  createdAt: string;
+  finishedAt: string | null;
+}
+
+/** How much of a lesson's measured drop it can be credited with (Go
+ *  lessons.EffectVerdict). Precedence: insufficient > confounded > helped /
+ *  hurt / no_effect. Only helped and hurt rank a lesson at injection. */
+export type EffectVerdict = 'helped' | 'hurt' | 'no_effect' | 'confounded' | 'insufficient';
+
+/** A change inside the measured window that could own the drop (Go lessons.Confounder). */
+export interface LessonConfounder {
+  kind: 'lesson' | 'proposal' | 'model_switch';
+  /** L-<n> for a lesson, the proposal id, or "<before>→<after>" for a model switch. */
+  id: string;
+  at: string;
+  detail: string;
 }
 
 /** lesson_effectiveness: median area surprise before vs after activation.
@@ -65,6 +141,10 @@ export interface LessonEffectiveness {
   relied: number;
   reliedRate: number | null;
   computedAt: string;
+  /** Absent on a daemon older than the verdict migration; read it as insufficient. */
+  verdict?: EffectVerdict;
+  /** Sorted by at, then kind; [] for none. */
+  confounders?: LessonConfounder[];
 }
 
 export type RetireReason = 'ineffective' | 'stale' | 'unused_60d' | 'superseded';
@@ -110,7 +190,7 @@ const MOCK_PROPOSALS: RetirementProposal[] = [
 export async function fetchRetirements(): Promise<RetirementProposal[]> {
   if (MOCK) return MOCK_PROPOSALS.filter((p) => p.state === 'proposed');
   const body = await jsonOrThrow<{ proposals: RetirementProposal[] }>(
-    await fetch('/api/lessons/retirements'),
+    await apiFetch('/api/lessons/retirements'),
     'GET /api/lessons/retirements',
   );
   return body.proposals;
@@ -119,12 +199,12 @@ export async function fetchRetirements(): Promise<RetirementProposal[]> {
 async function decideRetirement(id: number, action: 'confirm' | 'keep'): Promise<RetirementProposal> {
   if (MOCK) {
     const cur = MOCK_PROPOSALS.find((p) => p.id === id);
-    if (cur === undefined) throw new Error(`no such proposal ${String(id)}`);
+    if (cur === undefined) throw new Error(t`no such proposal ${id}`);
     cur.state = action === 'confirm' ? 'confirmed' : 'kept';
     return cur;
   }
   const path = `/api/lessons/retirements/${String(id)}/${action}`;
-  return jsonOrThrow<RetirementProposal>(await fetch(path, { method: 'POST' }), `POST ${path}`);
+  return jsonOrThrow<RetirementProposal>(await apiFetch(path, { method: 'POST' }), `POST ${path}`);
 }
 
 /** Confirm a proposal: the lesson is retired with the proposal's reason. */
@@ -149,6 +229,69 @@ export interface MergeTarget {
 }
 
 const MOCK_LESSONS: Lesson[] = [
+  {
+    id: 4,
+    phaseId: 906,
+    phaseName: 'Phase 6 — GitLab provider',
+    planId: '2026-10-09-phase-landing-repo-provider',
+    sourcePhaseRun: 'review:quality:tools/swarmery/internal/api',
+    title: 'Single-flight cold reads in internal/api',
+    normTitle: 'single flight cold reads in internal api',
+    guidance: 'In internal/api, put every cold cache read behind a single-flight before it reaches a probe.',
+    areaGlobs: ['tools/swarmery/internal/api/**'],
+    evidence: ['finding:18', 'finding:22'],
+    cause: 'Reviewers raised quality findings in tools/swarmery/internal/api in 2 phases.',
+    sourceParagraph: '',
+    surpriseIndex: null,
+    status: 'candidate',
+    linkedNormTitle: '',
+    mergedIntoId: null,
+    recurrences: 2,
+    recurrenceRuns: [],
+    model: 'claude-sonnet-5',
+    createdAt: '2026-10-23T10:00:00Z',
+    updatedAt: '2026-10-23T10:00:00Z',
+    activatedAt: null,
+    retiredAt: null,
+    retireReason: null,
+    promotedBranch: '',
+    matches: [],
+    source: 'review',
+    reviewType: 'quality',
+    reviewArea: 'tools/swarmery/internal/api',
+    confidence: 'medium',
+    confidenceReason: 'Two independent phases raised the same finding.',
+    findings: [
+      {
+        id: 18,
+        taskId: 900,
+        projectSlug: 'swarmery',
+        planId: '2026-10-09-phase-landing-repo-provider',
+        phaseId: 905,
+        phaseSeq: 5,
+        phaseName: 'Phase 5 — Plans review UI',
+        round: '1',
+        findingId: 'R1-3',
+        type: 'quality',
+        file: 'tools/swarmery/internal/api/vcs.go',
+        line: 0,
+      },
+      {
+        id: 22,
+        taskId: 900,
+        projectSlug: 'swarmery',
+        planId: '2026-10-09-phase-landing-repo-provider',
+        phaseId: 906,
+        phaseSeq: 6,
+        phaseName: 'Phase 6 — GitLab provider',
+        round: '1',
+        findingId: 'R1-2',
+        type: 'quality',
+        file: 'tools/swarmery/internal/api/tasks_diff.go',
+        line: 0,
+      },
+    ],
+  },
   {
     id: 3,
     phaseId: 41,
@@ -177,6 +320,12 @@ const MOCK_LESSONS: Lesson[] = [
     retiredAt: null,
     retireReason: null,
     promotedBranch: '',
+    source: 'surprise',
+    reviewType: '',
+    reviewArea: '',
+    confidence: 'low',
+    confidenceReason: 'It rests on a single run.',
+    findings: [],
     matches: [
       {
         kind: 'retro',
@@ -218,6 +367,30 @@ const MOCK_LESSONS: Lesson[] = [
     retireReason: null,
     promotedBranch: '',
     matches: [],
+    source: 'surprise',
+    reviewType: '',
+    reviewArea: '',
+    confidence: 'high',
+    confidenceReason: 'Two runs hit the same unindexed column.',
+    findings: [],
+  },
+];
+
+const MOCK_GENERATIONS: LessonGeneration[] = [
+  {
+    sourcePhaseRun: '6f1c9a2e-0000-4000-8000-000000000005',
+    phaseId: 44,
+    phaseName: 'Phase 3 — flaky runner',
+    planId: '2026-09-25-ci',
+    state: 'done',
+    inserted: 0,
+    linked: 0,
+    rejected: [],
+    error: '',
+    noEntryReason: 'The miss was a one-off network outage; nothing in the code would have predicted it.',
+    model: 'claude-sonnet-5',
+    createdAt: '2026-09-25T10:00:00Z',
+    finishedAt: '2026-09-25T10:01:00Z',
   },
 ];
 
@@ -235,12 +408,18 @@ async function jsonOrThrow<T>(res: Response, what: string): Promise<T> {
   return (await res.json()) as T;
 }
 
-/** GET /api/lessons — the queue, optionally filtered by status. */
-export async function fetchLessons(status?: LessonStatus): Promise<Lesson[]> {
+/** GET /api/lessons — the queue, optionally filtered by status, by the repo-relative
+ * area a lesson's globs must overlap, and by the project it was learned in (the mock
+ * has no matcher and no projects). */
+export async function fetchLessons(status?: LessonStatus, area?: string, project?: string): Promise<Lesson[]> {
   if (MOCK) return MOCK_LESSONS.filter((l) => status === undefined || l.status === status);
-  const q = status === undefined ? '' : `?status=${encodeURIComponent(status)}`;
+  const params = new URLSearchParams();
+  if (status !== undefined) params.set('status', status);
+  if (area !== undefined) params.set('area', area);
+  if (project !== undefined) params.set('project', project);
+  const q = params.size === 0 ? '' : `?${params.toString()}`;
   const body = await jsonOrThrow<{ lessons: Lesson[] }>(
-    await fetch(`/api/lessons${q}`),
+    await apiFetch(`/api/lessons${q}`),
     'GET /api/lessons',
   );
   return body.lessons;
@@ -248,7 +427,7 @@ export async function fetchLessons(status?: LessonStatus): Promise<Lesson[]> {
 
 function mockUpdate(id: number, patch: Partial<Lesson>): Lesson {
   const cur = MOCK_LESSONS.find((l) => l.id === id);
-  if (cur === undefined) throw new Error(`no such lesson ${String(id)}`);
+  if (cur === undefined) throw new Error(t`no such lesson ${id}`);
   const next = { ...cur, ...patch };
   MOCK_LESSONS.splice(MOCK_LESSONS.indexOf(cur), 1, next);
   return next;
@@ -256,7 +435,7 @@ function mockUpdate(id: number, patch: Partial<Lesson>): Lesson {
 
 async function send(method: string, path: string, body?: unknown): Promise<Lesson> {
   return jsonOrThrow<Lesson>(
-    await fetch(path, {
+    await apiFetch(path, {
       method,
       headers: { 'Content-Type': 'application/json' },
       body: body === undefined ? null : JSON.stringify(body),
@@ -265,10 +444,24 @@ async function send(method: string, path: string, body?: unknown): Promise<Lesso
   );
 }
 
-/** POST /api/lessons/{id}/accept — candidate → active (the only path to active). */
-export async function acceptLesson(id: number): Promise<Lesson> {
+/** POST /api/lessons/{id}/accept — candidate → active (the only path to active).
+ *  A `low` candidate needs `confirm` (the review queue's second click); without
+ *  it the daemon answers 409 and nothing changes. */
+export async function acceptLesson(id: number, confirm = false): Promise<Lesson> {
   if (MOCK) return mockUpdate(id, { status: 'active', activatedAt: new Date().toISOString() });
-  return send('POST', `/api/lessons/${String(id)}/accept`);
+  return send('POST', `/api/lessons/${String(id)}/accept`, confirm ? { confirm: true } : undefined);
+}
+
+/** GET /api/lessons/generations — the generation log, newest first, optionally
+ *  narrowed to one project. */
+export async function fetchLessonGenerations(project?: string): Promise<LessonGeneration[]> {
+  if (MOCK) return MOCK_GENERATIONS;
+  const q = project === undefined ? '' : `?${new URLSearchParams({ project }).toString()}`;
+  const body = await jsonOrThrow<{ generations: LessonGeneration[] }>(
+    await apiFetch(`/api/lessons/generations${q}`),
+    'GET /api/lessons/generations',
+  );
+  return body.generations;
 }
 
 /** PATCH /api/lessons/{id} — edit the words or areas; never the status. */

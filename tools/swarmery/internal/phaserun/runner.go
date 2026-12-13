@@ -45,13 +45,14 @@ package phaserun
 import (
 	"context"
 	"log"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/claudeflags"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/claudeprobe"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/runcore"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/runsettings"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/settings"
 )
 
 // Runner is the spawn seam the service depends on.
@@ -102,6 +103,19 @@ type RunSpec struct {
 	// site. "" (no known project path) means no account resolution at all;
 	// see runcore.AccountFor's guard.
 	ProjectPath string
+
+	// Returned records that the operator sent the phase back with feedback
+	// (StartOptions.Returned); Prompt already carries ReturnedNote. Informational
+	// for the runner — it changes no flag — and continuations copy it with the
+	// rest of the spec.
+	Returned bool
+
+	// Grant is the run's pool reservation (Slots.Reserve in Start), handed to
+	// runcore.Spec.Grant: the session's test-worker, memory and command-time
+	// budget is the one fixed at admission, for the original spawn and every
+	// continuation alike. nil — a service with no Requests seam — keeps the
+	// landed per-spawn budget.
+	Grant *runcore.Grant
 }
 
 // Run is the outcome of a completed phase-run process.
@@ -142,7 +156,7 @@ const DefaultEffort = "high"
 // timeoutFromEnv reads SWARMERY_PHASERUN_TIMEOUT, falling back to the default on
 // an unset or unusable value (an operator typo must not mean "no timeout").
 func timeoutFromEnv() time.Duration {
-	raw := strings.TrimSpace(os.Getenv(timeoutEnv))
+	raw := strings.TrimSpace(settings.Getenv(timeoutEnv))
 	if raw == "" {
 		return phaseRunTimeout
 	}
@@ -160,6 +174,19 @@ func timeoutFromEnv() time.Duration {
 type ClaudeRunner struct {
 	// Timeout overrides phaseRunTimeout when > 0 (tests shrink it).
 	Timeout time.Duration
+
+	// AccountVerdict, when set, is called after a run finishes with the account
+	// the run used ("" = the default account, Resolution.Account's own
+	// convention) and how its exit reads as a readiness verdict — the same hook
+	// dispatch and verify carry, and for the same reason: a phase run already
+	// executes `claude` under the account's config dir, so its death on a login
+	// demand, a refused account or a usage limit is a free authoritative probe,
+	// and the verdict is what opens the account's circuit breaker. Optional: a
+	// nil hook leaves run behaviour byte-identical (the child's stdout stays
+	// discarded — the bounded tail is captured only to classify). Not called on
+	// a timeout or a failed start: neither is an exit, so neither says anything
+	// about the account.
+	AccountVerdict func(account string, r claudeprobe.Result)
 }
 
 // Start maps this engine's RunSpec onto runcore.Spec and its Result back onto
@@ -184,6 +211,14 @@ func (r ClaudeRunner) Start(ctx context.Context, spec RunSpec) (*Run, error) {
 	// with one, the estate's EstateKeys are added to what the lent file lacks.
 	settingsFile := runsettings.Compose("phaserun", resolution, runsettings.Inputs{Fallback: spec.SettingsFile})
 
+	// A bounded stdout tail is kept ONLY when a verdict hook wants the exit
+	// classified (the CLI prints its account failures on stdout). With no hook
+	// stdout stays discarded at the OS level, as it always was.
+	tailBytes := 0
+	if r.AccountVerdict != nil {
+		tailBytes = runcore.StderrTailBytes
+	}
+
 	res, err := runcore.ClaudeRunner{Engine: "phaserun"}.Start(ctx, runcore.Spec{
 		Prompt:      spec.Prompt,
 		SessionUUID: spec.SessionUUID,
@@ -193,6 +228,10 @@ func (r ClaudeRunner) Start(ctx context.Context, spec RunSpec) (*Run, error) {
 		// verification command and cannot commit — and it still exits 0. See
 		// internal/claudeflags for the resolution and its escape hatch.
 		PermissionMode: claudeflags.Mode(permEnv),
+		// bypassPermissions honours deny rules, and these are the executor's: no
+		// remote writes, no PR/MR, no daemon API (claudeflags.AgentDenyArgs). The
+		// daemon lands the phase itself. A resume copies this Spec.
+		ExtraArgs: claudeflags.AgentDenyArgs(0),
 		// Already resolved by the service (request → doc → env → planning.DefaultModel).
 		Model: spec.Model,
 		// Also already resolved by the service (request → doc → env → DefaultEffort).
@@ -202,11 +241,19 @@ func (r ClaudeRunner) Start(ctx context.Context, spec RunSpec) (*Run, error) {
 		// phase's acquired worktree. An empty path resolves nothing and an
 		// unbound, estate-less project adds nothing, so cmd.Env then stays a
 		// byte-identical copy of os.Environ().
-		Resolution: resolution,
-		Timeout:    timeout,
+		Resolution:      resolution,
+		Timeout:         timeout,
+		StdoutTailBytes: tailBytes,
+		// The admission grant: the session budget (env + watchdog) it fixed.
+		Grant: spec.Grant,
 		// Bin left nil: runcore resolves through claudebin by default (launchd's
 		// minimal PATH omits npm/homebrew, so a bare lookup would miss).
 	})
+	// A clean exit and a nonzero one both say something about the account; a
+	// timeout and a failed start are not exits, so they say nothing.
+	if r.AccountVerdict != nil && err == nil && !res.TimedOut {
+		r.AccountVerdict(resolution.Account, claudeprobe.ClassifyRun(res.ExitCode, res.StdoutTail, res.Stderr))
+	}
 	return &Run{
 		SessionUUID: res.SessionUUID,
 		ExitCode:    res.ExitCode,

@@ -1,14 +1,14 @@
-// Health (Canvas v3 phase 5, artboard 2c): one place for "how is the agent
-// fleet doing and what should change", replacing /analytics and /retro.
+// Health (v4, handoff §3, §9): one place for "how is the agent fleet doing and
+// what should change", in the frame every place shares: the seven old tabs are the
+// accordion groups of the list, and the row picked there is a detail page.
 //
-// A sticky StatusStrip answers the three questions (this window · waiting on
-// you · because of you) over ONE date range, then tabs: Overview · Agents ·
-// Friction · Estimates · Advisor · Cost & tokens. The range and the tab both
-// live in the URL (`?days=30&tab=agents`), so a view is shareable and the old
-// routes can redirect onto a specific tab. The retro and analytics pages render
-// embedded (their own range rows hidden) and are lazy — Analytics pulls in
-// Recharts, so it loads only when the Cost tab is opened.
+// `?tab=` is the open group and `?item=` the row in it, `?days=` the one range for
+// everything, so a view is shareable and the retired /analytics and /retro routes
+// still redirect onto a group. The retro and analytics pages render embedded (their
+// own range rows hidden) and lazy, because Analytics pulls in Recharts. What they
+// show that the design's blocks cannot express stays there, inside the detail.
 
+import { useLingui } from '@lingui/react/macro';
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import {
@@ -25,13 +25,24 @@ import type {
   RetroAgentsResp,
   RetroFrictionResp,
 } from '../../api/types';
-import { StatusStrip, type StatusCell } from '../../components/StatusStrip';
-import { type TabItem, Tabs, useTabParam } from '../../components/Tabs';
+import {
+  PageDetail,
+  PagePlace,
+  type PageRow,
+  Segmented,
+  usePlaceParams,
+} from '../../components/place/PageDetail';
 import { Loading } from '../../components/ui';
 import { isoDay } from '../../lib/format';
+import { useHealth } from '../../lib/health';
 import { PLACES, type PlaceId } from '../../lib/nav';
 import { useScope } from '../../lib/scope';
-import { HealthOverview } from './HealthOverview';
+import { CalibrationPanel } from '../LessonsCalibration';
+import { useTriageRun } from '../inbox/useTriageRun';
+import { FrictionTriageStrip } from './FrictionTriageStrip';
+import { AgentDetail, DeniedDetail, ErrorDetail, FleetDetail, RecDetail, RemovableDetail } from './HealthOverview';
+import { PhaseRunsTab } from './PhaseRunsTab';
+import { ResourcesTab } from './ResourcesTab';
 import {
   DEFAULT_DAYS,
   HEALTH_PRESETS,
@@ -42,29 +53,32 @@ import {
   countProposals,
   countRecs,
   daysFromParam,
-  frictionCount,
+  frictionRunCap,
+  placeSub,
   rangeFor,
+  uncoveredDenied,
+  untriagedErrors,
   waitingText,
   windowCell,
-  windowCellText,
 } from './healthModel';
+import { OPEN_PROPOSALS, OPEN_RECS, healthGroups } from './healthPlace';
 
 const Retro = lazy(() => import('../Retro').then((m) => ({ default: m.Retro })));
 const Analytics = lazy(() => import('../Analytics').then((m) => ({ default: m.Analytics })));
 
-const RANGE_OPTIONS = HEALTH_PRESETS.map((d) => ({ value: String(d), label: `${String(d)} d` }));
 
-/** Statuses the strip counts, fetched in one call and split client-side. */
-const OPEN_RECS = ['proposed'] as const;
+/** Statuses the counts split, fetched in one call. */
 const VERIFIED_RECS = ['verified'] as const;
 const GATHERING_RECS = ['accepted', 'adopted'] as const;
-const OPEN_PROPOSALS = ['proposed', 'needs_target'] as const;
+
+/** What the Friction group's trigger visits: the error groups and the failing agents, nothing from the Inbox. */
+const FRICTION_TRIAGE_KINDS = ['friction', 'agent'] as const;
 
 function placeHref(id: PlaceId, slug: string | null): string {
   return PLACES.find((p) => p.id === id)?.href(slug) ?? '/';
 }
 
-/** `?days=` as the one range for every tab; the default is left out of the URL. */
+/** `?days=` as the one range for every group; the default is left out of the URL. */
 function useDaysParam(): [HealthPreset, (days: string) => void] {
   const [params, setParams] = useSearchParams();
   const days = daysFromParam(params.get('days'));
@@ -87,10 +101,11 @@ function useDaysParam(): [HealthPreset, (days: string) => void] {
 }
 
 export function Health(): JSX.Element {
+  const { t } = useLingui();
   const { slug } = useParams<{ slug: string }>();
   const projectSlug = slug ?? null;
   const { scope } = useScope();
-  const [tab, setTab] = useTabParam<HealthTab>('tab', HEALTH_TABS, 'overview');
+  const { tab, item, pick } = usePlaceParams<HealthTab>(HEALTH_TABS, 'overview');
   const [days, setDays] = useDaysParam();
   const today = isoDay();
 
@@ -104,6 +119,8 @@ export function Health(): JSX.Element {
   const [error, setError] = useState<string | null>(null);
   const [recs, setRecs] = useState<Recommendation[] | null>(null);
   const [proposals, setProposals] = useState<AgentChangeProposal[] | null>(null);
+  // Absent while the daemon is unreachable or older than the field: no row.
+  const autoMode = useHealth().health?.autoModeClassifier;
 
   const load = useCallback((): void => {
     setError(null);
@@ -117,9 +134,44 @@ export function Health(): JSX.Element {
   }, [range]);
   useEffect(load, [load]);
 
+  // A mute lifted on the board changes the group count and the overview.
+  const reloadFriction = useCallback((): void => {
+    fetchRetroFriction(range)
+      .then(setFriction)
+      .catch(() => setFriction(null));
+  }, [range]);
+
+  // The Friction group's own triage trigger. When its run ends, the friction data
+  // is refetched twice over, as the unmute path does: Health's copy (group count,
+  // overview) and the embedded Retro panel's copy (bumped key).
+  const [frictionReloadKey, setFrictionReloadKey] = useState(0);
+  const onFrictionRunEnd = useCallback((): void => {
+    reloadFriction();
+    setFrictionReloadKey((k) => k + 1);
+  }, [reloadFriction]);
+  const triage = useTriageRun(projectSlug, onFrictionRunEnd, tab === 'friction');
+  const [starting, setStarting] = useState(false);
+  const [dismissedRunId, setDismissedRunId] = useState<number | null>(null);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
+  const lastRun = triage.lastRun;
+  const runFailed = lastRun?.status === 'failed';
+  const runError = triage.startError ?? (runFailed ? lastRun.error || t`The triage run failed.` : null);
+  // One identity per error (this start attempt, or that failed run), as on the Inbox.
+  const errorKey =
+    triage.startError !== null ? `start:${triage.startError}` : runFailed ? `run:${String(lastRun.id)}` : null;
+  const triageError = errorKey !== null && dismissedError === errorKey ? null : runError;
+  const startFrictionRun = (): void => {
+    if (starting) return;
+    setStarting(true);
+    setDismissedError(null);
+    triage
+      .start({ kinds: FRICTION_TRIAGE_KINDS, cap: frictionRunCap(friction, agents) })
+      .finally(() => setStarting(false));
+  };
+
   // Decisions are not windowed: loaded once per scope. On a project page the
   // recommendations are the project's own, as on the project Today, so the
-  // strip counts match the project Inbox it links to.
+  // counts match the project Inbox they link to.
   useEffect(() => {
     const status = [...OPEN_RECS, ...VERIFIED_RECS, ...GATHERING_RECS].join(',');
     (projectSlug === null ? fetchRecommendations(status) : fetchProjectRecommendations(projectSlug, status))
@@ -130,100 +182,189 @@ export function Health(): JSX.Element {
       .catch(() => setProposals(null));
   }, [projectSlug]);
 
-  const cells = useMemo<StatusCell[]>(() => {
-    const out: StatusCell[] = [];
-    if (agents !== null) {
-      const c = windowCell(agents);
-      const t = windowCellText(c);
-      out.push({
-        label: 'this window',
-        value: t.value,
-        delta: (
-          <>
-            {t.delta !== null && <span className={t.better ? 'text-green' : 'text-red'}>{t.delta}</span>}
-            {` · $${String(Math.round(c.costUsd))} spent`}
-          </>
-        ),
-      });
-    } else {
-      out.push({ label: 'this window', value: '…' });
-    }
+  const decisions = useMemo<PageRow[]>(() => {
     const findings = recs !== null ? countRecs(recs, OPEN_RECS) : 0;
     const rewrites = proposals !== null ? countProposals(proposals, OPEN_PROPOSALS) : 0;
-    out.push({
-      label: 'waiting on you',
-      value: waitingText(findings, rewrites),
-      delta: <span className="text-amber">→ Inbox</span>,
-      href: placeHref('inbox', projectSlug),
-      tone: findings + rewrites > 0 ? 'amber' : 'neutral',
-    });
-    out.push({
-      label: 'because of you',
-      value: becauseText(
-        recs !== null ? countRecs(recs, VERIFIED_RECS) : 0,
-        recs !== null ? countRecs(recs, GATHERING_RECS) : 0,
-      ),
-      delta: <span className="text-ink-faint">→ Proof</span>,
-      href: `${placeHref('learning', projectSlug)}?tab=proof`,
-    });
-    return out;
-  }, [agents, recs, proposals, projectSlug]);
+    return [
+      {
+        key: 'waiting',
+        glyph: '●',
+        glyphTone: findings + rewrites > 0 ? 'amber' : 'faint',
+        label: t`waiting on you`,
+        sub: waitingText(findings, rewrites),
+        right: t`→ Inbox`,
+        rightTone: 'amber',
+        to: placeHref('inbox', projectSlug),
+      },
+      {
+        key: 'because',
+        glyph: '✓',
+        label: t`because of you`,
+        sub: becauseText(
+          recs !== null ? countRecs(recs, VERIFIED_RECS) : 0,
+          recs !== null ? countRecs(recs, GATHERING_RECS) : 0,
+        ),
+        right: t`→ Proof`,
+        rightTone: 'faint',
+        to: `${placeHref('learning', projectSlug)}?tab=proof`,
+      },
+    ];
+  }, [recs, proposals, projectSlug, t]);
 
-  const advisorOpen =
-    recs !== null || proposals !== null
-      ? (recs !== null ? countRecs(recs, OPEN_RECS) : 0) +
-        (proposals !== null ? countProposals(proposals, OPEN_PROPOSALS) : 0)
-      : null;
+  const groups = healthGroups({ agents, friction, recs, proposals, days });
+  const openGroup = groups.find((g) => g.key === tab) ?? groups[0];
+  const selected = openGroup?.items.find((i) => i.key === item)?.key ?? openGroup?.items[0]?.key ?? null;
+  const toBoard = useCallback((): void => pick('friction'), [pick]);
+  const toFrictionRow = useCallback((key: string): void => pick('friction', key), [pick]);
+  const toAgents = useCallback((): void => pick('agents'), [pick]);
 
-  const tabs: TabItem<HealthTab>[] = [
-    { id: 'overview', label: 'Overview' },
-    { id: 'agents', label: 'Agents', ...(agents !== null ? { count: agents.agents.length } : {}) },
-    {
-      id: 'friction',
-      label: 'Friction',
-      ...(friction !== null && frictionCount(friction) > 0 ? { count: frictionCount(friction) } : {}),
-    },
-    { id: 'estimates', label: 'Estimates' },
-    {
-      id: 'advisor',
-      label: 'Advisor',
-      ...(advisorOpen !== null && advisorOpen > 0 ? { count: `${String(advisorOpen)} open` } : {}),
-    },
-    { id: 'cost', label: 'Cost & tokens' },
-  ];
-
-  return (
-    <div>
-      <StatusStrip
-        title="Health"
-        subtitle={
-          projectSlug === null
-            ? 'how the agent fleet is doing and what to change'
-            : "how this project's agents are doing and what to change"
-        }
-        range={{ value: String(days), options: RANGE_OPTIONS, onChange: setDays }}
-        cells={cells}
-        tabs={<Tabs tabs={tabs} value={tab} onChange={setTab} ariaLabel="Health" />}
+  const dayCount = String(days);
+  const windowLabel = t`${dayCount} d`;
+  const rangeOptions = HEALTH_PRESETS.map((preset) => {
+    const count = String(preset);
+    return { value: count, label: t`${count} d` };
+  });
+  const sectionFallback = <Loading label={t`loading…`} />;
+  const retro = (section: 'agents' | 'friction' | 'estimates' | 'advisor'): JSX.Element => (
+    <Suspense fallback={sectionFallback}>
+      <Retro
+        section={section}
+        range={range}
+        inboxHref={`${placeHref('inbox', projectSlug)}?tab=advisor`}
+        onFrictionChanged={reloadFriction}
+        frictionReloadKey={frictionReloadKey}
       />
-      <div role="tabpanel" aria-label={tabs.find((t) => t.id === tab)?.label}>
-        {tab === 'overview' ? (
-          <HealthOverview
-            agents={agents}
+    </Suspense>
+  );
+
+  const detail = (): JSX.Element => {
+    switch (tab) {
+      case 'overview':
+        return selected === 'removable' ? (
+          <RemovableDetail
+            key={friction !== null ? uncoveredDenied(friction)[0]?.tool : undefined}
             friction={friction}
+            onOpen={toFrictionRow}
+            onBoard={toBoard}
+          />
+        ) : (
+          <FleetDetail
+            agents={agents}
             error={error}
             onRetry={load}
-            onTab={setTab}
+            scopeLabel={projectSlug ?? t`all projects`}
+            days={days}
+            decisions={decisions}
+            autoMode={autoMode}
+            alertsHref={`${placeHref('inbox', projectSlug)}?tab=alerts`}
           />
-        ) : tab === 'cost' ? (
-          <Suspense fallback={<Loading label="cost…" />}>
-            <Analytics range={{ from: range.from, to: range.to }} />
-          </Suspense>
+        );
+      case 'friction': {
+        const denied = friction !== null ? uncoveredDenied(friction).find((d) => `denied:${d.tool}` === selected) : undefined;
+        if (denied !== undefined) return <DeniedDetail key={denied.tool} denied={denied} onBoard={toBoard} />;
+        const group = friction !== null ? untriagedErrors(friction).find((g) => `error:${g.key}` === selected) : undefined;
+        if (group !== undefined) return <ErrorDetail group={group} onBoard={toBoard} />;
+        return (
+          <PageDetail kind={t`health · friction`} kindTone="brand" meta={windowLabel} title={t`Tools you deny and errors that repeat.`}>
+            <div className="mt-3">
+              <FrictionTriageStrip
+                untriaged={friction !== null ? untriagedErrors(friction).length : 0}
+                running={triage.run === null ? null : { done: triage.run.done, total: triage.run.total }}
+                summary={
+                  lastRun === null || runFailed
+                    ? null
+                    : { applied: lastRun.applied, suggested: lastRun.suggested, failed: lastRun.failed }
+                }
+                dismissed={lastRun !== null && dismissedRunId === lastRun.id}
+                error={triageError}
+                busy={starting}
+                onStart={startFrictionRun}
+                onDismiss={() => setDismissedRunId(lastRun?.id ?? null)}
+                onDismissError={() => setDismissedError(errorKey)}
+              />
+            </div>
+            {retro('friction')}
+          </PageDetail>
+        );
+      }
+      case 'estimates':
+        return selected === 'honesty' ? (
+          <PageDetail kind={t`health · estimates`} meta={windowLabel} title={t`Forecast honesty`}>
+            <CalibrationPanel />
+          </PageDetail>
         ) : (
-          <Suspense fallback={<Loading label={`${tab}…`} />}>
-            <Retro section={tab} range={range} />
-          </Suspense>
-        )}
-      </div>
-    </div>
+          <PageDetail kind={t`health · estimates`} meta={windowLabel} title={t`How estimates landed, and what the runs taught.`}>
+            {retro('estimates')}
+          </PageDetail>
+        );
+      case 'phaseruns':
+        return (
+          <PageDetail kind={t`health · phase runs`} meta={windowLabel} title={t`How plan-phase runs ended.`}>
+            <PhaseRunsTab from={range.from} to={range.to} />
+          </PageDetail>
+        );
+      case 'resources':
+        return (
+          <PageDetail kind={t`health · resources`} meta={windowLabel} title={t`How much of the machine Swarmery uses, and who else is on it.`}>
+            <ResourcesTab />
+          </PageDetail>
+        );
+      case 'advisor': {
+        const rec = recs?.find((r) => `rec:${String(r.id)}` === selected);
+        if (rec !== undefined) {
+          return <RecDetail rec={rec} kind={t`advisor · open`} inboxHref={`${placeHref('inbox', projectSlug)}?tab=advisor`} />;
+        }
+        return (
+          <PageDetail kind={t`advisor · open`} kindTone="blue" meta={windowLabel} title={t`What the Advisor found and what waits on you.`}>
+            {retro('advisor')}
+          </PageDetail>
+        );
+      }
+      case 'cost':
+        return (
+          <PageDetail kind={t`health · cost`} kindTone="brand" meta={windowLabel} title={t`Where the money and tokens went.`}>
+            <Suspense fallback={<Loading label={t`cost…`} />}>
+              <Analytics range={{ from: range.from, to: range.to }} />
+            </Suspense>
+          </PageDetail>
+        );
+      case 'agents': {
+        const row = agents?.agents.find((a) => `agent:${a.agent}` === selected);
+        if (row !== undefined) {
+          return (
+            <AgentDetail key={row.agent} row={row} systemHref={placeHref('system', projectSlug)} onAll={toAgents} />
+          );
+        }
+        return (
+          <PageDetail kind={t`health · agent`} meta={windowLabel} title={t`Every agent, scored over this window.`}>
+            {retro('agents')}
+          </PageDetail>
+        );
+      }
+    }
+  };
+
+  return (
+    <PagePlace
+      tabbed
+      title={t`Health`}
+      {...(agents !== null ? { sub: placeSub(windowCell(agents), days) } : {})}
+      groups={groups}
+      openGroup={tab}
+      selected={selected}
+      onOpenGroup={(key) => pick(key as HealthTab)}
+      onSelect={(key, group) => {
+        const first = groups.find((g) => g.key === group)?.items[0]?.key;
+        pick(group as HealthTab, key === first ? null : key);
+      }}
+      detail={
+        <div className="relative">
+          <div className="px-4 pt-3 desk:absolute desk:top-3 desk:right-7 desk:z-10 desk:p-0">
+            <Segmented label={t`Range`} options={rangeOptions} value={String(days)} onChange={setDays} />
+          </div>
+          {detail()}
+        </div>
+      }
+    />
   );
 }

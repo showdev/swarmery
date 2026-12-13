@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this repo is
 
-swarmery is a **Claude Code plugin marketplace** (`.claude-plugin/marketplace.json`), not an application. It ships one vendor-neutral **`core`** plugin plus opt-in domain packs (`uav-pack`, `iot-pack`, `web-pack`, `infra-pack`, `lsp-pack`, `claude-eng-pack`, `graphify-pack`, `graft-pack`, `architecture-pack`, `jira-pack`, `accounts-pack`, `design-pack`). Consumer projects enable plugins via their own `.claude/settings.json` and supply per-project flavor at runtime through `.claude/project.json` — nothing project-specific is ever baked into this repo.
+swarmery is a **Claude Code plugin marketplace** (`.claude-plugin/marketplace.json`), not an application. It ships one vendor-neutral **`core`** plugin plus opt-in domain packs (`uav-pack`, `iot-pack`, `web-pack`, `infra-pack`, `lsp-pack`, `claude-eng-pack`, `graphify-pack`, `graft-pack`, `architecture-pack`, `jira-pack`, `accounts-pack`, `design-pack`, `review-pack`). Consumer projects enable plugins via their own `.claude/settings.json` and supply per-project flavor at runtime through `.claude/project.json` — nothing project-specific is ever baked into this repo.
 
 There is no build step for the marketplace itself. "Source code" here is agent/skill/command markdown, bash hooks and CLI scripts, and JSON manifests.
 
@@ -42,9 +42,10 @@ make build          # snapshot docs → vite bundle → go:embed → single ./sw
 make test           # go vet ./... && go test ./...
 go test ./internal/store -run TestName   # single test
 make dev            # go daemon + vite dev server (proxies /api to :7777)
-make install        # rebuild + swap the launchd-managed binary (macOS)
+make install        # rebuild + swap the service-managed binary and restart it (launchd on macOS, systemd --user on Linux)
 
 cd web && npm run build   # includes tsc --noEmit (React 19 + Vite 8 + Tailwind 4)
+cd web && npm test        # vitest + jsdom, the web app's unit/component tests (also in swarmery-ci)
 ```
 
 Releases of the control plane are cut by pushing a `swarmery-v*` tag (`swarmery-release.yml`).
@@ -134,9 +135,16 @@ load them live for one session:
 claude --plugin-dir plugins/core                 # repeatable: --plugin-dir plugins/infra-pack …
 ```
 
-`scripts/sync-cache.sh` rsyncs local `plugins/**` into the installed cache (designed
-to run from a `.git/hooks/post-commit` hook; can also be run manually) — useful after
-committing, but `--plugin-dir` remains the way to test uncommitted work.
+`scripts/sync-cache.sh` rsyncs local `plugins/**` into the installed cache. The
+hook that calls it is versioned at `scripts/git-hooks/post-commit` — install once
+per clone with `git config core.hooksPath scripts/git-hooks`. The hook and the
+script each check on their own (so a stale copy of either can't bypass the other)
+that they run in the **primary worktree on `main`**: a linked worktree (daemon
+phase runs, plan runs, subagent worktrees) or any other branch refuses and exits 0,
+so unmerged plugin code never reaches the installed caches. Override a deliberate
+"test my branch live" run with `SWARMERY_SYNC_CACHE_FORCE=1` (or `--force` on a
+manual script run); `--plugin-dir` remains the preferred way
+to test uncommitted or branch work live without touching any installed cache.
 
 Never re-register the local checkout as a marketplace: `marketplace.json` `name` is
 `swarmery`, and a local-path registration would **replace** the GitHub source globally,

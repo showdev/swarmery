@@ -5,14 +5,19 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/claudebin"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/route"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/settings"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/version"
 )
 
@@ -45,13 +50,23 @@ var installEnvKeys = []struct {
 	// shim: an explicit SWARMERY_CLAUDE_BIN short-circuits claudebin.Resolve
 	// before any PATH lookup (risk R5).
 	{flag: "claude-bin", env: "SWARMERY_CLAUDE_BIN"},
+	// The complexity router's phase-run surface and its policy file. The mode
+	// is read per phase run, so launchd's env is the only place an `active`
+	// switch can live; docs/routing-active.md is the enable/rollback runbook.
+	{flag: "route-phaserun", env: routePhaserunEnv},
+	{flag: "route-policy", env: route.EnvPolicy},
 }
+
+// routePhaserunEnv mirrors internal/phaserun's routeModeEnv (unexported there).
+const routePhaserunEnv = "SWARMERY_ROUTE_PHASERUN"
 
 // CmdInstall implements
 //
 //	swarmery install [--port <n>] [--onboard-roots <dirs>]
 //	                 [--workspace-root <dir>] [--statusline-src <dir>]
 //	                 [--projects-roots <dirs|auto>] [--trusted-origins <origins>]
+//	                 [--claude-config-dir <dir>] [--claude-bin <path>]
+//	                 [--route-phaserun off|shadow|active] [--route-policy <abs path>]
 //
 // Anything the daemon needs at runtime is baked into the plist's
 // EnvironmentVariables. Because Install rewrites the whole plist, a bare
@@ -77,8 +92,9 @@ func CmdInstall(args []string) error {
 			"a second account's sessions and usage visible (env: SWARMERY_PROJECTS_ROOTS)")
 	trustedOrigins := fs.String("trusted-origins", "",
 		"comma-separated extra browser origins (scheme://host[:port]) allowed through the "+
-			"cross-origin fence on write endpoints — set it when the dashboard is reached by a "+
-			"friendly alias instead of localhost (env: SWARMERY_TRUSTED_ORIGINS; empty = loopback only)")
+			"cross-origin fence on writes and /api/ws, and whose hosts pass the Host fence on every "+
+			"route — set it when the dashboard is reached by any name or port other than the daemon's "+
+			"own loopback address (env: SWARMERY_TRUSTED_ORIGINS; empty = the daemon's own origin only)")
 	claudeConfigDir := fs.String("claude-config-dir", "",
 		"CLAUDE_CONFIG_DIR baked into the plist — the account every daemon-spawned run uses when a "+
 			"project has no binding. Set it when the operator's own sessions always export one: Claude "+
@@ -89,6 +105,12 @@ func CmdInstall(args []string) error {
 	claudeBin := fs.String("claude-bin", "",
 		"absolute path of the REAL claude executable baked into the plist (env: SWARMERY_CLAUDE_BIN) — "+
 			"resolve it with the accounts-pack shim dir (~/.swarmery/bin) stripped from PATH, never the shim itself")
+	routePhaserun := fs.String("route-phaserun", "",
+		"complexity-router mode for plan phase runs: off, shadow or active (env: "+routePhaserunEnv+
+			"; unset = the daemon default, shadow). See docs/routing-active.md")
+	routePolicy := fs.String("route-policy", "",
+		"absolute path of the route policy JSON the router loads (e.g. config/route-policy.phaserun.json); "+
+			"it must load (env: "+route.EnvPolicy+"; unset = the in-code DefaultPolicy; clear with --route-policy \"\")")
 	fs.Parse(args)
 	if *port != -1 && (*port < 0 || *port > 65535) {
 		return fmt.Errorf("invalid port %d", *port)
@@ -112,13 +134,11 @@ func CmdInstall(args []string) error {
 
 		"claude-config-dir": *claudeConfigDir,
 		"claude-bin":        *claudeBin,
-	}, os.LookupEnv)
-	for _, e := range env {
-		if e.Key == "SWARMERY_CLAUDE_BIN" {
-			if err := validateClaudeBin(e.Value); err != nil {
-				return err
-			}
-		}
+		"route-phaserun":    *routePhaserun,
+		"route-policy":      *routePolicy,
+	}, settings.LookupEnv)
+	if err := validateInstallEnv(env); err != nil {
+		return err
 	}
 	for _, k := range preserved {
 		fmt.Fprintf(os.Stdout, "  preserving %s from existing %s\n", k, sys.DefinitionKind())
@@ -188,6 +208,44 @@ func mergeInstallEnv(
 	return env, preserved
 }
 
+// validateInstallEnv refuses a resolved plist env the daemon could not use. It
+// runs on the merged values, so a bad value is caught whether it came from a
+// flag, the installing shell or the existing definition:
+//
+//   - SWARMERY_CLAUDE_BIN must name the real claude (validateClaudeBin);
+//   - SWARMERY_ROUTE_PHASERUN must be off, shadow or active — the daemon reads
+//     anything else as shadow with only a log line, so a typo'd "actve" would
+//     look installed and change nothing;
+//   - SWARMERY_ROUTE_POLICY must be absolute and load — an unloadable policy
+//     makes the router record nothing for every phase run AND every dispatch.
+func validateInstallEnv(env []EnvVar) error {
+	for _, e := range env {
+		switch e.Key {
+		case "SWARMERY_CLAUDE_BIN":
+			if err := validateClaudeBin(e.Value); err != nil {
+				return err
+			}
+		case routePhaserunEnv:
+			switch route.Mode(strings.ToLower(strings.TrimSpace(e.Value))) { // as route.ModeFromEnv reads it
+			case route.ModeOff, route.ModeShadow, route.ModeActive:
+			default:
+				return fmt.Errorf("%s %q is not one of off, shadow, active (pass --route-phaserun \"\" to clear it)",
+					routePhaserunEnv, e.Value)
+			}
+		case route.EnvPolicy:
+			const hint = ` (pass --route-policy "" to clear it)`
+			if !filepath.IsAbs(e.Value) {
+				return fmt.Errorf("%s %q is not an absolute path — launchd does not run in your checkout%s",
+					route.EnvPolicy, e.Value, hint)
+			}
+			if _, err := route.LoadPolicy(e.Value); err != nil {
+				return fmt.Errorf("%s: %w%s", route.EnvPolicy, err, hint)
+			}
+		}
+	}
+	return nil
+}
+
 // validateClaudeBin refuses a SWARMERY_CLAUDE_BIN (from --claude-bin, the
 // shell, or the existing definition) that the daemon could not use as the REAL
 // claude: it must be absolute, exist, be an executable non-directory, and not
@@ -253,6 +311,56 @@ func CmdStatus(args []string) error {
 	return sys.Status()
 }
 
+// CmdServiceReload implements the internal `swarmery service-reload --log
+// <file>` verb: the detached half of a launchd reinstall (System.Detach). It
+// re-registers the plist Install already wrote. It ignores SIGHUP and SIGPIPE
+// so that losing the installing terminal — usually because the restart it is
+// performing killed that terminal — neither stops it nor fails its writes, and
+// mirrors every line into the log file so the outcome is readable afterwards.
+func CmdServiceReload(args []string) error {
+	fs := flag.NewFlagSet("service-reload", flag.ExitOnError)
+	logPath := fs.String("log", "", "file the restart progress is appended to")
+	fs.Parse(args)
+	signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("resolve home dir: %w", err)
+	}
+	u, err := user.Current()
+	if err != nil {
+		return fmt.Errorf("resolve current user: %w", err)
+	}
+	out := io.Writer(os.Stdout)
+	if *logPath != "" {
+		f, err := os.OpenFile(*logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			return fmt.Errorf("open reload log: %w", err)
+		}
+		defer f.Close()
+		fmt.Fprintf(f, "--- %s service-reload (pid %d)\n", time.Now().Format(time.RFC3339), os.Getpid())
+		out = bestEffortTee{f, os.Stdout}
+	}
+	s := &System{Home: home, UID: u.Uid, Run: ExecRunner{}, Out: out}
+	if err := s.Restart(); err != nil {
+		fmt.Fprintf(out, "service-reload failed: %v\n", err)
+		return err
+	}
+	return nil
+}
+
+// bestEffortTee writes to every writer and never fails: after the installing
+// terminal dies, the stdout leg errors (EIO/EPIPE) and the log leg must keep
+// receiving lines regardless — io.MultiWriter would stop at the first error.
+type bestEffortTee []io.Writer
+
+func (t bestEffortTee) Write(p []byte) (int, error) {
+	for _, w := range t {
+		_, _ = w.Write(p)
+	}
+	return len(p), nil
+}
+
 // service is what the three verbs need from a backend. Two implementations:
 // *System (launchd, macOS) and *Systemd (systemd --user, Linux).
 type service interface {
@@ -284,7 +392,9 @@ func realService() (service, error) {
 func newService(goos, home, uid string, run Runner, out io.Writer) (service, error) {
 	switch goos {
 	case "darwin":
-		return &System{Home: home, UID: uid, Run: run, Out: out}, nil
+		s := &System{Home: home, UID: uid, Run: run, Out: out}
+		s.Detach = s.submitReload
+		return s, nil
 	case "linux":
 		return &Systemd{Home: home, Run: run, Out: out}, nil
 	default:
@@ -295,7 +405,7 @@ func newService(goos, home, uid string, run Runner, out io.Writer) (service, err
 // envPort mirrors the serve command's SWARMERY_PORT handling, but returns 0
 // (meaning "not configured") when the variable is absent or invalid.
 func envPort() int {
-	if v := os.Getenv("SWARMERY_PORT"); v != "" {
+	if v := settings.Getenv("SWARMERY_PORT"); v != "" {
 		if p, err := strconv.Atoi(v); err == nil && p > 0 && p < 65536 {
 			return p
 		}

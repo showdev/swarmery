@@ -6,7 +6,20 @@ import "net/http"
 //
 // Parallel-wave contract: each wave adds routes ONLY inside its own section
 // below, so branches never conflict in one spot.
-func Routes(mux *http.ServeMux, h *Handler) {
+//
+// D4 Host fence: the routes are registered on an inner mux mounted under
+// /api/ behind requireLocalHost (origin.go), so a request whose Host header
+// does not name this daemon (DNS rebinding) is refused before any handler —
+// reads included — runs. Writes additionally sit behind requireLocalOrigin.
+//
+// Exposed-listener gate: on a listener beyond loopback every /api/* request,
+// reads included, must be signed with the link token (requireSignedWhenExposed,
+// origin.go) — only GET /api/health passes unsigned. The SPA shell is served
+// outside this mux (server.go) and carries no data.
+func Routes(root *http.ServeMux, h *Handler) {
+	mux := http.NewServeMux()
+	root.Handle("/api/", requireLocalHost(requireSignedWhenExposed(mux)))
+
 	// ── core: vertical slice (this file's owner) ──
 	// The PreModelSwitch gate's only read: has this model a recorded verdict?
 	mux.HandleFunc("GET /api/models/{id}/validation", h.modelValidation)
@@ -51,6 +64,24 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	mux.HandleFunc("POST /api/projects/{id}/config/{key}/probe", requireLocalOrigin(h.probeProjectConfig))
 	// canvas v2 parity: project editorial aggregate (rightNow + thisWeek + attention).
 	mux.HandleFunc("GET /api/projects/{id}/overview", h.projectOverview)
+	// session-start cost: the measured first-request size + its estimated
+	// CLAUDE.md / MCP / skills split (first_request.go, internal/firstreq).
+	mux.HandleFunc("GET /api/projects/{id}/first-request", h.projectFirstRequest)
+	// test worker budget (D-15): read-only scan of the project's test configs and
+	// scripts for runners without a worker limit (test_limits.go, internal/testlimits).
+	mux.HandleFunc("GET /api/projects/{id}/test-limits", h.projectTestLimits)
+	// phase landing: the project's code host, its vocabulary and the daemon's
+	// sign-in state (vcs.go; cached 60s per project).
+	mux.HandleFunc("GET /api/projects/{id}/vcs", h.projectVcs)
+	// …and the operator's one-time answer for a host detection could not
+	// classify, stored in .claude/settings.local.json (vcs_provider.go).
+	mux.HandleFunc("PUT /api/projects/{id}/vcs/provider", requireLocalOrigin(h.putProjectVcsProvider))
+	// …and signing the daemon in from the dashboard (vcs_login.go): a device
+	// flow or a pasted token into the daemon's credstore, and forgetting it.
+	// The poll GET is fenced too: a granted poll writes the token.
+	mux.HandleFunc("POST /api/projects/{id}/vcs/login", requireLocalOrigin(h.postProjectVcsLogin))
+	mux.HandleFunc("GET /api/projects/{id}/vcs/login/{loginId}", requireLocalOrigin(h.getProjectVcsLogin))
+	mux.HandleFunc("DELETE /api/projects/{id}/vcs/token", requireLocalOrigin(h.deleteProjectVcsToken))
 	// onboarding: bootstrap a new consumer project from the dashboard. Fenced
 	// by requireLocalOrigin + an explicit root allow-list (disabled when unset).
 	// The GET exposes defaults (workspace root, enabled state) to the modal.
@@ -59,6 +90,9 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	mux.HandleFunc("GET /api/sessions", h.listSessions)
 	mux.HandleFunc("GET /api/sessions/{id}", h.getSession)
 	mux.HandleFunc("GET /api/sessions/{id}/handoff", h.getSessionHandoff)
+	// «continue from handoff» on a cache-cold session (handoff_generate.go):
+	// the existing brief, or one generation through the candidate rules.
+	mux.HandleFunc("POST /api/sessions/{id}/handoff", requireLocalOrigin(h.postSessionHandoff))
 	// …and the same brief keyed by PROJECT instead of session: the newest one
 	// for the project a cwd resolves to, for the SessionStart context bridge
 	// (handoff_latest.go). 204 when there is nothing to inject.
@@ -73,7 +107,20 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	mux.HandleFunc("POST /api/sessions/{id}/extract-tasks", requireLocalOrigin(h.extractSessionTasks))
 
 	// wave A: WS
-	mux.HandleFunc("GET /api/ws", h.ws)
+	// The live stream carries raw prompts, tool input and approval requestJson,
+	// so the upgrade sits behind the same origin fence as every write: a page on
+	// a foreign origin (another local port included) cannot subscribe, while an
+	// Origin-less client (the console, notch) still can — with link auth — and
+	// the dashboard with its session (subprotocol swarmery.session.<token>).
+	mux.HandleFunc("GET /api/ws", requireLocalOrigin(h.ws))
+	// dashboard session unlock (session.go): redeem a ticket signed with the
+	// link token (`swarmery open`, the notch) for the session token the
+	// dashboard's writes carry. NOT behind requireLocalOrigin — it is how a
+	// session is obtained — so it runs its own Origin and listener checks.
+	mux.HandleFunc("POST /api/session/unlock", h.sessionUnlock)
+	// …and whether the session the dashboard holds still verifies (204/401),
+	// so a dead one is dropped instead of silently failing every socket.
+	mux.HandleFunc("GET /api/session", h.sessionCheck)
 
 	// wave C: stats
 	mux.HandleFunc("GET /api/stats/today", h.statsToday)
@@ -119,6 +166,7 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	// lessons from surprise (phase 14): the operator's review queue. Accept is the
 	// only path by which a lesson becomes active.
 	mux.HandleFunc("GET /api/lessons", h.listLessons)
+	mux.HandleFunc("GET /api/lessons/generations", h.listLessonGenerations)
 	mux.HandleFunc("PATCH /api/lessons/{id}", requireLocalOrigin(h.editLesson))
 	mux.HandleFunc("POST /api/lessons/{id}/accept", requireLocalOrigin(h.acceptLesson))
 	mux.HandleFunc("POST /api/lessons/{id}/merge", requireLocalOrigin(h.mergeLesson))
@@ -130,15 +178,25 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	// phase 16: the retirement queue (proposed, never silent — confirm or keep;
 	// unanswered proposals auto-retire after the documented window) and the
 	// forecast calibration view (groups under 20 samples are never returned).
+	// memory-engineering phase 3: the operator correction ledger, read-only.
+	mux.HandleFunc("GET /api/corrections", h.listCorrections)
 	mux.HandleFunc("GET /api/lessons/retirements", h.listRetirements)
 	mux.HandleFunc("POST /api/lessons/retirements/{id}/confirm", requireLocalOrigin(h.confirmRetirement))
 	mux.HandleFunc("POST /api/lessons/retirements/{id}/keep", requireLocalOrigin(h.keepLesson))
 	mux.HandleFunc("GET /api/calibration", h.calibration)
+	// mods-swarmery-link phase 10 (link_forecast.go): per-turn forecast
+	// calibration + top surprises from the link's turn.forecast/turn.actual.
+	mux.HandleFunc("GET /api/insights/turn-forecasts", h.turnForecasts)
 	// complexity routing phase 3 (route.go): the shadow report beside the
 	// calibration view (same n<20 gate) and one subject's latest decision.
 	mux.HandleFunc("GET /api/route/report", h.routeReport)
+	// The phase-run baseline (phasereport.go): the same table `swarmery
+	// phase-report` prints, over a required from/to window.
+	mux.HandleFunc("GET /api/phaseruns/report", h.phaseRunsReport)
 	mux.HandleFunc("GET /api/route/decision", h.routeDecision)
 	mux.HandleFunc("GET /api/retro/friction", h.retroFriction)
+	// Lift a mute on one error group (a triage-made mute's verdict → undone).
+	mux.HandleFunc("DELETE /api/retro/friction/mute", requireLocalOrigin(h.unmuteFrictionGroup))
 	mux.HandleFunc("GET /api/retro/lessons", h.retroLessons)
 	mux.HandleFunc("GET /api/retro/tasks", h.retroTasks)
 	// phase 3: internal/advisor recommendations. The writes carry the same D4
@@ -172,6 +230,10 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	// stuck-approved proposal after a gh outage. Same D4 origin hardening.
 	mux.HandleFunc("PATCH /api/retro/proposals/{id}", requireLocalOrigin(h.patchProposal))
 	mux.HandleFunc("POST /api/retro/proposals/{id}/apply", requireLocalOrigin(h.applyProposal))
+	// harness² phase 4: advisory probe of a proposal against its promptfoo
+	// suite (improve_probe.go) — a background job; never changes the proposal.
+	mux.HandleFunc("POST /api/improve/proposals/{id}/probe", requireLocalOrigin(h.startProposalProbe))
+	mux.HandleFunc("GET /api/improve/proposals/{id}/probes", h.listProposalProbes)
 
 	// phase 3.5: workspaces
 	mux.HandleFunc("GET /api/tasks", h.listTasks)
@@ -203,6 +265,7 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	mux.HandleFunc("POST /api/board/tasks/{id}/rerun", requireLocalOrigin(h.rerunBoardTask))
 	mux.HandleFunc("POST /api/board/tasks/{id}/discard", requireLocalOrigin(h.discardBoardTask))
 	mux.HandleFunc("POST /api/board/tasks/{id}/land", requireLocalOrigin(h.landBoardTask))
+	mux.HandleFunc("POST /api/board/tasks/{id}/close-no-change", requireLocalOrigin(h.closeNoChangeBoardTask))
 
 	// fusion phase 3: dispatcher control — status + pause/resume (global or
 	// per-project). The pause write carries the same D4 origin hardening.
@@ -227,17 +290,61 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	mux.HandleFunc("POST /api/projects/{id}/planning/answer", requireLocalOrigin(h.answerPlanning))
 	mux.HandleFunc("POST /api/projects/{id}/planning/refine", requireLocalOrigin(h.refinePlanning))
 	mux.HandleFunc("POST /api/projects/{id}/planning/proceed", requireLocalOrigin(h.proceedPlanning))
+	// decision ids (verify-not-trust phase 2): flip a question's cost-to-change.
+	mux.HandleFunc("PATCH /api/planning/sessions/{id}/turns/{seq}/cost", requireLocalOrigin(h.patchPlanningTurnCost))
 
 	// phase 2: approvals (frozen contract — docs/hooks-protocol.md).
-	// All write endpoints reject foreign browser Origins (D4); requests
-	// without an Origin (the swarmery hook shim, curl) pass.
-	mux.HandleFunc("POST /api/hooks/permission-request", requireLocalOrigin(h.hookPermissionRequest))
-	mux.HandleFunc("POST /api/hooks/stop", requireLocalOrigin(h.hookStop))
+	// All write endpoints reject foreign browser Origins (D4). The shim's
+	// routes additionally require the link token (hookAuth, link.go), so
+	// opening an approval needs it. Answering one (POST /api/approvals/{id})
+	// is still gated only by the local Host/Origin fence, which passes a
+	// request that sends no Origin: a known gap, tracked separately.
+	mux.HandleFunc("POST /api/hooks/permission-request", requireLocalOrigin(hookAuth(h.hookPermissionRequest)))
+	mux.HandleFunc("POST /api/hooks/stop", requireLocalOrigin(hookAuth(h.hookStop)))
 	mux.HandleFunc("POST /api/approvals/{id}", requireLocalOrigin(h.resolveApproval))
 	mux.HandleFunc("GET /api/approvals", h.listApprovals)
+	// needs-you queue (phase 3): read-only list of every blocker on the
+	// operator — approvals, questions, local-only prod deploys, sessions
+	// awaiting a reply, recent failures — oldest first. See needs_you.go.
+	mux.HandleFunc("GET /api/needs-you", h.needsYou)
+
+	// swarmery link (docs/mods-link-protocol.md): the Claude Code mod's channel.
+	// Bearer link-token instead of requireLocalOrigin — the mod sends no Origin,
+	// so the origin fence would wave it through and prove nothing; the Host
+	// fence above still applies. 503 until AttachLink (link.go).
+	mux.HandleFunc("POST /api/link/events", linkAuth(h.linkEvents))
+	mux.HandleFunc("GET /api/link/health", linkAuth(h.linkHealth))
+	// link control channel (link_commands.go): the mod long-polls its
+	// session's commands and acks them behind the same token; the SPA queues
+	// them behind the origin fence. 503 until AttachLinkCommands.
+	mux.HandleFunc("GET /api/link/commands", linkAuth(h.linkCommandsWait))
+	mux.HandleFunc("POST /api/link/commands/{id}/ack", linkAuth(h.linkCommandAck))
+	// link approvals channel (link_permission.go): the mod asks from its
+	// tool.check hook and polls the decision, on the same permission_requests
+	// rows as the shim above. 503 until AttachLink, and while approvals are
+	// not attached.
+	mux.HandleFunc("POST /api/link/permission", linkAuth(h.linkPermissionOpen))
+	mux.HandleFunc("GET /api/link/permission/{id}", linkAuth(h.linkPermissionWait))
+	mux.HandleFunc("DELETE /api/link/permission/{id}", linkAuth(h.linkPermissionCancel))
+	mux.HandleFunc("POST /api/sessions/{id}/link/stop", requireLocalOrigin(h.linkSessionStop))
+	mux.HandleFunc("POST /api/sessions/{id}/link/prompt", requireLocalOrigin(h.linkSessionPrompt))
+	mux.HandleFunc("POST /api/sessions/link/bulk-prompt", requireLocalOrigin(h.linkBulkPrompt))
+	// link swarm (link_swarm.go): sessions' send/receive traffic and live file
+	// claims, read-only; the relay queues a `message` command for the SENDING
+	// session's mod behind the origin fence.
+	mux.HandleFunc("POST /api/sessions/{id}/link/message", requireLocalOrigin(h.linkSessionMessage))
+	mux.HandleFunc("GET /api/swarm/messages", h.swarmMessages)
+	mux.HandleFunc("GET /api/swarm/claims", h.swarmClaims)
+	// plan in the terminal (link_plan.go, decision D5): the daemon owns plan
+	// state and its parser, the mod draws. Same token, same 503.
+	mux.HandleFunc("GET /api/link/plan", linkAuth(h.linkPlanGet))
+	mux.HandleFunc("POST /api/link/plan/select", linkAuth(h.linkPlanSelect))
+	mux.HandleFunc("POST /api/link/plan/tick", linkAuth(h.linkPlanTick))
+	mux.HandleFunc("POST /api/link/plan/run", linkAuth(h.linkPlanRun))
+	mux.HandleFunc("POST /api/link/plan/drift", linkAuth(h.linkPlanDrift))
 
 	// process liveness + kill (phase 4 step-07+)
-	mux.HandleFunc("POST /api/hooks/session-start", requireLocalOrigin(h.hookSessionStart))
+	mux.HandleFunc("POST /api/hooks/session-start", requireLocalOrigin(hookAuth(h.hookSessionStart)))
 	mux.HandleFunc("POST /api/sessions/{id}/kill", requireLocalOrigin(h.KillSession))
 	// graceful stop — ends the session as 'completed', not 'killed'; also the
 	// only way to close a zombie row with no known PID.
@@ -268,14 +375,24 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	mux.HandleFunc("GET /api/system/hooks", h.listSystemHooks)
 	mux.HandleFunc("GET /api/system/commands", h.listSystemCommands)
 	mux.HandleFunc("GET /api/system/overlays", h.listSystemOverlays)
+	// mods audit (mods.go): the cached `claude plugin validate` result per mod.
+	// Rescan re-runs the validator — a CLI spawn — so it is local-origin only.
+	mux.HandleFunc("GET /api/system/mods", h.listSystemMods)
+	mux.HandleFunc("GET /api/system/mods/{id}", h.getSystemMod)
+	mux.HandleFunc("POST /api/system/mods/rescan", requireLocalOrigin(h.rescanSystemMods))
 
 	// worktree janitor inventory (worktrees.go): live checkouts + the sweep
 	// journal. Read-only on purpose — the janitor owns the decision, this shows
 	// what it decided.
 	mux.HandleFunc("GET /api/worktrees", h.listWorktrees)
+	// worktree cleanup (worktree_cleanup.go): the operator's click on the
+	// Needs-you card, the ONLY way a keep-unmerged worktree is removed, salvage
+	// branch first. Local-origin only: it deletes checkouts.
+	mux.HandleFunc("POST /api/worktree-cleanup/{id}/apply", requireLocalOrigin(h.applyWorktreeCleanup))
 	// promotion & drift detector — read-only analysis over the registry
 	// (system_insights.go). Display-only: promotion stays a manual flow.
 	mux.HandleFunc("GET /api/system/insights", h.systemInsights)
+	mux.HandleFunc("GET /api/system/skill-audit/report", h.systemSkillAuditReport)
 
 	// phase 4: system, Stage 2 write surface (step-09) — agents/skills PUT +
 	// rollback through internal/sysedit. Same D4 origin hardening as the
@@ -312,8 +429,10 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	// specific and win) + the graphify/architecture static jails. The jails
 	// register method-less so the handler can 405 non-GET/HEAD itself: a
 	// "GET …" pattern would let other methods fall through to the "/" SPA
-	// catch-all instead.
-	mux.HandleFunc("/api/projects/{id}/serena/{rest...}", h.serenaProxy)
+	// catch-all instead. The proxy relays any method to serena's own API, which
+	// has state-changing endpoints, so every non-read (and any upgrade) carries
+	// the D4 origin fence; GET/HEAD stay unfenced like every other read.
+	mux.HandleFunc("/api/projects/{id}/serena/{rest...}", requireLocalOriginUnlessRead(h.serenaProxy))
 	mux.HandleFunc("/api/projects/{id}/graphify/{rest...}", h.graphifyStatic)
 	mux.HandleFunc("/api/projects/{id}/architecture/{rest...}", h.architectureStatic)
 	// More specific than the static jail, so POST …/rebuild wins over {rest...}.
@@ -345,6 +464,21 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	mux.HandleFunc("GET /api/routines/{id}/runs", h.listRoutineRuns)
 	mux.HandleFunc("POST /api/hooks/routine/{id}/{token}", h.hookRoutine)
 
+	// inbox triage agent: recorded single-flight triage runs + their verdicts.
+	// Start and undo are mutating, so they carry the D4 origin fence; every
+	// route answers 503 until the daemon attaches the service.
+	mux.HandleFunc("POST /api/triage/runs", requireLocalOrigin(h.startTriageRun))
+	mux.HandleFunc("GET /api/triage/runs", h.listTriageRuns)
+	mux.HandleFunc("GET /api/triage/runs/active", h.activeTriageRun)
+	mux.HandleFunc("GET /api/triage/runs/{id}", h.getTriageRun)
+	mux.HandleFunc("GET /api/triage/verdicts", h.listTriageVerdicts)
+	mux.HandleFunc("POST /api/triage/verdicts/{id}/undo", requireLocalOrigin(h.undoTriageVerdict))
+	// accept a suggestion (claim-first); accept-all is a literal path and never
+	// matches the {id}/accept pattern (different segment count).
+	mux.HandleFunc("POST /api/triage/verdicts/accept-all", requireLocalOrigin(h.acceptAllTriageVerdicts))
+	mux.HandleFunc("POST /api/triage/verdicts/{id}/accept", requireLocalOrigin(h.acceptTriageVerdict))
+	mux.HandleFunc("GET /api/triage/audit", h.getTriageAudit)
+
 	// fusion phase 11: permission presets — a project's human-readable policy
 	// (unrestricted | approval-required | locked-down + per-category overrides)
 	// compiled into managed auto-approve rules. GET reads the effective policy;
@@ -364,23 +498,76 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	// phase-run mechanism. Route is intentionally absent (→ 404).
 	mux.HandleFunc("GET /api/epics", h.listEpics)
 	mux.HandleFunc("POST /api/epics/{taskId}/lifecycle", requireLocalOrigin(h.epicLifecycle))
+	mux.HandleFunc("GET /api/epics/{taskId}/decisions", h.getEpicDecisions)
+	mux.HandleFunc("GET /api/epics/{taskId}/evidence", h.getEpicEvidence)
+	// verify-not-trust phase 4: answer a guard decision (answered on the phase).
+	mux.HandleFunc("POST /api/epics/{taskId}/phases/{phaseId}/decisions/{decisionId}", requireLocalOrigin(h.answerPhaseDecision))
+	mux.HandleFunc("POST /api/epics/{taskId}/phases/{phaseId}/decisions/{decisionId}/needs/{index}", requireLocalOrigin(h.markAccessNeed))
 	mux.HandleFunc("GET /api/epics/{taskId}/docs", h.getPlanDoc)
 	mux.HandleFunc("PUT /api/epics/{taskId}/docs", requireLocalOrigin(h.putPlanDoc))
 	mux.HandleFunc("PATCH /api/epics/{taskId}/docs", requireLocalOrigin(h.patchPlanDoc))
+	// The "In plain words" tabs (plain.go): GET serves a cached retelling, POST
+	// generates one with a headless run when it is missing.
+	mux.HandleFunc("GET /api/epics/{taskId}/plain", h.getPlain)
+	mux.HandleFunc("POST /api/epics/{taskId}/plain", requireLocalOrigin(h.postPlain))
+	// Which terminal sessions have this plan open (link_plan.go) — a plain read.
+	mux.HandleFunc("GET /api/epics/{taskId}/terminal-sessions", h.terminalSessions)
 	// interactive planning v2 phase 5: run ONE plan phase headlessly in an
 	// isolated worktree straight from its phase doc (no board task). 503 until
 	// AttachPhaseRun wires the service.
 	mux.HandleFunc("POST /api/epics/{taskId}/phases/{phaseId}/run", requireLocalOrigin(h.runPhase))
 	mux.HandleFunc("POST /api/epics/{taskId}/phases/{phaseId}/run/cancel", requireLocalOrigin(h.cancelPhaseRun))
+	// "Verify again" (phase_reverify.go): grade a finished phase's existing run
+	// branch with the read-only verifier — no executor, nothing a run owns changes.
+	mux.HandleFunc("POST /api/epics/{taskId}/phases/{phaseId}/verify", requireLocalOrigin(h.reverifyPhase))
+	// "Check test-first" (phase_tdd_check.go): run the deterministic test-first
+	// check on a phase that carries no verdict, without a decision to answer.
+	mux.HandleFunc("POST /api/epics/{taskId}/phases/{phaseId}/tdd-check", requireLocalOrigin(h.checkPhaseTDD))
+	// Accept an inconclusive verdict with a reason (phase_verify_accept.go): writes
+	// only the acceptance beside the verdict, never the verdict itself.
+	mux.HandleFunc("POST /api/epics/{taskId}/phases/{phaseId}/verify/accept", requireLocalOrigin(h.acceptPhaseVerify))
 	// Why a run achieved nothing (derived outcome + deterministic blockers), and
 	// the escape hatch for the branch-dirty 409 the run endpoint returns.
 	mux.HandleFunc("GET /api/epics/{taskId}/phases/{phaseId}/diagnosis", h.phaseDiagnosis)
+	// The one answer per phase (phase_state.go): one blocker, one next action and
+	// whether it can be taken now; and the close-phase action for a phase whose
+	// work already reached the default branch by another road.
+	mux.HandleFunc("GET /api/epics/{taskId}/phases/{phaseId}/state", h.getPhaseState)
+	mux.HandleFunc("POST /api/epics/{taskId}/phases/{phaseId}/close", requireLocalOrigin(h.closePhase))
+	mux.HandleFunc("POST /api/epics/{taskId}/phases/{phaseId}/skip", requireLocalOrigin(h.skipPhase))
 	mux.HandleFunc("DELETE /api/epics/{taskId}/phases/{phaseId}/branch", requireLocalOrigin(h.deletePhaseRunBranch))
+	// Phase landing (phase_landing.go): the Review screen's evidence for a finished
+	// run, and the push / push+PR exit. Land is the only one that mutates.
+	mux.HandleFunc("GET /api/epics/{taskId}/phases/{phaseId}/review", h.getPhaseReview)
+	mux.HandleFunc("POST /api/epics/{taskId}/phases/{phaseId}/land", requireLocalOrigin(h.landPhase))
+	// The review stage's rows (reviews.go): a phase's own reviews, the plan branch
+	// reviews the Inbox lists, and their acknowledgement.
+	mux.HandleFunc("GET /api/epics/{taskId}/phases/{phaseId}/reviews", h.listPhaseReviews)
+	// Review findings as data (migration 0123): the doc's kind: review rounds.
+	mux.HandleFunc("GET /api/epics/{taskId}/phases/{phaseId}/findings", h.listPhaseFindings)
+	mux.HandleFunc("GET /api/reviews", h.listReviews)
+	// Review handovers by cause — spec | executor | incomplete — overall, per
+	// project and per plan (reviews_handovers.go, migration 0145).
+	mux.HandleFunc("GET /api/reviews/handovers", h.reviewHandovers)
+	mux.HandleFunc("POST /api/reviews/{id}/ack", requireLocalOrigin(h.ackReview))
+	// Read the phase's change-request status now (phase_landing_refresh.go) — the
+	// manual twin of the daemon's landpoll ticker.
+	mux.HandleFunc("POST /api/epics/{taskId}/phases/{phaseId}/landing/refresh", requireLocalOrigin(h.refreshPhaseLanding))
+	// Reopen a finished phase (phase_reopen.go): ledger row + untick the named
+	// criteria in the doc; the GET serves the history and the ticked labels.
+	mux.HandleFunc("POST /api/epics/{taskId}/phases/{phaseId}/reopen", requireLocalOrigin(h.reopenPhase))
+	mux.HandleFunc("GET /api/epics/{taskId}/phases/{phaseId}/reopens", h.listPhaseReopens)
+	// Where the phase's agent said it changed course (workaround_hits.go) — a
+	// plain read; the epic payload carries the same list per phase.
+	mux.HandleFunc("GET /api/epics/{taskId}/phases/{phaseId}/workaround-hits", h.listWorkaroundHits)
 	// The cleanup action behind phasediag's orphan-branch blocker: a swarm/phase-<id>
 	// branch whose id matches no phase row — work stranded under a previous id
 	// generation, which the phase-scoped route above structurally cannot name. Kept a
 	// SIBLING route so that route stays incapable of naming an arbitrary branch.
 	mux.HandleFunc("DELETE /api/epics/{taskId}/orphan-branch", requireLocalOrigin(h.deleteOrphanBranch))
+	// Its keep-the-work twin (orphan_land.go): push the same branch and open a
+	// change request, through the same resolveOrphanBranch gate.
+	mux.HandleFunc("POST /api/epics/{taskId}/orphan-branch/land", requireLocalOrigin(h.landOrphanBranch))
 	// Plan runs: hand the WHOLE plan to one agent (one headless session driving
 	// core's run-plan skill), state on plan_runs. 503 until AttachPlanRun wires
 	// the service.
@@ -413,6 +600,10 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	// .../memory/file is more specific than .../memory so it wins the match.
 	mux.HandleFunc("GET /api/projects/{id}/memory", h.listMemory)
 	mux.HandleFunc("GET /api/projects/{id}/memory/file", h.getMemoryFile)
+	// memory-engineering phase 1: the stale-fact lint — auto-memory lines that
+	// claim a PR is open when the project's git history carries its merge.
+	// Read-only; the same report `swarmery memory lint` prints and R13 fires on.
+	mux.HandleFunc("GET /api/projects/{id}/memory/lint", h.lintMemory)
 	mux.HandleFunc("PUT /api/projects/{id}/memory/file", requireLocalOrigin(h.putMemoryFile))
 	// agent-memory phase 3: consolidate the always-loaded auto-memory index.
 	// Not project-scoped — the handle is the auto-memory DIRECTORY, and the
@@ -461,6 +652,15 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	// never spawns a process). Single-flight per account; same D4 origin
 	// hardening because it spends a CLI invocation and writes the verdict row.
 	mux.HandleFunc("POST /api/accounts/{account}/probe", requireLocalOrigin(h.probeAccountHandler))
+	// The account circuit breaker (alerts.go). GET /api/alerts is the read side:
+	// the unresolved findings the operator must act on — today an open breaker —
+	// which the Inbox renders as its `alert` kind; read-only and unfenced. The
+	// resume POST is "Probe & resume": it runs BOTH probe stages (the second one
+	// is a real model call) and closes the breaker only when the account can run
+	// again — same D4 origin hardening, because it spends a CLI invocation and
+	// re-opens admission for the account.
+	mux.HandleFunc("GET /api/alerts", h.listAlerts)
+	mux.HandleFunc("POST /api/accounts/{account}/breaker/resume", requireLocalOrigin(h.resumeAccountBreaker))
 	mux.HandleFunc("GET /api/projects/{id}/account", h.projectAccount)
 	mux.HandleFunc("PUT /api/projects/{id}/account", requireLocalOrigin(h.putProjectAccount))
 
@@ -479,6 +679,14 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	// ?cwd allow-list (registered project path OR live worktree_path) lives in
 	// term.go; both run before the upgrade.
 	mux.HandleFunc("GET /api/term/ws", h.term)
+
+	// Phase 4 (registry + reattach): the open-terminal roster and explicit
+	// close. requireLocalOrigin — the same fence every other daemon-only
+	// list/write carries, NOT the ws upgrade's stricter dashboard-session
+	// gate (session.go); the terminal's own Attach/Detach security still
+	// runs entirely inside the ws upgrade above.
+	mux.HandleFunc("GET /api/term/sessions", requireLocalOrigin(h.listTermSessions))
+	mux.HandleFunc("DELETE /api/term/sessions/{id}", requireLocalOrigin(h.deleteTermSession))
 
 	// fusion phase 18: system hub — the catalog-wide extension of the agent-hub
 	// pattern grouped by ROLE (system_hub.go). Aggregation over the existing
@@ -504,4 +712,43 @@ func Routes(mux *http.ServeMux, h *Handler) {
 	mux.HandleFunc("GET /api/connectors", h.connectors)
 	mux.HandleFunc("POST /api/connectors", requireLocalOrigin(h.addConnector))
 	mux.HandleFunc("DELETE /api/connectors/{name}", requireLocalOrigin(h.removeConnector))
+
+	// shared resource pool: the settings store (internal/poolcfg) — values in
+	// force with their source, one-key writes and resets, the change log and
+	// the machine's recommended preset (resource_pool.go). EVERY route, reads
+	// included, is behind requireDashboardSession: the operator's dashboard
+	// only, never link auth, which an agent session may hold through
+	// `swarmery api`. A pool route added later must carry the same fence.
+	mux.HandleFunc("GET /api/resource-pool", requireDashboardSession(h.getResourcePool))
+	mux.HandleFunc("GET /api/resource-pool/settings", requireDashboardSession(h.getResourceSettings))
+	mux.HandleFunc("GET /api/resource-pool/settings/log", requireDashboardSession(h.getResourceSettingsLog))
+	mux.HandleFunc("GET /api/resource-pool/settings/recommended", requireDashboardSession(h.getResourceRecommended))
+	mux.HandleFunc("POST /api/resource-pool/settings/recommended", requireDashboardSession(h.applyResourceRecommended))
+	mux.HandleFunc("PUT /api/resource-pool/settings/{key}", requireDashboardSession(h.putResourceSetting))
+	mux.HandleFunc("DELETE /api/resource-pool/settings/{key}", requireDashboardSession(h.deleteResourceSetting))
+
+	// the heavy-command lease (Phase 4, heavy-command-lease): an agent session
+	// asking for workers while a command runs, authenticated the same way
+	// `swarmery api`/the hooks are (requireLocalOrigin: link auth with no
+	// Origin, or the daemon's own dashboard session). Unlike /api/resource-pool
+	// this family IS callable from inside a session — it is what the cpu-cap
+	// shim calls through `swarmery lease`.
+	mux.HandleFunc("POST /api/lease/acquire", requireLocalOrigin(h.leaseAcquire))
+	mux.HandleFunc("POST /api/lease/release", requireLocalOrigin(h.leaseRelease))
+
+	// host metrics (phase-2-host-metrics-api): how much of the machine
+	// Swarmery itself uses right now, and how much is free. Same fence as
+	// the pool routes above — the operator's dashboard only.
+	mux.HandleFunc("GET /api/system/resources", requireDashboardSession(h.getSystemResources))
+
+	// daemon settings (internal/settings): every SWARMERY_* key the daemon
+	// reads with its value in force, one-key writes and resets of the editable
+	// ones, the change log, and the read-only project/phase catalogue
+	// (daemon_settings.go). Same fence as the pool: EVERY route, reads included,
+	// is behind requireDashboardSession — this is a write path to daemon config.
+	mux.HandleFunc("GET /api/settings/daemon", requireDashboardSession(h.getDaemonSettings))
+	mux.HandleFunc("GET /api/settings/daemon/log", requireDashboardSession(h.getDaemonSettingsLog))
+	mux.HandleFunc("PUT /api/settings/daemon/{env}", requireDashboardSession(h.putDaemonSetting))
+	mux.HandleFunc("DELETE /api/settings/daemon/{env}", requireDashboardSession(h.deleteDaemonSetting))
+	mux.HandleFunc("GET /api/settings/catalog", requireDashboardSession(h.getSettingsCatalog))
 }

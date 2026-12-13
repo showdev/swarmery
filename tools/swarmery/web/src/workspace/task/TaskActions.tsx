@@ -19,10 +19,17 @@
 // breaks the review loop" as the high-impact risk of this phase; the tests next
 // to this file are the mitigation.
 
-import { useEffect, useState } from 'react';
+import { Trans, useLingui } from '@lingui/react/macro';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { BoardColumn, BoardTask } from '../../api/types';
-import type { PatchBoardTaskInput } from '../../api';
-import { discardBoardTask, landBoardTask, rerunBoardTask, verifyBoardTask } from '../../api';
+import type { CloseNoChangeReason, PatchBoardTaskInput } from '../../api';
+import {
+  closeBoardTaskNoChange,
+  discardBoardTask,
+  landBoardTask,
+  rerunBoardTask,
+  verifyBoardTask,
+} from '../../api';
 import { ConfirmDialog } from '../../components/ui';
 import {
   BOARD_COLUMNS,
@@ -31,6 +38,7 @@ import {
   laneOf,
   LANE_TITLES,
 } from '../boardModel';
+import { safeHref } from '../../lib/safeHref';
 import { FieldLabel } from '../TaskFields';
 
 const BTN = 'rounded-lg px-3 py-1.5 text-[12px] transition-colors disabled:opacity-40';
@@ -51,6 +59,24 @@ function reviewable(task: BoardTask): boolean {
   return task.boardColumn === 'in_review' || task.boardColumn === 'done';
 }
 
+/**
+ * Whether a card can be closed as "no change needed". Not while it runs (the
+ * server answers 409), and not once it is already filed in done or archived —
+ * there is nothing left to close.
+ */
+function closableNoChange(task: BoardTask): boolean {
+  const running = task.boardColumn === 'in_progress' || task.status === 'running';
+  return !running && task.boardColumn !== 'done' && task.boardColumn !== 'archived';
+}
+
+const CLOSE_REASONS: readonly CloseNoChangeReason[] = ['already_fixed', 'not_a_defect', 'duplicate'];
+
+const FIELD_LABEL = 'mb-1 block font-mono text-[10px] tracking-[0.1em] text-ink-faint uppercase';
+const ERROR_BOX =
+  'rounded-lg border border-red/25 bg-red/5 px-2.5 py-2 font-mono text-[11px] whitespace-pre-wrap text-red';
+const NOTE_BOX =
+  'rounded-lg border border-green/25 bg-green/5 px-2.5 py-2 font-mono text-[11px] break-all text-green';
+
 export function TaskActions({
   task,
   onPatch,
@@ -70,6 +96,7 @@ export function TaskActions({
    */
   onConfirming?: ((open: boolean) => void) | undefined;
 }): JSX.Element {
+  const { t } = useLingui();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [menu, setMenu] = useState(false);
@@ -86,6 +113,24 @@ export function TaskActions({
   const [reviewNote, setReviewNote] = useState<string | null>(null);
   const [confirmLand, setConfirmLand] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  // Close-no-change state. Inline, not a dialog: the operator writes evidence,
+  // and that reads better in place than in an overlay.
+  const [closeOpen, setCloseOpen] = useState(false);
+  const [closeReason, setCloseReason] = useState<CloseNoChangeReason>('already_fixed');
+  const [closeEvidence, setCloseEvidence] = useState('');
+  const [closeBusy, setCloseBusy] = useState(false);
+  const [closeError, setCloseError] = useState<string | null>(null);
+  const [closeNote, setCloseNote] = useState<string | null>(null);
+  const closeToggleRef = useRef<HTMLButtonElement>(null);
+  const closeReasonRef = useRef<HTMLSelectElement>(null);
+  const closeReasonId = useId();
+  const closeEvidenceId = useId();
+
+  // Opening the form moves focus into it, so a keyboard user lands on the
+  // first field rather than having to tab past the rest of the action bar.
+  useEffect(() => {
+    if (closeOpen) closeReasonRef.current?.focus();
+  }, [closeOpen]);
 
   const confirming = confirmDelete || confirmLand || confirmDiscard;
   useEffect(() => {
@@ -137,41 +182,83 @@ export function TaskActions({
     runReview(async () => {
       await verifyBoardTask(task.id);
       // 202: the verdict lands later, on a task_updated frame.
-      return 're-verification started — the verdict will appear here when it finishes';
+      return t`re-verification started — the verdict will appear here when it finishes`;
     });
   };
 
   const rerun = (): void => {
     const text = feedback.trim();
     if (text === '') {
-      setReviewError('feedback is required — a re-run with no notes would repeat the same work');
+      setReviewError(t`feedback is required — a re-run with no notes would repeat the same work`);
       return;
     }
     runReview(async () => {
       await rerunBoardTask(task.id, text);
       setFeedback('');
-      return 'sent back to todo with your feedback appended to the prompt';
+      return t`sent back to todo with your feedback appended to the prompt`;
     });
   };
 
   const land = (): void => {
     runReview(async () => {
       const res = await landBoardTask(task.id);
-      return `pull request opened: ${res.prUrl}`;
+      const prUrl = res.prUrl;
+      return t`pull request opened: ${prUrl}`;
     });
   };
 
   const discard = (): void => {
     runReview(async () => {
       const res = await discardBoardTask(task.id);
+      const branch = res.branch;
       return res.deleted
-        ? `branch ${res.branch} deleted — card archived`
-        : `branch ${res.branch} was already gone — card archived`;
+        ? t`branch ${branch} deleted — card archived`
+        : t`branch ${branch} was already gone — card archived`;
     });
   };
 
-  const pauseLabel = task.userPaused ? '▶ Resume' : '❙❙ Pause';
+  const reasonLabels: Record<CloseNoChangeReason, string> = {
+    already_fixed: t`already fixed`,
+    not_a_defect: t`not a defect`,
+    duplicate: t`duplicate`,
+  };
+
+  const cancelClose = (): void => {
+    setCloseOpen(false);
+    setCloseReason('already_fixed');
+    setCloseEvidence('');
+    setCloseError(null);
+    closeToggleRef.current?.focus();
+  };
+
+  /**
+   * Closes the card with no change. The server's 4xx sentence is shown
+   * verbatim, as the review actions do; on success the board's WS frame moves
+   * the card to done, which also hides this action.
+   */
+  const closeNoChange = (): void => {
+    const evidence = closeEvidence.trim();
+    if (evidence === '') return;
+    setCloseBusy(true);
+    setCloseError(null);
+    setCloseNote(null);
+    closeBoardTaskNoChange(task.id, { reason: closeReason, evidence })
+      .then(() => {
+        setCloseOpen(false);
+        setCloseEvidence('');
+        setCloseReason('already_fixed');
+        setCloseNote(t`closed with no change needed — card moved to done`);
+      })
+      .catch((e: unknown) => setCloseError(e instanceof Error ? e.message : String(e)))
+      .finally(() => setCloseBusy(false));
+  };
+
+  const pauseLabel = task.userPaused ? t`▶ Resume` : t`❙❙ Pause`;
+  const externalId = task.externalId;
+  const taskBranch = task.branch ?? '—';
+  const taskTitle = task.title;
   const togglePause = (): void => run({ userPaused: !task.userPaused });
+  const resultHref = safeHref(task.resultNote);
 
   return (
     <div className="flex flex-col gap-2 border-t border-line px-4 py-3">
@@ -191,12 +278,26 @@ export function TaskActions({
           * making it the thing the lane is for. */}
         {task.boardColumn === 'done' && (
           <button type="button" onClick={() => setReviewOpen((v) => !v)} className={PLAIN}>
-            ◇ Review…
+            <Trans>◇ Review…</Trans>
+          </button>
+        )}
+        {closableNoChange(task) && (
+          <button
+            ref={closeToggleRef}
+            type="button"
+            aria-expanded={closeOpen}
+            onClick={() => (closeOpen ? cancelClose() : setCloseOpen(true))}
+            title={t`close the card without a change — already fixed, not a defect, or a duplicate`}
+            className={PLAIN}
+          >
+            {/* A colon, not an em dash: the modal's never-run test reads any
+              * em dash in the body as a placeholder standing in for a fact. */}
+            <Trans>Close: no change needed</Trans>
           </button>
         )}
         <button
           type="button"
-          aria-label="more actions"
+          aria-label={t`more actions`}
           aria-expanded={menu}
           onClick={() => setMenu((v) => !v)}
           className={`${PLAIN} ml-auto`}
@@ -208,10 +309,10 @@ export function TaskActions({
       {menu && (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-2">
           <label className="flex items-center gap-1.5 font-mono text-[10.5px] text-ink-faint">
-            move to
+            <Trans>move to</Trans>
             <select
               value={task.boardColumn}
-              aria-label="move task to column"
+              aria-label={t`move task to column`}
               onChange={(e) => {
                 const to = e.target.value as BoardColumn;
                 if (to !== task.boardColumn) run({ boardColumn: to });
@@ -227,7 +328,7 @@ export function TaskActions({
                   ))}
                 </optgroup>
               ))}
-              <optgroup label="History">
+              <optgroup label={t`History`}>
                 {HISTORY_COLUMNS.map((c) => (
                   <option key={c} value={c}>
                     {COLUMN_LABELS[c]}
@@ -243,7 +344,7 @@ export function TaskActions({
               onClick={() => run({ boardColumn: 'archived' })}
               className={PLAIN}
             >
-              Archive
+              <Trans>Archive</Trans>
             </button>
           )}
           <button type="button" disabled={busy} onClick={togglePause} className={PLAIN}>
@@ -260,16 +361,83 @@ export function TaskActions({
             }}
             className={`${DANGER} ml-auto`}
           >
-            Delete
+            <Trans>Delete</Trans>
           </button>
         </div>
       )}
 
       {error !== null && <div className="font-mono text-[10.5px] text-red">{error}</div>}
 
+      {closeOpen && closableNoChange(task) && (
+        <form
+          aria-label={t`close with no change needed`}
+          onSubmit={(e) => {
+            e.preventDefault();
+            closeNoChange();
+          }}
+          className="mt-1 flex flex-col gap-2 border-t border-line pt-3"
+        >
+          <div>
+            <label htmlFor={closeReasonId} className={FIELD_LABEL}>
+              <Trans>reason</Trans>
+            </label>
+            <select
+              id={closeReasonId}
+              ref={closeReasonRef}
+              value={closeReason}
+              onChange={(e) => setCloseReason(e.target.value as CloseNoChangeReason)}
+              className="rounded-md border border-line bg-field px-1.5 py-[3px] font-mono text-[11px] text-ink-dim outline-none focus:border-ink-dim"
+            >
+              {CLOSE_REASONS.map((r) => (
+                <option key={r} value={r}>
+                  {reasonLabels[r]}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label htmlFor={closeEvidenceId} className={FIELD_LABEL}>
+              <Trans>evidence</Trans>
+            </label>
+            <textarea
+              id={closeEvidenceId}
+              value={closeEvidence}
+              onChange={(e) => setCloseEvidence(e.target.value)}
+              rows={3}
+              required
+              placeholder={t`what shows no change is needed — the fixing commit, the duplicate card, the reasoning`}
+              className="w-full resize-y rounded-[8px] border border-line bg-field px-2.5 py-1.5 font-mono text-[11.5px] leading-relaxed text-ink outline-none focus:border-ink-dim"
+            />
+          </div>
+          {closeError !== null && (
+            <div role="alert" className={ERROR_BOX}>
+              {closeError}
+            </div>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="submit"
+              disabled={closeBusy || closeEvidence.trim() === ''}
+              title={
+                closeEvidence.trim() === ''
+                  ? t`write the evidence first — a close with no evidence cannot be audited`
+                  : t`close the card and move it to done`
+              }
+              className={PRIMARY}
+            >
+              <Trans>Confirm</Trans>
+            </button>
+            <button type="button" onClick={cancelClose} className={PLAIN}>
+              <Trans>Cancel</Trans>
+            </button>
+          </div>
+        </form>
+      )}
+      {closeNote !== null && <div className={NOTE_BOX}>{closeNote}</div>}
+
       {reviewOpen && reviewable(task) && (
         <div className="mt-1 flex flex-col gap-2 border-t border-line pt-3">
-          <FieldLabel>review</FieldLabel>
+          <FieldLabel>{t`review`}</FieldLabel>
 
           {/* A card whose worktree was reclaimed cannot be re-graded — the
             * verifier has nothing to run against. Disabled WITH the reason,
@@ -281,16 +449,16 @@ export function TaskActions({
               onClick={reverify}
               title={
                 task.worktreePath === null
-                  ? 'the worktree was reclaimed, so there is nothing left to grade — re-run the card instead'
-                  : 'run verification again against the worktree'
+                  ? t`the worktree was reclaimed, so there is nothing left to grade — re-run the card instead`
+                  : t`run verification again against the worktree`
               }
               className={PLAIN}
             >
-              Re-verify
+              <Trans>Re-verify</Trans>
             </button>
             {task.worktreePath === null && (
               <span className="font-mono text-[10px] text-ink-faint">
-                worktree reclaimed — nothing to re-grade
+                <Trans>worktree reclaimed — nothing to re-grade</Trans>
               </span>
             )}
           </div>
@@ -298,13 +466,13 @@ export function TaskActions({
           {/* Re-run needs its notes before it can do anything, so the textarea
             * sits with the button rather than behind a dialog. */}
           <div>
-            <FieldLabel>reviewer feedback</FieldLabel>
+            <FieldLabel>{t`reviewer feedback`}</FieldLabel>
             <textarea
               value={feedback}
               onChange={(e) => setFeedback(e.target.value)}
               rows={3}
-              aria-label="reviewer feedback"
-              placeholder="what to fix on the next pass — appended to the prompt"
+              aria-label={t`reviewer feedback`}
+              placeholder={t`what to fix on the next pass — appended to the prompt`}
               className="w-full resize-y rounded-[8px] border border-line bg-field px-2.5 py-1.5 font-mono text-[11.5px] leading-relaxed text-ink outline-none focus:border-ink-dim"
             />
           </div>
@@ -327,12 +495,12 @@ export function TaskActions({
               onClick={() => setConfirmLand(true)}
               title={
                 task.branch === null
-                  ? 'this card has no run branch — there is nothing to push'
-                  : 'push the branch and open a pull request'
+                  ? t`this card has no run branch — there is nothing to push`
+                  : t`push the branch and open a pull request`
               }
               className={PRIMARY}
             >
-              Land
+              <Trans>Land</Trans>
             </button>
             <button
               type="button"
@@ -340,12 +508,12 @@ export function TaskActions({
               onClick={rerun}
               title={
                 feedback.trim() === ''
-                  ? 'write the feedback first — a re-run with no notes repeats the same work'
-                  : 'append the feedback to the prompt and send the card back to todo'
+                  ? t`write the feedback first — a re-run with no notes repeats the same work`
+                  : t`append the feedback to the prompt and send the card back to todo`
               }
               className={PLAIN}
             >
-              Re-run with feedback
+              <Trans>Re-run with feedback</Trans>
             </button>
             <button
               type="button"
@@ -353,7 +521,7 @@ export function TaskActions({
               onClick={() => setConfirmDiscard(true)}
               className={`${DANGER} ml-auto`}
             >
-              Discard
+              <Trans>Discard</Trans>
             </button>
           </div>
 
@@ -361,9 +529,9 @@ export function TaskActions({
             * line on a no-op exit, so it is only linked when it IS a URL. */}
           {task.resultNote !== null && task.resultNote !== '' && (
             <div className="font-mono text-[10.5px] break-all text-ink-dim">
-              {task.resultNote.startsWith('http') ? (
+              {resultHref !== null ? (
                 <a
-                  href={task.resultNote}
+                  href={resultHref}
                   target="_blank"
                   rel="noreferrer"
                   className="underline transition-colors hover:text-ink"
@@ -378,16 +546,17 @@ export function TaskActions({
 
           <ConfirmDialog
             open={confirmLand}
-            title={`Land ${task.externalId}?`}
-            confirmLabel="land"
+            title={t`Land ${externalId}?`}
+            confirmLabel={t`land`}
             busy={reviewBusy}
             onConfirm={land}
             onCancel={() => setConfirmLand(false)}
           >
-            Pushes <span className="font-mono text-[12px] text-ink">{task.branch ?? '—'}</span> to{' '}
-            <span className="font-mono text-[12px] text-ink">origin</span> and opens a pull request
-            with <span className="font-mono">gh</span>, then moves the card to done. The branch is
-            kept.
+            <Trans>
+              Pushes <span className="font-mono text-[12px] text-ink">{taskBranch}</span> to{' '}
+              <span className="font-mono text-[12px] text-ink">origin</span> and opens a pull request with{' '}
+              <span className="font-mono">gh</span>, then moves the card to done. The branch is kept.
+            </Trans>
             {reviewError !== null && (
               <div className="mt-2.5 rounded-lg border border-red/25 bg-red/5 px-2.5 py-2 font-mono text-[11px] whitespace-pre-wrap text-red">
                 {reviewError}
@@ -397,16 +566,17 @@ export function TaskActions({
 
           <ConfirmDialog
             open={confirmDiscard}
-            title={`Discard ${task.externalId}?`}
-            confirmLabel="discard"
+            title={t`Discard ${externalId}?`}
+            confirmLabel={t`discard`}
             danger
             busy={reviewBusy}
             onConfirm={discard}
             onCancel={() => setConfirmDiscard(false)}
           >
-            Deletes the branch{' '}
-            <span className="font-mono text-[12px] text-ink">{task.branch ?? '—'}</span> and every
-            commit on it, reclaims the worktree, and archives the card. The work is not recoverable.
+            <Trans>
+              Deletes the branch <span className="font-mono text-[12px] text-ink">{taskBranch}</span> and every
+              commit on it, reclaims the worktree, and archives the card. The work is not recoverable.
+            </Trans>
             {reviewError !== null && (
               <div className="mt-2.5 rounded-lg border border-red/25 bg-red/5 px-2.5 py-2 font-mono text-[11px] whitespace-pre-wrap text-red">
                 {reviewError}
@@ -418,8 +588,8 @@ export function TaskActions({
 
       <ConfirmDialog
         open={confirmDelete}
-        title={`Delete ${task.externalId}?`}
-        confirmLabel="delete"
+        title={t`Delete ${externalId}?`}
+        confirmLabel={t`delete`}
         danger
         busy={deleting}
         onConfirm={remove}
@@ -428,9 +598,11 @@ export function TaskActions({
           setDeleteError(null);
         }}
       >
-        <span className="font-mono text-[12px] text-ink">{task.title}</span> is removed permanently
-        — this cannot be undone. To keep it out of the way without losing it, use{' '}
-        <span className="font-mono">Archive</span> instead.
+        <Trans>
+          <span className="font-mono text-[12px] text-ink">{taskTitle}</span> is removed permanently — this
+          cannot be undone. To keep it out of the way without losing it, use{' '}
+          <span className="font-mono">Archive</span> instead.
+        </Trans>
         {deleteError !== null && (
           <div className="mt-2.5 rounded-lg border border-red/25 bg-red/5 px-2.5 py-2 font-mono text-[11px] text-red">
             {deleteError}
@@ -468,6 +640,7 @@ function PrimaryAction({
   onReview: () => void;
   reviewOpen: boolean;
 }): JSX.Element {
+  const { t } = useLingui();
   switch (task.boardColumn) {
     case 'triage':
       return (
@@ -475,10 +648,10 @@ function PrimaryAction({
           type="button"
           disabled={busy}
           onClick={onRun}
-          title="accept into the Working queue — the dispatcher picks it up"
+          title={t`accept into the Working queue — the dispatcher picks it up`}
           className={PRIMARY}
         >
-          ▶ Run
+          <Trans>▶ Run</Trans>
         </button>
       );
     case 'todo':
@@ -494,13 +667,13 @@ function PrimaryAction({
     case 'in_review':
       return (
         <button type="button" aria-expanded={reviewOpen} onClick={onReview} className={PRIMARY}>
-          ◇ Review…
+          <Trans>◇ Review…</Trans>
         </button>
       );
     case 'done':
       return (
         <button type="button" disabled={busy} onClick={onArchive} className={PRIMARY}>
-          Archive
+          <Trans>Archive</Trans>
         </button>
       );
     case 'archived':
@@ -509,10 +682,10 @@ function PrimaryAction({
           type="button"
           disabled={busy}
           onClick={onRestore}
-          title="put the card back in the Inbox"
+          title={t`put the card back in the Inbox`}
           className={PRIMARY}
         >
-          ↩ Restore
+          <Trans>↩ Restore</Trans>
         </button>
       );
   }

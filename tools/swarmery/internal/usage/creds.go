@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"time"
+
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/settings"
 )
 
 // Sentinel outcomes of LoadCreds. Neither is a failure the caller should log
@@ -39,10 +41,11 @@ const (
 	credentialsFile = ".credentials.json"
 	// keychainService is the macOS login-keychain item the CLI writes.
 	keychainService = "Claude Code-credentials"
-	// keychainTimeout bounds the `security` invocation so a keychain prompt
-	// can never wedge a dashboard poll.
-	keychainTimeout = 5 * time.Second
 )
+
+// keychainTimeout bounds the `security` invocation so a keychain prompt
+// can never wedge a dashboard poll.
+var keychainTimeout = 5 * time.Second
 
 // Creds is the operator's Claude OAuth credential. It never leaves this
 // package: it is not persisted, not logged, and not serialized into any API
@@ -140,7 +143,7 @@ type Source struct {
 // SWARMERY_USAGE_OAUTH=0 returns ErrDisabled before any source is touched, for
 // every account.
 func LoadCredsFor(ctx context.Context, src Source) (*Creds, error) {
-	if os.Getenv(oauthOptOutEnv) == "0" {
+	if settings.Getenv(oauthOptOutEnv) == "0" {
 		return nil, ErrDisabled
 	}
 	if c := storedCreds(src.Account); c != nil {

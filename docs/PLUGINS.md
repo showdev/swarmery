@@ -62,6 +62,7 @@ A component in a project's own `.claude/` **wins** over a plugin component with 
 - **Orchestration** — `@tech-lead` routes work by size (understand → plan → implement → independent review → close) across a 13-agent fleet: `planner`, `architect`, `researcher`, `implementation-agent`, `ui-developer`, `debugger`, `test-writer`, `test-runner`, `code-reviewer`, `security-auditor`, `verification-agent`, `system-improver` (see `plugins/core/AGENTS.md`).
 - **Everyday commands** — `/search`, `/find`, `/impact` (graph-aware with ripgrep fallback), `/code-quality`, `/test-coverage`, `/security-audit`, `/deps-check`, `/env-check`, `/migration-check`, `/refactor-plan`, `/run-plan`, `/new-feature-branch`, `/dashboard`, `/land`.
 - **Guardrails** — hooks for sensitive-file protection, approvals/liveness wiring for the control plane, and the graduation rule tooling that keeps components flowing project → pack → core.
+- **Test worker budget** — `test-worker-budget.sh` (Bash `PreToolUse`) finds test runs that would size their worker pool from the CPU count: jest, vitest, playwright, `go test`, `turbo`/`nx` runs, and `npm`/`pnpm`/`yarn`/`bun` scripts that start one of them. It rewrites the command to carry a limit (`--maxWorkers`, `--workers`, `--concurrency=1`, `--parallel=1`), or blocks it with the corrected command when no safe rewrite exists. The budget is `SWARMERY_TEST_WORKERS` (the daemon sets it per session; `off` disables the hook); without it, as in an interactive session, the default is `max(1, (CPUs − 2) / 4)`. `test-budget-notice.sh` (Bash `PostToolUse`/`PostToolUseFailure`) tells a daemon-run agent when the daemon's watchdog stopped one of its commands, and how to rerun it within the limit. Details: *Test worker budget* in `tools/swarmery/README.md`.
 
 **How to work with it.** Enabled everywhere by definition; a project without core is telemetry-only in the dashboard. Templates resolve project-first (`.claude/templates/` overrides the pack's `templates/`).
 
@@ -132,9 +133,9 @@ Per-session kill switches: `SWARMERY_GRAFT_PROMPT=0` and `SWARMERY_GRAFT_BLAST=0
 
 ---
 
-## architecture-pack — repo-wide architecture map
+## architecture-pack — architecture map and explainer pages
 
-**What it is.** The `/architecture-map` skill: produces `architecture-out/architecture-map.json` — a machine-readable contract with named layers, modules, and file-anchored end-to-end flows — plus a self-contained `architecture-map.html` viewer.
+**What it is.** Two self-contained HTML viewers. The `/architecture-map` skill produces `architecture-out/architecture-map.json` — a machine-readable contract with named layers, modules, and file-anchored end-to-end flows — plus a self-contained `architecture-map.html` viewer. The `/visualize` command (skill `visual-explainer`) turns a document or an explanation into one explainer page: a plain-language thesis, a diagram, chart or table per chapter, glossary tooltips and a details drawer.
 
 **Requires.** No extra CLI. Works standalone; when `graphify-out/graph.json` is present the skill uses it as a curated grouping source and falls back to direct repo exploration if it trails HEAD.
 
@@ -143,6 +144,7 @@ Per-session kill switches: `SWARMERY_GRAFT_PROMPT=0` and `SWARMERY_GRAFT_BLAST=0
 - **Machine contract** — `architecture-map.json` (schema v1) is consumed by agents that need a repo-wide mental model: layers, modules with `keyFiles`/`exports`/`dependencies`, and 5–10 named flows.
 - **Self-contained viewer** — `architecture-map.html` is rendered by the bundled `scripts/build.sh`; never write HTML by hand.
 - **Artifacts** land in `architecture-out/` (git-ignored by convention).
+- **Explainer pages** — `/visualize <doc.md>` starts from a shell that owns navigation, light/dark theming, the drawer, tooltips, tabs, a step-through player and scenario switches (a project can override it at `.claude/templates/explainer-shell.html`), then measures the page with `check.mjs` and `probe.js` at desktop and phone width in both themes, served by a loopback, one-page server. System fonts by default, so the file works offline. Needs `node`.
 
 **How to work with it.**
 1. Enable `architecture-pack` for the project (plugin toggles or `settings.json`).

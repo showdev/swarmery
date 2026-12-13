@@ -1,12 +1,13 @@
-// Desktop (≥1280px) right rail of the session detail (Redesign): usage blocks
-// first — MODELS (purple, share of tokens), AGENTS (blue, runs × duration),
-// SKILLS (amber, uses) — each in its own card with a per-row bar showing how
-// much it was used relative to the group's top entry. Then the CALL TREE (who
-// called what: skills → tools → subagents, recursive) and FILES CHANGED
-// aggregated per path (one row per file, +/− summed across all its edits,
-// sorted by churn). Everything is derived client-side from the already-loaded
-// detail — no extra API calls. Mobile keeps the SummaryChips strip instead.
+// The numbers behind the session, a fold under the Steps ledger (plan D-7): it goes
+// deeper than the rail beside the conversation. Context hogs, then usage blocks —
+// MODELS, AGENTS, SKILLS — each in its own card with a per-row bar showing how much it was
+// used relative to the group's top entry. Then the CALL TREE (who called what:
+// skills → tools → subagents, recursive) and FILES CHANGED aggregated per path
+// (one row per file, +/− summed across all its edits, sorted by churn). Category
+// gets no colour (handoff §4), so the bars are neutral. Everything is derived
+// client-side from the already-loaded detail — no extra API calls.
 
+import { Trans, useLingui } from '@lingui/react/macro';
 import { useMemo } from 'react';
 import type { Event, FileChange, Turn } from '../../api/types';
 import { fmtDurationMs, fmtTokens } from '../../lib/format';
@@ -14,7 +15,6 @@ import { subagentDescription, subagentName, skillName } from '../../lib/payload'
 import { buildCallTree } from '../../lib/calltree';
 import { CallTreeCard } from './CallTree';
 import { ContextHogsCard } from './ContextHogsCard';
-import { HandoffCard } from './HandoffCard';
 
 interface UsageRow {
   name: string;
@@ -176,20 +176,18 @@ function UsageBlock({
 
 export function DetailRail({
   sessionId,
-  handoff,
   turns,
   events,
   fileChanges,
   onShowDiffs,
 }: {
   sessionId: number;
-  /** Latest daemon-generated handoff brief for this session, or null. */
-  handoff: { path: string } | null | undefined;
   turns: Turn[];
   events: Event[];
   fileChanges: FileChange[];
   onShowDiffs: (path?: string) => void;
 }): JSX.Element | null {
+  const { t } = useLingui();
   const models = useMemo(() => deriveModels(turns), [turns]);
   const agents = useMemo(() => deriveAgents(events), [events]);
   const skills = useMemo(() => deriveSkillUsage(events), [events]);
@@ -197,7 +195,6 @@ export function DetailRail({
   const files = useMemo(() => aggregateFileChanges(fileChanges), [fileChanges]);
 
   if (
-    handoff == null &&
     models.length === 0 &&
     agents.length === 0 &&
     skills.length === 0 &&
@@ -208,17 +205,16 @@ export function DetailRail({
   }
 
   return (
-    <div className="flex min-w-0 flex-col gap-2.5">
-      {handoff != null && <HandoffCard sessionId={sessionId} handoffPath={handoff.path} />}
+    <div className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(280px,1fr))] items-start gap-2.5">
       <ContextHogsCard sessionId={sessionId} />
       {models.length > 0 && (
-        <UsageBlock label="models" labelTone="text-purple/70" barTone="bg-purple/60" rows={models} />
+        <UsageBlock label={t`models`} labelTone="text-ink-dim" barTone="bg-ink-dim/60" rows={models} />
       )}
       {agents.length > 0 && (
-        <UsageBlock label="agents" labelTone="text-blue/70" barTone="bg-blue/60" rows={agents} />
+        <UsageBlock label={t`agents`} labelTone="text-ink-dim" barTone="bg-ink-dim/60" rows={agents} />
       )}
       {skills.length > 0 && (
-        <UsageBlock label="skills" labelTone="text-amber/70" barTone="bg-amber/60" rows={skills} />
+        <UsageBlock label={t`skills`} labelTone="text-ink-dim" barTone="bg-ink-dim/60" rows={skills} />
       )}
 
       {tree.length > 0 && <CallTreeCard nodes={tree} />}
@@ -227,7 +223,7 @@ export function DetailRail({
         <div className="rounded-xl border border-line bg-surface px-4 py-3.5">
           <div className="mb-1 flex items-baseline justify-between">
             <span className="font-mono text-[10.5px] tracking-[0.08em] text-ink-dim uppercase">
-              files changed
+              <Trans>files changed</Trans>
             </span>
             <span className="font-mono text-[12px] font-bold text-ink">{files.length}</span>
           </div>

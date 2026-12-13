@@ -13,12 +13,16 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/cachecold"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/cost" // metrics hook (wave C)
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/redact"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/workaround"
 )
 
 // Stats counts rows created by one ingest run (idempotent re-runs report zeros).
@@ -122,6 +126,9 @@ func fileFrom(db *sql.DB, path, originRoot string) (Stats, error) {
 	if err := tx.Commit(); err != nil {
 		return stats, err
 	}
+	if err := confirmPendingAuthTrips(db, ing.pendingAuthTrips); err != nil {
+		return stats, err
+	}
 	return stats, nil
 }
 
@@ -197,6 +204,14 @@ type ingester struct {
 	// subagent whose sidechain is being processed (analytics phase 2), or ""
 	// for the main orchestrator transcript. Set at the top of processRecords.
 	agentName string
+	// agentLabel is the sidechain's dispatch description (meta.json), "" for
+	// the main chain — set by the caller before processRecords; it attributes
+	// a run-plan executor's prose to "Phase N" (workaround.go).
+	agentLabel string
+	// waResolved/waLink: the workaround hook's per-chain link, resolved once
+	// per processRecords call (workaround.go).
+	waResolved bool
+	waLink     workaround.Link
 
 	// pending tool_use calls awaiting their tool_result (keyed by toolu_… id).
 	pending map[string]*pendingTool
@@ -219,6 +234,15 @@ type ingester struct {
 	// contributes neither.
 	skipCapture     *bool
 	capturedTaskIDs []int64
+
+	// coldKind memoizes the session's billing channel for the cold-restart
+	// rule (cachecold.go); "" until the first new assistant turn asks.
+	coldKind cachecold.Kind
+
+	// pendingAuthTrips collects auth-kind breaker openings this batch deferred
+	// until a confirming probe (see limits.go's tripBreaker / pendingAuthTrip).
+	// Run by the caller (fileFrom, TailFile) after tx.Commit().
+	pendingAuthTrips []pendingAuthTrip
 }
 
 type pendingTool struct {
@@ -239,7 +263,7 @@ type pendingTool struct {
 func (in *ingester) upsertProjectAndSession(recs []record, mtime time.Time, sidechain bool) error {
 	var (
 		sessionUUID, cwd, branch, model, firstTS, lastTS string
-		title, firstPrompt                               string
+		title, firstPrompt, entrypoint                   string
 	)
 	for i := range recs {
 		r := &recs[i]
@@ -259,6 +283,9 @@ func (in *ingester) upsertProjectAndSession(recs []record, mtime time.Time, side
 			if branch == "" && r.GitBranch != "" {
 				branch = r.GitBranch
 			}
+			if entrypoint == "" && r.Entrypoint != "" {
+				entrypoint = r.Entrypoint
+			}
 		}
 		if sidechain {
 			continue
@@ -266,7 +293,7 @@ func (in *ingester) upsertProjectAndSession(recs []record, mtime time.Time, side
 		switch r.Type {
 		case "ai-title":
 			if r.AITitle != "" {
-				title = r.AITitle // latest wins (checkpoint snapshot semantics)
+				title = redact.All(r.AITitle) // latest wins (checkpoint snapshot semantics)
 			}
 		case "assistant":
 			if model == "" {
@@ -281,7 +308,7 @@ func (in *ingester) upsertProjectAndSession(recs []record, mtime time.Time, side
 				if json.Unmarshal(r.Message, &m) == nil {
 					var s string
 					if json.Unmarshal(m.Content, &s) == nil && s != "" {
-						firstPrompt = truncate(s, titleLimit)
+						firstPrompt = truncate(redact.All(s), titleLimit)
 					}
 				}
 			}
@@ -345,10 +372,10 @@ func (in *ingester) upsertProjectAndSession(recs []record, mtime time.Time, side
 
 		res, err := in.tx.Exec(
 			`INSERT INTO sessions (project_id, session_uuid, model, git_branch, cwd, status,
-			                       started_at, ended_at, title, source, account)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'jsonl', ?)`,
+			                       started_at, ended_at, title, source, account, entrypoint)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'jsonl', ?, ?)`,
 			in.projectID, sessionUUID, nullStr(model), nullStr(branch), cwd, status,
-			firstTS, nullStr(lastTS), nullStr(insertTitle), account)
+			firstTS, nullStr(lastTS), nullStr(insertTitle), account, entrypoint)
 		if err != nil {
 			return fmt.Errorf("insert session: %w", err)
 		}
@@ -356,17 +383,11 @@ func (in *ingester) upsertProjectAndSession(recs []record, mtime time.Time, side
 		in.stats.Sessions++
 		in.sessionCreated = true
 		// A SessionStart hook POST can beat this tail to the punch: apply any
-		// terminal identity it parked for this uuid (internal/api
-		// hookSessionStart, migration 0068) now that the row finally exists,
-		// in the same transaction as the INSERT above.
-		if term, ok := popPendingTerminal(sessionUUID); ok {
-			if _, err := in.tx.Exec(
-				`UPDATE sessions SET term_program = ?, term_focus_url = ?, term_bundle_id = ?, term_tty = ?
-				 WHERE id = ?`,
-				nullStr(term.Program), nullStr(term.FocusURL), nullStr(term.BundleID), nullStr(term.TTY),
-				in.sessionID); err != nil {
-				return fmt.Errorf("apply parked terminal identity: %w", err)
-			}
+		// identity it parked for this uuid (internal/api hookSessionStart,
+		// migration 0068) now that the row finally exists, in the same
+		// transaction as the INSERT above.
+		if err := ApplyPendingTerminal(in.tx, sessionUUID, in.sessionID); err != nil {
+			return err
 		}
 	case err != nil:
 		return err
@@ -413,8 +434,9 @@ func (in *ingester) upsertProjectAndSession(recs []record, mtime time.Time, side
 			}
 		}
 		// Phase 2 (approvals) interplay:
-		//   - a session first created by the hooks channel (source='hook') that
-		//     now shows up in a JSONL transcript is promoted to source='both';
+		//   - a session first created by the hooks channel (source='hook') or by
+		//     the link mod (source='mod', internal/link) that now shows up in a
+		//     JSONL transcript is promoted to source='both';
 		//   - status='waiting_approval' is owned exclusively by the approvals
 		//     layer (entry AND exit) — the heuristic never overwrites it here;
 		//     the approvals resolution/sweeper restores the heuristic status.
@@ -428,7 +450,12 @@ func (in *ingester) upsertProjectAndSession(recs []record, mtime time.Time, side
 		// (migration 0047): a re-tail through a caller with no root context
 		// must never blank an account already stamped, and a session belongs
 		// to exactly one subscription for its whole life, so the first root
-		// that knew wins.
+		// that knew wins. entrypoint (migration 0095) is first-wins for the
+		// same reason: how a session was launched never changes mid-life.
+		//
+		// status='awaiting_reply' is deliberately NOT protected here: it is
+		// entered only by the status ticker, and a new batch (the operator's
+		// reply) is exactly what must clear it back to the time heuristic.
 		if _, err := in.tx.Exec(
 			`UPDATE sessions SET model = COALESCE(?, model),
 			                     git_branch = COALESCE(git_branch, ?),
@@ -436,13 +463,14 @@ func (in *ingester) upsertProjectAndSession(recs []record, mtime time.Time, side
 			                                       THEN ? ELSE started_at END,
 			                     status = CASE WHEN status IN ('waiting_approval','killed')
 			                                   THEN status ELSE ? END,
-			                     source = CASE WHEN source = 'hook' THEN 'both' ELSE source END,
+			                     source = CASE WHEN source IN ('hook','mod') THEN 'both' ELSE source END,
 			                     ended_at = CASE WHEN ? = '' THEN ended_at
 			                                     ELSE MAX(COALESCE(ended_at,''), ?) END,
 			                     account = CASE WHEN account = '' THEN ? ELSE account END,
+			                     entrypoint = CASE WHEN entrypoint = '' THEN ? ELSE entrypoint END,
 			                     title = COALESCE(?, COALESCE(title, ?)) WHERE id = ?`,
 			nullStr(model), nullStr(branch), firstTS, firstTS, status, lastTS, lastTS,
-			account, nullStr(title), nullStr(firstPrompt), in.sessionID); err != nil {
+			account, entrypoint, nullStr(title), nullStr(firstPrompt), in.sessionID); err != nil {
 			return err
 		}
 	}
@@ -465,6 +493,7 @@ func (in *ingester) processRecords(recs []record, path string, sidechain bool, s
 	// Tag turns created in this call with their agent (phase 2). Main
 	// transcript passes "" (NULL agent_name = orchestrator).
 	in.agentName = agentName
+	in.waResolved = false
 	if in.pending == nil {
 		in.pending = map[string]*pendingTool{}
 		in.subagentStarts = map[string]int64{}
@@ -539,10 +568,14 @@ func (in *ingester) processRecords(recs []record, path string, sidechain bool, s
 			}
 			if created {
 				seq++
+				// A new prompt ends any «cache cold» spell (cachecold.go).
+				if err := in.clearCacheCold(r.Timestamp); err != nil {
+					return err
+				}
 			}
 			curTurnID, curMsgID = turnID, ""
 			in.addTurnText(turnID, promptText)
-			payload := map[string]any{"content": truncate(promptText, payloadStrLimit)}
+			payload := map[string]any{"content": truncate(redact.All(promptText), payloadStrLimit)}
 			if r.PromptSource != "" {
 				payload["promptSource"] = r.PromptSource
 			}
@@ -574,12 +607,24 @@ func (in *ingester) processRecords(recs []record, path string, sidechain bool, s
 			// main-only.
 			if m.ID != curMsgID {
 				// New API message → new assistant turn; usage counted ONCE (C1).
+				turnSeq := seq
 				turnID, created, err := in.upsertTurn(seq, "assistant", m.ID, m.Model, r.Timestamp, m.Usage)
 				if err != nil {
 					return err
 				}
 				if created {
 					seq++
+					// Cache-cold fact + prediction (cachecold.go): main thread only —
+					// a subagent runs on its own cache, and the main thread's context
+					// is what a pause makes the next message re-write.
+					if !sidechain {
+						if err := in.markColdRestart(turnID, turnSeq, r.Timestamp, m.Usage); err != nil {
+							return err
+						}
+						if err := in.clearCacheCold(r.Timestamp); err != nil {
+							return err
+						}
+					}
 					// metrics hook (wave C): price the turn from its usage +
 					// per-message model — the single cost integration point.
 					if u := m.Usage; u != nil {
@@ -630,6 +675,17 @@ func (in *ingester) processRecords(recs []record, path string, sidechain bool, s
 					// Turn prose (Chat tab): text blocks only — thinking and
 					// tool_use are never part of turns.text.
 					in.addTurnText(curTurnID, b.Text)
+				}
+				// Workaround words (workaround.go): assistant prose of both
+				// chains, and a subagent's handback report — never tool output.
+				if b.Type == "text" {
+					if err := in.scanWorkaround(curTurnID, b.Text, sidechain); err != nil {
+						return err
+					}
+				} else if report := handbackText(b); report != "" {
+					if err := in.scanWorkaround(curTurnID, report, sidechain); err != nil {
+						return err
+					}
 				}
 				if b.Type != "tool_use" {
 					continue // thinking / text blocks are turn content, not events
@@ -738,12 +794,15 @@ func (in *ingester) addTurnText(turnID int64, text string) {
 //   - otherwise                       → stored + "\n\n" + batch (incremental
 //     tail: the batch carries only NEW trailing lines of the turn).
 //
-// Text is stored verbatim — never truncated. Crash safety mirrors events:
-// the update commits in the same transaction as the file offset, so a tail
-// batch can never be applied twice.
+// Text is stored never truncated, but redacted (redact.All): the batch is
+// redacted before the compare, and so is the stored text — a row written
+// before ingest redacted still prefixes the redacted batch, so a full re-read
+// replaces it instead of appending. Crash safety mirrors events: the update
+// commits in the same transaction as the file offset, so a tail batch can
+// never be applied twice.
 func (in *ingester) flushTurnTexts() error {
 	for _, id := range in.turnTextOrder {
-		batch := strings.Join(in.turnTexts[id], "\n\n")
+		batch := redact.All(strings.Join(in.turnTexts[id], "\n\n"))
 		if batch == "" {
 			continue
 		}
@@ -751,9 +810,10 @@ func (in *ingester) flushTurnTexts() error {
 		if err := in.tx.QueryRow(`SELECT text FROM turns WHERE id = ?`, id).Scan(&stored); err != nil {
 			return fmt.Errorf("read turn %d text: %w", id, err)
 		}
+		storedText := redact.All(stored.String)
 		next := batch
-		if stored.Valid && stored.String != "" && !strings.HasPrefix(batch, stored.String) {
-			next = stored.String + "\n\n" + batch
+		if stored.Valid && storedText != "" && !strings.HasPrefix(batch, storedText) {
+			next = storedText + "\n\n" + batch
 		}
 		if stored.Valid && stored.String == next {
 			continue
@@ -776,6 +836,9 @@ func (in *ingester) openToolCall(r *record, b contentBlock, dedup string, turnID
 			input = map[string]any{}
 		}
 	}
+	// Redact before truncating: a value cut at the limit no longer matches
+	// its own shape.
+	input = redactPayload(b.Name, input)
 	truncateStrings(input)
 	input["tool_use_id"] = b.ID
 	// Skill attribution (§9): tool calls issued while a skill is active carry
@@ -897,6 +960,7 @@ func (in *ingester) closeToolCall(r *record, b contentBlock, dedup string, paren
 	if len(r.ToolUseResult) > 0 {
 		var res any
 		if json.Unmarshal(r.ToolUseResult, &res) == nil {
+			res = redactResult(p.name, res) // before truncation, see openToolCall
 			if m, ok := res.(map[string]any); ok {
 				delete(m, "originalFile")
 				truncateStrings(m)
@@ -906,7 +970,9 @@ func (in *ingester) closeToolCall(r *record, b contentBlock, dedup string, paren
 			}
 		}
 	}
-	payloadJSON, _ := json.Marshal(payload)
+	// The whole payload once more: p.input may have been recovered from a row
+	// stored before ingest redacted (recoverPending).
+	payloadJSON, _ := json.Marshal(redactPayload(p.name, payload))
 	if _, err := in.tx.Exec(
 		`UPDATE events SET status = ?, duration_ms = ?, payload = ? WHERE id = ?`,
 		status, durationMs, string(payloadJSON), p.eventID); err != nil {
@@ -985,25 +1051,20 @@ func (in *ingester) insertFileChange(p *pendingTool, rawResult json.RawMessage) 
 	if p.name == "Write" && fc.Type == "create" {
 		changeType = "create"
 	}
-	additions, deletions := 0, 0
-	var diff strings.Builder
-	for _, h := range fc.StructuredPatch {
-		fmt.Fprintf(&diff, "@@ -%d,%d +%d,%d @@\n", h.OldStart, h.OldLines, h.NewStart, h.NewLines)
-		for _, l := range h.Lines {
-			diff.WriteString(l)
-			diff.WriteByte('\n')
-			if strings.HasPrefix(l, "+") {
-				additions++
-			} else if strings.HasPrefix(l, "-") {
-				deletions++
-			}
-		}
-	}
-	// Idempotency: one file_change per event.
-	var exists int
-	err := in.tx.QueryRow(`SELECT 1 FROM file_changes WHERE event_id = ?`, p.eventID).Scan(&exists)
+	diff, additions, deletions := fileChangeDiff(fc)
+	diff = redact.Literal(diff) // code: literal token shapes only (see redact.go)
+	// Idempotency: one file_change per event. A row that predates the
+	// synthesised create diff (diff '') is completed in place when a replay
+	// (rebuild-text, a reset offset) hands us the content again.
+	var existing sql.NullString
+	err := in.tx.QueryRow(`SELECT diff FROM file_changes WHERE event_id = ?`, p.eventID).Scan(&existing)
 	if err == nil {
-		return nil
+		if existing.String == "" && diff != "" {
+			_, err = in.tx.Exec(
+				`UPDATE file_changes SET additions = ?, deletions = ?, diff = ? WHERE event_id = ?`,
+				additions, deletions, diff, p.eventID)
+		}
+		return err
 	}
 	if err != sql.ErrNoRows {
 		return err
@@ -1011,11 +1072,48 @@ func (in *ingester) insertFileChange(p *pendingTool, rawResult json.RawMessage) 
 	if _, err := in.tx.Exec(
 		`INSERT INTO file_changes (event_id, session_id, file_path, change_type, additions, deletions, diff)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		p.eventID, in.sessionID, fc.FilePath, changeType, additions, deletions, diff.String()); err != nil {
+		p.eventID, in.sessionID, fc.FilePath, changeType, additions, deletions, diff); err != nil {
 		return err
 	}
 	in.stats.FileChanges++
 	return nil
+}
+
+// fileChangeDiff renders an Edit / Write result as a unified diff plus its
+// +/- counts. Edits and Write-overwrites carry structuredPatch hunks and are
+// rendered verbatim. A Write-create ships an EMPTY structuredPatch and the
+// whole file in `content` (§8): it becomes one hunk, `@@ -0,0 +1,N @@`, every
+// content line an addition — otherwise the Diffs tab shows "create +0 −0" and
+// nothing of what the file holds. An empty file still yields the header line,
+// so the row is distinguishable from a legacy un-synthesised one (diff ”).
+func fileChangeDiff(fc fileChangeResult) (diff string, additions, deletions int) {
+	var b strings.Builder
+	if len(fc.StructuredPatch) == 0 && fc.Type == "create" {
+		lines := strings.Split(strings.TrimSuffix(fc.Content, "\n"), "\n")
+		if fc.Content == "" {
+			lines = nil
+		}
+		fmt.Fprintf(&b, "@@ -0,0 +1,%d @@\n", len(lines))
+		for _, l := range lines {
+			b.WriteByte('+')
+			b.WriteString(l)
+			b.WriteByte('\n')
+		}
+		return b.String(), len(lines), 0
+	}
+	for _, h := range fc.StructuredPatch {
+		fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", h.OldStart, h.OldLines, h.NewStart, h.NewLines)
+		for _, l := range h.Lines {
+			b.WriteString(l)
+			b.WriteByte('\n')
+			if strings.HasPrefix(l, "+") {
+				additions++
+			} else if strings.HasPrefix(l, "-") {
+				deletions++
+			}
+		}
+	}
+	return b.String(), additions, deletions
 }
 
 // ── sidechains ───────────────────────────────────────────────────────────────
@@ -1064,6 +1162,8 @@ func (in *ingester) ingestSidechain(path string) error {
 	if scope == "" {
 		scope = filepath.Base(path)
 	}
+	in.agentLabel = meta.Description
+	defer func() { in.agentLabel = "" }()
 	if err := in.processRecords(recs, path, true, scope, parentID, in.agentNameFor(parentID, meta.AgentType)); err != nil {
 		return err
 	}
@@ -1270,7 +1370,8 @@ type eventRow struct {
 func (in *ingester) insertEvent(e eventRow) (int64, bool, error) {
 	var payloadJSON any
 	if e.payload != nil {
-		b, err := json.Marshal(e.payload)
+		// Every event payload is redacted here, whatever built it (redact.go).
+		b, err := json.Marshal(redactPayload(e.toolName, e.payload))
 		if err != nil {
 			return 0, false, err
 		}
@@ -1360,19 +1461,28 @@ type dbtx interface {
 }
 
 // worktreeRootOverride pins the dispatcher worktree base in tests; empty
-// means <home>/.swarmery/worktrees (mirrors internal/worktree.DefaultRoot,
-// which this package must not import — worktree imports store).
+// means <home>/.swarmery/worktrees, and on darwin also its
+// ".noindex"-suffixed successor (mirrors internal/worktree.DefaultRoot and
+// LegacyDefaultRoot, which this package must not import — worktree imports
+// store; see phase-6-spotlight-worktrees for why the darwin root moved).
 var worktreeRootOverride string
 
-func worktreeBase() string {
+// worktreeBases returns every root a dispatcher worktree may live under:
+// the override when set (tests pin exactly one), else the legacy root and,
+// on darwin, the ".noindex" root new worktrees use since the Spotlight fix.
+func worktreeBases() []string {
 	if worktreeRootOverride != "" {
-		return worktreeRootOverride
+		return []string{worktreeRootOverride}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return ""
+		return nil
 	}
-	return filepath.Join(home, ".swarmery", "worktrees")
+	bases := []string{filepath.Join(home, ".swarmery", "worktrees")}
+	if runtime.GOOS == "darwin" {
+		bases = append(bases, filepath.Join(home, ".swarmery", "worktrees.noindex"))
+	}
+	return bases
 }
 
 // systemBaseOverride pins the System project dir in tests; empty means
@@ -1477,13 +1587,15 @@ func parentProjectPath(q dbtx, path string) string {
 			return s
 		}
 	}
-	if root := worktreeBase(); root != "" {
-		if rel, ok := strings.CutPrefix(path, root+"/"); ok {
-			seg, _, _ := strings.Cut(rel, "/")
-			var parent string
-			if err := q.QueryRow(`SELECT path FROM projects WHERE slug = ?`, seg).Scan(&parent); err == nil && parent != "" {
-				return parent
-			}
+	for _, root := range worktreeBases() {
+		rel, ok := strings.CutPrefix(path, root+"/")
+		if !ok {
+			continue
+		}
+		seg, _, _ := strings.Cut(rel, "/")
+		var parent string
+		if err := q.QueryRow(`SELECT path FROM projects WHERE slug = ?`, seg).Scan(&parent); err == nil && parent != "" {
+			return parent
 		}
 	}
 	// Deepest registered ancestor wins, with three kinds of row barred from
@@ -1520,6 +1632,82 @@ func parentProjectPath(q dbtx, path string) string {
 	return path
 }
 
+// freeSlug returns want, or a suffixed variant when another project already
+// answers to it.
+//
+// projects.slug carries a UNIQUE index (migration projects_slug_unique). Without
+// this the derived slug could collide and the INSERT would FAIL — turning a
+// routine ingest of a new cwd into a hard error — because two distinct paths can
+// derive the same slug: SlugForPath only maps '/'→'-', so "/a/b" and "/a-b"
+// both become "-a-b", and an onboarding slug ("my-app") can equally be claimed
+// by a path-derived one. The suffix is the cheapest resolution that keeps the
+// row minting and keeps the name recognisable; a project that deserves a clean
+// name gets one from onboarding, which is the authority.
+//
+// The scan is bounded: each probe tests a distinct candidate and the loop can
+// only run as many times as there are rows already holding that prefix.
+func freeSlug(q dbtx, want string) string {
+	for i := 0; i < 64; i++ {
+		candidate := want
+		if i > 0 {
+			candidate = fmt.Sprintf("%s-%d", want, i+1)
+		}
+		var n int
+		if err := q.QueryRow(`SELECT COUNT(*) FROM projects WHERE slug = ?`, candidate).Scan(&n); err != nil {
+			return candidate // the INSERT reports any real trouble
+		}
+		if n == 0 {
+			return candidate
+		}
+	}
+	return want
+}
+
+// slugInsertAttempts bounds InsertProject's retry when a concurrent writer
+// takes the probed slug between freeSlug and the INSERT.
+const slugInsertAttempts = 3
+
+// InsertProject mints the projects row for path under want, or under the free
+// suffixed variant freeSlug picks when another project already answers to want.
+// It is the one way a writer that derives a slug inserts a project — the JSONL
+// ingester and the workspace scanner both go through it — so the unique slug
+// index can never turn a new project into a failed write.
+//
+// The probe and the INSERT are separate statements, so two writers on
+// different connections (the ingester and the approvals hook path) can pick
+// the same candidate; the loser's INSERT fails on the slug index and is
+// retried with a fresh probe. ON CONFLICT(path) DO NOTHING: a row for path
+// that appeared meanwhile is returned with created=false.
+func InsertProject(q dbtx, path, want, name string, firstSeen, lastActivity any) (id int64, created bool, err error) {
+	for attempt := 0; attempt < slugInsertAttempts; attempt++ {
+		res, ierr := q.Exec(
+			`INSERT INTO projects (path, slug, name, first_seen, last_activity) VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT(path) DO NOTHING`,
+			path, freeSlug(q, want), name, firstSeen, lastActivity)
+		if ierr != nil {
+			if isSlugConflict(ierr) {
+				continue
+			}
+			return 0, false, fmt.Errorf("insert project: %w", ierr)
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			id, _ = res.LastInsertId()
+			return id, true, nil
+		}
+		if err := q.QueryRow(`SELECT id FROM projects WHERE path = ?`, path).Scan(&id); err != nil {
+			return 0, false, fmt.Errorf("insert project: re-read %s: %w", path, err)
+		}
+		return id, false, nil
+	}
+	return 0, false, fmt.Errorf("insert project %s: slug %q still taken after %d attempts", path, want, slugInsertAttempts)
+}
+
+// isSlugConflict reports whether err is the projects.slug unique index
+// rejecting a write (SQLite names the column in the message).
+func isSlugConflict(err error) bool {
+	return strings.Contains(err.Error(), "UNIQUE constraint failed: projects.slug")
+}
+
 // UpsertProject resolves or creates the projects row for a cwd path with the
 // canonical derivation (slug '/'→'-', display name = path base, name filled
 // only while NULL so a future rename UI always wins). It is THE single place
@@ -1544,14 +1732,7 @@ func UpsertProject(q dbtx, path, firstSeen, lastActivity string) (id int64, crea
 		if path == systemBase() {
 			name = "System"
 		}
-		res, ierr := q.Exec(
-			`INSERT INTO projects (path, slug, name, first_seen, last_activity) VALUES (?, ?, ?, ?, ?)`,
-			path, SlugForPath(path), name, firstSeen, lastActivity)
-		if ierr != nil {
-			return 0, false, fmt.Errorf("insert project: %w", ierr)
-		}
-		id, _ = res.LastInsertId()
-		return id, true, nil
+		return InsertProject(q, path, SlugForPath(path), name, firstSeen, lastActivity)
 	case err != nil:
 		return 0, false, err
 	}

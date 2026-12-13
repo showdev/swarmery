@@ -13,14 +13,26 @@
 
 // --- Enum-like unions (documented value sets from the DB schema) ------------
 
-/** sessions.status — MVP emits active|idle|completed; waiting_approval|killed reserved for hooks. */
-export type SessionStatus = 'active' | 'waiting_approval' | 'idle' | 'completed' | 'killed';
+/** sessions.status — ingest emits active|idle|completed; waiting_approval|killed come from
+ * hooks/kill; awaiting_reply from the status ticker (an interactive session that ended its
+ * turn and waits for the operator's typed reply). */
+export type SessionStatus =
+  | 'active'
+  | 'waiting_approval'
+  | 'awaiting_reply'
+  | 'idle'
+  | 'completed'
+  | 'killed';
 
-/** sessions.proc_state — null when PID is unknown (remote machine / no hook). */
-export type ProcState = 'running' | 'orphaned' | 'dead' | 'unknown';
+/** sessions.proc_state — null when PID is unknown (remote machine / no hook).
+ * 'detached': the process is stopped with no controlling tty — its terminal was
+ * closed while it was suspended, so it will never resume on its own. */
+export type ProcState = 'running' | 'orphaned' | 'detached' | 'dead' | 'unknown';
 
 /** sessions.source */
-export type SessionSource = 'jsonl' | 'hook' | 'both';
+/** sessions.source — 'mod' is a row the swarmery link mod minted before any
+ * transcript was tailed (migration 0107); ingest promotes it to 'both'. */
+export type SessionSource = 'jsonl' | 'hook' | 'both' | 'mod';
 
 /** turns.role */
 export type TurnRole = 'user' | 'assistant';
@@ -204,6 +216,152 @@ export interface SessionTerminal {
   tty?: string;
 }
 
+/** sessions.link_status — what the swarmery link mod last reported. */
+export type SessionLinkStatus = 'working' | 'waiting' | 'done';
+
+/** Go: sessionLinkRateLimitDTO — one entry of the mod's
+ * `$.session.usage().rateLimits[]` (docs/mods-format.md §M2). */
+export interface SessionLinkRateLimit {
+  /** `five_hour` | `seven_day` on a subscription; kept open for new kinds. */
+  kind: string;
+  /** 0–100, at most one decimal. */
+  percentUsed: number;
+  /** ISO 8601 with ms; null when the mod did not report one. */
+  resetsAt: string | null;
+}
+
+/**
+ * Go: sessionLinkDTO — the swarmery link mod's live view of a session
+ * (migration 0107). Null on Session.link when no mod ever reported on it.
+ */
+export interface SessionLink {
+  status: SessionLinkStatus | null;
+  /** Newest link event (fixed-width UTC, ms). */
+  seenAt: string | null;
+  /** Server-computed: seenAt younger than 2×AwaitAfter — the same window the
+   * status ticker uses to let `status` drive Session.status. The UI never
+   * recomputes status; it reads this for the source indicator. */
+  live: boolean;
+  /** context.percent, 0–100. */
+  contextPct: number | null;
+  rateLimits: SessionLinkRateLimit[];
+  /** cost.usd — PER PROCESS (a resumed session restarts it from 0), so it is
+   * not the session's lifetime cost. Session.costUsd is the pricing-table
+   * recomputation over every turn. */
+  costUsd: number | null;
+  /** Server-computed: the session's mod polled the command queue within
+   * link.PollFreshness (60 s), so Stop turn / Send prompt reach it
+   * (docs/mods-link-protocol.md "Commands"). Without it the control routes
+   * answer 409. */
+  controllable: boolean;
+}
+
+/** A dashboard → mod command kind (docs/mods-link-protocol.md "Commands"). */
+export type LinkCommandKind = 'stop' | 'prompt' | 'message';
+
+/** link_commands.state — also the state of a link_command WS frame. */
+export type LinkCommandState = 'queued' | 'delivered' | 'done' | 'failed' | 'expired';
+
+/** Payload of the link_command WS frame: one command transition. */
+export interface LinkCommandNote {
+  /** sessions.id */
+  sessionId: number;
+  commandId: number;
+  kind: LinkCommandKind;
+  state: LinkCommandState;
+  /** The mod's ack message (a failure reason, or "turn in progress"). */
+  message?: string;
+}
+
+/** 202 body of POST /api/sessions/{id}/link/stop|prompt. */
+export interface LinkCommandQueued {
+  commandId: number;
+}
+
+/** 200 body of POST /api/sessions/link/bulk-prompt. */
+export interface LinkBulkPromptResult {
+  queued: { id: number; commandId: number }[];
+  /** reason is "session has no link" or "not found". */
+  skipped: { id: number; reason: string }[];
+}
+
+// --- mods-swarmery-link phase 6: swarm messages + file claims ----------------
+// internal/link/swarm.go (Message, Claim, Conflict), internal/api/link_swarm.go.
+
+/** link_messages.kind: the sender's side, the receiver's side, or a dashboard relay. */
+export type SwarmMessageKind = 'send' | 'receive' | 'dashboard';
+
+/** Go: link.SessionRef — a session a swarm message names. */
+export interface SwarmSessionRef {
+  id: number;
+  uuid: string;
+  title: string | null;
+}
+
+/** Go: link.Message — one row of GET /api/swarm/messages (newest first). */
+export interface SwarmMessage {
+  id: number;
+  kind: SwarmMessageKind;
+  fromSession: SwarmSessionRef | null;
+  toSession: SwarmSessionRef | null;
+  /** The recipient as the sender spelled it (uuid, agent id or name). */
+  toAddress: string | null;
+  body: string;
+  /** The body was cut at 4096 characters. */
+  truncated: boolean;
+  origin: string | null;
+  /** Fixed-width UTC, ms. */
+  at: string;
+  /** null = unknown (no ack yet / a receive row). */
+  delivered: boolean | null;
+  /** Why it was not delivered, when delivered === false. */
+  reason: string | null;
+}
+
+/** Go: link.Claim — a live file claim. */
+export interface SwarmClaim {
+  sessionId: number;
+  sessionUuid: string;
+  path: string;
+  claimedAt: string;
+}
+
+/** Go: link.Conflict — a path two or more sessions hold at once (advisory). */
+export interface SwarmConflict {
+  path: string;
+  sessions: { sessionId: number; sessionUuid: string }[];
+}
+
+/** Go: swarmClaimsDTO — GET /api/swarm/claims. */
+export interface SwarmClaims {
+  claims: SwarmClaim[];
+  conflicts: SwarmConflict[];
+}
+
+/** 202 body of POST /api/sessions/{id}/link/message. */
+export interface LinkMessageQueued {
+  commandId: number;
+  messageId: number;
+}
+
+/** Go: procTreeDTO — the process-tree watchdog's view of one running session. */
+export interface SessionProcTree {
+  /** Processes in the session's tree, claude included. */
+  procs: number;
+  /** Test-runner workers among them (jest/vitest/playwright workers, go test binaries). */
+  workers: number;
+  /** Resident memory of the whole tree, in bytes. */
+  rssBytes: number;
+  /** RFC3339 instant of the sample. */
+  sampledAt: string;
+  /** Test workers the session may run; 0 = that rule is off. */
+  workerBudget: number;
+  /** Memory the tree may hold, in bytes; 0 = that rule is off. */
+  memBudgetBytes: number;
+  /** False = stats only: an interactive session not opted in, never stopped. */
+  enforced: boolean;
+}
+
 /** Go: sessionDTO */
 export interface Session {
   id: number;
@@ -228,6 +386,12 @@ export interface Session {
    *  modelChanged, which has no direction: an operator escalating sonnet ->
    *  opus changed model but did not fall back. The chip renders on THIS. */
   modelFellBack: boolean;
+  /** The session's OWN turns ran on more than one model (subagent and
+   *  `<synthetic>` turns excluded, `[1m]` folded). Broader than modelChanged,
+   *  which compares only the first and last model. Additive optional. */
+  modelSwitched?: boolean;
+  /** The distinct models of those turns, first-use order. Additive optional. */
+  models?: string[];
   gitBranch: string | null;
   cwd: string | null;
   status: SessionStatus;
@@ -244,6 +408,13 @@ export interface Session {
    * machine sees no account UI at all.
    */
   account?: string;
+  /**
+   * What the run was LAUNCHED as (migration session_launch_account), read by
+   * the SessionStart shim from its own CLAUDE_CONFIG_DIR. '' = unknown. It
+   * differs from `account` when a terminal under one account ran a session
+   * whose transcript landed under another. Absent on an older daemon.
+   */
+  launchAccount?: string;
   /** Aggregate SUM(turns.tokens_in + tokens_out) — parity wave; optional until backend lands. */
   tokens?: number | null;
   /** Aggregate SUM(turns.cost_usd) — parity wave; optional until backend lands. */
@@ -266,6 +437,12 @@ export interface Session {
   procState?: ProcState | null;
   /** OS PID of the claude process; null when not tracked or remote session. */
   procPid?: number | null;
+  /**
+   * The process-tree watchdog's latest sample of this running session's tree
+   * (additive optional): omitted once the session is not running, and when the
+   * daemon has no sample for it.
+   */
+  procTree?: SessionProcTree | null;
   /** Manual verdict set from the dashboard (additive optional). */
   outcome?: SessionOutcome | null;
   /**
@@ -306,6 +483,28 @@ export interface Session {
    * daemon that predates this field.
    */
   terminal?: SessionTerminal | null;
+  /**
+   * The swarmery link mod's live view (migration 0107): status, context %,
+   * rate limits, per-process cost. Explicit null when no mod reported on the
+   * session; optional only for an older daemon that predates the field.
+   */
+  link?: SessionLink | null;
+  /**
+   * The «cache cold» prediction (migration 0127): this live fat session sat
+   * idle past its prompt-cache TTL, so its next message re-writes the whole
+   * context. Explicit null while warm; optional only for an older daemon.
+   */
+  cacheCold?: SessionCacheCold | null;
+}
+
+/** Go: sessionCacheColdDTO — the open session_cache_cold row of a session. */
+export interface SessionCacheCold {
+  /** RFC3339 instant the cache expired: the last turn's end + the TTL of `kind`. */
+  since: string;
+  /** The billing channel the TTL came from: `api` (5 min) or `subscription` (1 h). */
+  kind: 'api' | 'subscription';
+  /** Context tokens the next message re-writes. */
+  footprint: number;
 }
 
 /** Go: turnDTO */
@@ -341,6 +540,12 @@ export interface Turn {
    * thinking-only turn, or one a safeguard cut off) rather than a backfill gap.
    */
   stopReason: string | null;
+  /**
+   * The turn paid for a cold prompt cache after a pause (migration 0127): it
+   * re-wrote the session's context instead of reading it. Optional only for an
+   * older daemon.
+   */
+  coldRestart?: boolean;
 }
 
 /** Go: eventDTO — payload is raw JSON (json.RawMessage), decoded client-side. */
@@ -378,6 +583,17 @@ export interface SessionDetail extends Session {
    * (the "auto-recovered" header stat). Always present; 0 when none.
    */
   recovered: number;
+  /** Count of cold-restart turns (migration 0127). Optional only for an older daemon. */
+  coldRestarts?: number;
+}
+
+/**
+ * POST /api/sessions/{id}/handoff — «continue from handoff»: `ready` with the
+ * existing brief's path, or `generating` while the daemon writes one.
+ */
+export interface SessionHandoffRequest {
+  status: 'ready' | 'generating';
+  path?: string;
 }
 
 // --- Endpoint response shapes ------------------------------------------------
@@ -407,7 +623,7 @@ export type SessionsResponse = SessionsPage;
 export interface PendingSession {
   pending: true;
   sessionUuid: string;
-  source: 'phase' | 'plan' | 'dispatch' | 'verify' | 'planning' | 'revision' | (string & {});
+  source: 'phase' | 'review' | 'test-writer' | 'plan' | 'dispatch' | 'verify' | 'planning' | 'revision' | (string & {});
   running: boolean;
   startedAt: string | null;
   label: string;
@@ -504,13 +720,46 @@ export interface HealthResponse {
    * than the drift scanner.
    */
   pluginDrift?: { error: number; warn: number };
+  /**
+   * Whether Claude Code's server-side auto mode permission check is answering.
+   * Additive optional: absent when talking to a daemon older than the field.
+   */
+  autoModeClassifier?: HealthAutoMode;
+  /**
+   * The proportional quality gates' kill switch (SWARMERY_QUALITY_GATES): `off`
+   * forces every phase's effective quality level to off. Read live per probe.
+   * Additive optional: absent from a daemon older than the field — treat as
+   * unknown, never as `off`.
+   */
+  qualityGates?: QualityGatesState;
 }
+
+/** /api/health qualityGates. */
+export type QualityGatesState = 'on' | 'off';
+
+/** Go: healthAutoMode — `autoModeClassifier` of GET /api/health. */
+export interface HealthAutoMode {
+  /** Tool calls refused for want of a verdict in the last hour. */
+  noVerdictLastHour: number;
+  /** Distinct sessions those calls belong to. */
+  sessionsLastHour: number;
+  /** ISO timestamp of the newest such call; null when there is none. */
+  lastAt: string | null;
+  /** True while the `auto_mode_no_verdict` alert is open. */
+  alerting: boolean;
+}
+
+/** The language a doc's title/markdown is actually in. */
+export type DocLang = 'en' | 'uk';
 
 /** GET /api/docs — list item. */
 export interface DocMeta {
   slug: string;
   title: string;
   file: string;
+  /** 'uk' only when `?lang=uk` was asked for AND the doc has a translation;
+   * every other case is the English original. */
+  lang: DocLang;
 }
 
 /** GET /api/docs/{slug} */
@@ -1087,6 +1336,18 @@ export interface RetroDeniedTool {
   has_rule: boolean;
 }
 
+/** What became of a recurring error group: nothing yet, muted as noise, filed or fixed. */
+export type FrictionTriageState = 'untriaged' | 'muted' | 'tracked' | 'fix_proposed';
+
+export interface FrictionTriage {
+  state: FrictionTriageState;
+  reason?: string;
+  /** RFC 3339 — when the mute lapses. */
+  mutedUntil?: string;
+  /** The advisor recommendation tracking / fixing the group. */
+  recommendationId?: number;
+}
+
 /** One error group of the friction board; sessions are sample session uuids. */
 export interface RetroErrorGroup {
   key: string;
@@ -1094,6 +1355,8 @@ export interface RetroErrorGroup {
   count: number;
   last_ts: string;
   sessions: string[];
+  /** Optional: a daemon without the triage backend omits it — read it as untriaged. */
+  triage?: FrictionTriage;
 }
 
 export interface RetroApprovals {
@@ -1216,7 +1479,8 @@ export interface RecommendationBaseline {
 /** One advisor recommendation (deterministic rule engine, R1..R7). */
 export interface Recommendation {
   id: number;
-  /** 'R1'..'R7'. */
+  /** 'R1'..'R7'; 'T1' = a fixable recurring error group filed by a triage run,
+   * 'T2' = an agent failing in most runs, filed by a triage run. */
   rule: string;
   target_kind: RecommendationTargetKind;
   target: string;
@@ -1442,6 +1706,33 @@ export interface MemoryConsolidateResp {
   error?: string;
 }
 
+// --- memory-engineering phase 1/2 — stale-fact lint -------------------------
+
+/** One stale claim: a memory line that calls a PR open after history says it merged. */
+export interface MemoryLintFinding {
+  /** Absolute path of the memory file (the same handle as MemoryFile.path). */
+  file: string;
+  /** 1-based line number of the claim. */
+  lineNo: number;
+  pr: number;
+  /** The claim text as written, trimmed. */
+  claim: string;
+  mergeSha: string;
+  /** RFC3339 commit time of the merge. */
+  mergedAt: string;
+}
+
+/** GET /api/projects/{id}/memory/lint — empty findings is the healthy state. */
+export interface MemoryLintReport {
+  dir: string;
+  project: string;
+  /** Memory files scanned. */
+  files: number;
+  /** PR claims parsed (stale or not). */
+  claims: number;
+  findings: MemoryLintFinding[];
+}
+
 /** 409 body of a PUT whose base_hash no longer matches disk. */
 export interface MemoryConflict {
   error: string;
@@ -1498,10 +1789,100 @@ export interface AgentChangeProposal {
   pr_url: string | null;
   created_at: string;
   decided_at: string | null;
+  /**
+   * Harness² phase 3 (migration 0135). Optional so a payload from an older
+   * daemon still type-checks; the current daemon always sends them.
+   * `outcome: 'kept_base'` is the model's KEEP_BASE answer on a 'rejected'
+   * row — not an operator rejection.
+   */
+  outcome?: ProposalOutcome;
+  /** The single hunk lens, or 'mixed'; '' on KEEP_BASE and older rows. */
+  lens?: ProposalLens;
+  /** The FORM line: where on the form ladder the change belongs. */
+  form?: ProposalForm;
+  /** Changes in a form the one-file rewriter cannot make. */
+  suggested_followups?: ProposalFollowup[];
+  /** Non-blocking warnings (always-on net growth). */
+  warnings?: string[];
+}
+
+/** agent_change_proposals.outcome (migration 0135). */
+export type ProposalOutcome = '' | 'kept_base';
+
+/** agent_change_proposals.lens (migration 0135). */
+export type ProposalLens = '' | 'procedure' | 'knowledge' | 'mixed';
+
+/** agent_change_proposals.form (migration 0135) — the form ladder rung, or keep_base. */
+export type ProposalForm = '' | 'skill' | 'script' | 'subagent' | 'hook' | 'always-on' | 'keep_base';
+
+/** One follow-up the rewriter could not make itself; form '' when unrecognised. */
+export interface ProposalFollowup {
+  form: '' | 'skill' | 'script' | 'subagent' | 'hook' | 'always-on';
+  text: string;
 }
 
 export interface ProposalsResp {
   proposals: AgentChangeProposal[];
+}
+
+// --- Harness² phase 4 — proposal probes (migration 0136) ---------------------
+
+/**
+ * proposal_probes.blind_choice. base/variant/tie — the blind judge's pick on a
+ * case where both sides agree on the hard assertions; skipped — they disagree
+ * (the deterministic result decides) or the judge failed; capped — the USD cap
+ * stopped the job; no_suite — the target has no promptfoo suite.
+ */
+export type ProbeChoice = 'base' | 'variant' | 'tie' | 'skipped' | 'capped' | 'no_suite';
+
+/**
+ * Which step wrote a probe row: promptfoo — the agent's eval suite, one turn
+ * per case; bench — the frozen bench (evals/bench), a whole session per task
+ * graded by its check.sh.
+ */
+export type ProbeSource = 'promptfoo' | 'bench';
+
+/** One proposal_probes row — one suite case or bench task, base vs variant. */
+export interface ProposalProbe {
+  id: number;
+  proposal_id: number;
+  job_id: string;
+  source: ProbeSource;
+  /** The suite case's description or the bench task id ('' on a no_suite row). */
+  task_id: string;
+  /** Every hard assertion (bench: check.sh) passed on that side; null when it did not run. */
+  base_pass: boolean | null;
+  variant_pass: boolean | null;
+  blind_choice: ProbeChoice;
+  /** Judge reason (≤6 lines, with the A/B key) or why the case was skipped. */
+  reason: string;
+  usd: number;
+  created_at: string;
+}
+
+/** The daemon's in-memory state of one probe job (lost on restart). */
+export interface ProbeJob {
+  id: string;
+  proposal_id: number;
+  source: ProbeSource;
+  status: 'running' | 'done' | 'failed';
+  error?: string;
+  usd: number;
+  max_usd: number;
+  started_at: string;
+  finished_at?: string;
+}
+
+/** GET /api/improve/proposals/{id}/probes. */
+export interface ProposalProbesResp {
+  proposal_id: number;
+  /** The promptfoo step's cap (SWARMERY_PROBE_MAX_USD). */
+  max_usd: number;
+  /** The bench step's own cap (SWARMERY_PROBE_BENCH_MAX_USD). */
+  bench_max_usd: number;
+  jobs: ProbeJob[];
+  /** Newest job first, cases in run order. */
+  probes: ProposalProbe[];
 }
 
 // --- Phase 2 — approvals + hooks (frozen at gate 2.2) ------------------------
@@ -1528,11 +1909,271 @@ export interface PermissionRequest {
   status: PermissionRequestStatus;
   requestedAt: string;
   resolvedAt: string | null;
-  /** dashboard | terminal | mobile — free-form string in the frozen contract. */
+  /**
+   * dashboard | terminal | mobile | rule | restart — free-form string in the
+   * frozen contract. `restart` = expired by the boot heal because its hook
+   * died with a previous daemon (docs/hooks-protocol.md amendment 3).
+   */
   resolvedVia: string | null;
   /** Human-entered deny/approve reason; delivered to Claude verbatim on deny. */
   reason: string | null;
   expiresAt: string;
+  /**
+   * '' = ordinary; 'prod-deploy' = a production deploy: never auto-approved,
+   * handed to the session's own terminal (resolvedVia 'local-only'), and
+   * refused with 403 by remote approve/answer. Optional because an older
+   * daemon omits it — treat absent as ''.
+   */
+  riskClass?: '' | 'prod-deploy';
+  /**
+   * How the request reached the daemon: 'mod' = answered inside the session by
+   * the swarmery-link mod (no hook process); 'shim' = through the hook process.
+   * Optional because an older daemon omits it — render nothing when absent.
+   */
+  channel?: ApprovalChannel;
+}
+
+/** The transport that carried a permission request (see PermissionRequest.channel). */
+export type ApprovalChannel = 'shim' | 'mod';
+
+// --- needs-you queue (GET /api/needs-you; internal/api/needs_you.go) ---------
+
+/**
+ * What blocks on the operator: a pending approval, a pending AskUserQuestion,
+ * a production deploy handed to the session's own terminal, a session that
+ * ended its turn waiting for a typed reply, a recently failed session, a plan
+ * phase whose one state (`PhaseState`) waits on the operator (`phase`: an open
+ * decision, a failed verification, a landing step, a hand check — answered in
+ * the phase's own details), or a plan phase whose active stage stopped working
+ * (`stalled_phase`, ranked just below approval).
+ */
+export type NeedsYouKind =
+  | 'approval'
+  | 'stalled_phase'
+  | 'question'
+  | 'prod_deploy_local'
+  | 'awaiting_reply'
+  | 'failed'
+  | 'phase'
+  | 'worktree_cleanup';
+
+/** The plan phase behind a `phase` / `stalled_phase` item (Go needsYouPhase). */
+export interface NeedsYouPhase {
+  taskId: number;
+  /** tasks.external_id — what the Plans deep link addresses. */
+  planExternalId: string;
+  planTitle: string;
+  phaseId: number;
+  seq: number;
+  name: string;
+  /** Reviewer-found decisions the executor did not declare; absent = 0. */
+  undeclaredDecisions?: number;
+}
+
+/** One behaviour the phase doc did not specify (Go implicitDecisionDTO): declared
+ *  by the executor in its Completion Report, or found by the reviewer. `file` is
+ *  '' and `line` 0 when not given. */
+export interface ImplicitDecision {
+  what: string;
+  file: string;
+  line: number;
+}
+
+// The phase state types (PhaseState, PhaseStateBlocker, …) live with the phase
+// DTOs below; PhaseStateCode is the blocker-code union under its queue-side name.
+export type PhaseStateCode = PhaseStateBlockerCode;
+
+/** A `stalled_phase` item's diagnosis — also on the approval item a
+ *  permission-pending stall was folded into (Go needsYouStall). */
+export interface NeedsYouStall {
+  stage: StallStage;
+  reason: StallReason;
+  sinceMinutes: number;
+}
+
+/** One refusal the phase-guard hook logged to the run's `.swarmery/guard.log`. */
+export interface GuardLogLine {
+  at: string;
+  tool: string;
+  path: string;
+  reason: string;
+  /** Not the hook's four tab-separated fields; `reason` is then the raw line. */
+  malformed?: boolean;
+}
+
+/** A doc block that could not be read (Go mdfence.ParseError). */
+export interface GuardParseError {
+  kind: 'absent' | 'unparsable';
+  line: number;
+  reason: string;
+}
+
+/**
+ * The guard check of a finished phase run (Go phaserun.GuardResult, stored as
+ * guard_json — migration 0124). `{}` on a review written before it, so every
+ * field is optional.
+ */
+export interface GuardSummary {
+  hasGuard?: boolean;
+  protectedPaths?: string[];
+  allow?: string[];
+  /** Files under a protected glob the run changed (committed, uncommitted or new). */
+  protectedChanged?: string[];
+  /** The lent doc copy was changed outside the executor's own edits, or is gone. */
+  docCopyMismatch?: boolean;
+  docCopyMissing?: boolean;
+  guardBlocks?: GuardLogLine[];
+  guardBlocksTotal?: number;
+  malformedLogLines?: number;
+  parseError?: GuardParseError | null;
+  base?: string;
+  diffError?: string;
+}
+
+/** One answer a decision offers. */
+export interface DecisionOption {
+  id: string;
+  label: string;
+  /** What follows from choosing it — an agent-declared stop's options carry
+   *  one; guard and review options do not. */
+  consequence?: string;
+}
+
+/**
+ * A phase's open guard decision, as its card carries it (Go needsYouDecision):
+ * the run touched protected paths, and the operator allows them into scope or
+ * rejects. Answered through
+ * POST /api/epics/{taskId}/phases/{phaseId}/decisions/{decisionId}.
+ */
+export interface NeedsYouDecision {
+  taskId: number;
+  phaseId: number;
+  /** `D-n` within the plan. */
+  decisionId: string;
+  /** "stop" (a guard decision) or "review" (a review cycle that did not settle);
+   *  absent from an older daemon, which only had guard decisions. */
+  source?: 'stop' | 'review';
+  question: string;
+  options: DecisionOption[];
+  guard: GuardSummary;
+  /** An agent-declared stop (verify-not-trust phase 10) — absent for a guard or
+   *  review decision. The trigger verbatim: out-of-scope | protected-path |
+   *  access-error | criterion-impossible, unless `flags` says
+   *  stop_trigger_unknown. */
+  trigger?: string;
+  /** The stop block's one-sentence reason. */
+  reason?: string;
+  /** The stop block's lints: stop_trigger_unknown, stop_options_count,
+   *  stop_reason_missing, stop_option_invalid, stop_paths_rejected. A guard
+   *  decision carries stop_paths_rejected alone when vetting dropped a path. */
+  flags?: string[];
+  /** Exactly the files answering allow-add-to-scope adds to the guard's
+   *  `allow:` list: literal repo-relative files under a protected glob, vetted
+   *  by the daemon whatever named them (the run's changed file names, guard.log,
+   *  a protected-path stop's `paths:`). Never a glob or a directory. */
+  paths?: string[];
+  /** The operator may answer in their own words: POST {option: "other", note}. */
+  freeText?: boolean;
+}
+
+/** How a cleanup candidate's content is known to be in main (internal/wtcleanup). */
+export type CleanupProofKind = 'landing' | 'content-diff';
+
+/** One listed worktree of a `worktree_cleanup` item (Go cleanupCandidateDTO). */
+export interface NeedsYouCleanupCandidate {
+  /** worktree_cleanup_proposals.id of this path. */
+  id: number;
+  path: string;
+  branch: string;
+  /** "<plan> · Phase <seq>: <name>" or "<external-id>: <title>". */
+  owner: string;
+  phaseId: number | null;
+  taskId: number | null;
+  /** Plans deep link of a phase's worktree; absent for a board card's. */
+  planExternalId?: string;
+  phaseSeq?: number;
+  /** landing: the phase's PR merged · content-diff: merging the branch into main changes nothing. */
+  proofKind: CleanupProofKind;
+  proofDetail: string;
+  /** The last failed apply of this path — it stays listed for a retry. */
+  error?: string;
+}
+
+/** A `worktree_cleanup` item's payload (Go needsYouCleanup). */
+export interface NeedsYouCleanup {
+  /** The proposal POST /api/worktree-cleanup/{id}/apply addresses. */
+  id: number;
+  repoRoot: string;
+  /** Closed phases/cards whose content is proven in main — the only removable rows. */
+  candidates: NeedsYouCleanupCandidate[];
+  /** Closed owners whose content is NOT proven in main: counted, never listed. */
+  withoutProof: number;
+}
+
+/** One path's outcome of an apply (Go wtcleanup.PathOutcome). */
+export interface WorktreeCleanupPathOutcome {
+  path: string;
+  /** removed | gone | refused | failed | already-decided | not-proposed | no-proof | branch-changed | head-changed | owner-active | repo-error */
+  outcome: string;
+  salvageBranch?: string;
+  reason?: string;
+}
+
+/** POST /api/worktree-cleanup/{id}/apply (Go wtcleanup.ApplyResult). */
+export interface WorktreeCleanupApplyResult {
+  id: number;
+  repoRoot: string;
+  paths: WorktreeCleanupPathOutcome[];
+}
+
+/** Haiku-extracted reply card for an awaiting_reply item (always null until phase 4). */
+export interface ReplySuggestion {
+  question: string;
+  options: string[];
+  recommended: string;
+}
+
+/** One blocker in the needs-you queue. */
+export interface NeedsYouItem {
+  kind: NeedsYouKind;
+  /** 0 for a `phase` item (a plan phase blocks, not a session). */
+  sessionId: number;
+  sessionUuid: string;
+  /** COALESCE(custom_title, title, first 8 chars of the session uuid); for a
+   * phase item, "<plan> · Phase <seq>: <name>". */
+  sessionName: string;
+  projectSlug: string;
+  /** permission_requests.id — approval, question and prod_deploy_local only. */
+  requestId: number | null;
+  toolName: string;
+  /** ≤200 chars: the tool argument, the question text, or the head of an awaiting_reply question. */
+  preview: string;
+  /** awaiting_reply: last paragraph of the newest main-thread assistant prose, ≤600 chars. */
+  question: string;
+  /** That paragraph contains a '?' — a display hint only, never a filter. */
+  asksQuestion: boolean;
+  blockingSince: string;
+  blockingSeconds: number;
+  /** The session's terminal deep link (WARP_FOCUS_URL), when known. */
+  termFocusUrl: string | null;
+  suggestion: ReplySuggestion | null;
+  /** `phase` / `stalled_phase`: the phase to open — and on an approval item a
+   *  permission-pending stall was folded into. Absent on every other item. */
+  phase?: NeedsYouPhase;
+  /** `stalled_phase`, and an approval a permission-pending stall was folded into. */
+  stall?: NeedsYouStall;
+  /** `worktree_cleanup` only: the proposals of one repository (sessionName is its directory name). */
+  cleanup?: NeedsYouCleanup;
+  /** approval items only: the transport of the permission request. Absent on an older daemon. */
+  channel?: ApprovalChannel;
+  /** `phase` only: the phase's one state — its blocker is why it is listed. */
+  state?: PhaseState;
+}
+
+/** GET /api/needs-you — items sorted oldest blocker first. */
+export interface NeedsYouResponse {
+  items: NeedsYouItem[];
+  generatedAt: string;
 }
 
 /**
@@ -1614,7 +2255,11 @@ export type WSMessageType =
   | 'task_updated'
   | 'plan_updated'
   | 'task_deleted'
-  | 'phase_surprise';
+  | 'phase_surprise'
+  | 'link_command'
+  | 'turn_surprise'
+  | 'swarm_message'
+  | 'swarm_claim';
 
 /** Messages pushed over /api/ws — see docs/ws-protocol.md. */
 export type WSMessage =
@@ -1630,7 +2275,17 @@ export type WSMessage =
   | { type: 'task_deleted'; payload: { taskId: number; projectId: number } }
   /** A finished phase run's surprise score first reached SWARMERY_SURPRISE_NOTIFY
    *  (learning loop phase 13). Advisory attention, at most once per run. */
-  | { type: 'phase_surprise'; payload: PhaseSurpriseAttention };
+  | { type: 'phase_surprise'; payload: PhaseSurpriseAttention }
+  /** A swarmery link control command moved (queued → delivered → done /
+   *  failed / expired) — docs/mods-link-protocol.md "Live updates". */
+  | { type: 'link_command'; payload: LinkCommandNote }
+  /** A swarmery link turn got both forecast halves and was scored
+   *  (docs/mods-link-protocol.md "Forecast"). Advisory; a refetch signal. */
+  | { type: 'turn_surprise'; payload: TurnSurprise }
+  /** A swarm message row was stored, paired or acked (phase 6). A refetch signal. */
+  | { type: 'swarm_message'; payload: { sessionId: number; projectId: number } }
+  /** A project's live file claims changed (phase 6). A refetch signal. */
+  | { type: 'swarm_claim'; payload: { projectId: number } };
 
 /** Payload of the phase_surprise WS frame. */
 export interface PhaseSurpriseAttention {
@@ -1643,6 +2298,52 @@ export interface PhaseSurpriseAttention {
   index: number;
   top: string;
   summary: string;
+}
+
+/** Component names of a turn's surprise vector (internal/turnforecast). */
+export type TurnSurpriseComponent =
+  | 'unexpected_files'
+  | 'missed_files'
+  | 'tests_miss'
+  | 'steps_miss'
+  | 'overconfidence';
+
+/** One scored turn — mirrors turnforecast.Turn; also the turn_surprise payload. */
+export interface TurnSurprise {
+  id: number;
+  sessionId: number;
+  sessionUuid: string | null;
+  projectId: number | null;
+  runId: string;
+  turnSeq: number;
+  startedAt: string;
+  surprise: number;
+  /** The largest component — a TurnSurpriseComponent, typed as string so an
+   *  unknown future name still renders. */
+  top: string;
+  model: string;
+}
+
+/** One confidence bin of the turn-forecast calibration — mirrors turnforecast.Bin.
+ *  An empty bin (n = 0) carries null meanConfidence and hitRate. */
+export interface TurnForecastBin {
+  lo: number;
+  hi: number;
+  n: number;
+  meanConfidence: number | null;
+  hitRate: number | null;
+}
+
+/** GET /api/insights/turn-forecasts — turnForecastsDTO in internal/api/link_forecast.go. */
+export interface TurnForecastsResp {
+  days: number;
+  n: number;
+  /** n < 30: too few scored turns to read the curve. */
+  tooFew: boolean;
+  bins: TurnForecastBin[];
+  /** The window's most surprising turns, highest first (at most 10). */
+  top: TurnSurprise[];
+  avgForecastTokens: number | null;
 }
 
 // --- Fusion phase 1: task board — additive contracts --------------------------
@@ -1668,7 +2369,7 @@ export type TaskPriority = 'urgent' | 'high' | 'normal' | 'low';
  * were written against an incomplete set — and the one that indexes a Record by
  * origin crashed the card renderer on the first fix card that reached the board.
  */
-export type TaskOrigin = 'manual' | 'session' | 'llm' | 'verify-fix';
+export type TaskOrigin = 'manual' | 'session' | 'llm' | 'verify-fix' | 'github';
 
 /**
  * Where a captured card came from — Go: boardTaskSourceDTO (migration 0066).
@@ -1859,6 +2560,8 @@ export interface LandTaskResponse {
   prUrl: string;
   branch: string;
   task: BoardTask;
+  /** The provider's vocabulary for the change request just opened. */
+  terms?: VcsTerms;
 }
 
 // --- fusion phase 13: playbooks (selectable workflows) ------------------------
@@ -1959,7 +2662,19 @@ export interface PlanningQuestion {
   description?: string;
   options: PlanningOption[];
   runningPlan?: PlanningSummary;
+  /** What reversing this decision later would cost (decision ids, migration
+   *  0120). Missing on questions stored before the field existed — read as cheap.
+   *  A skipped expensive question becomes an `undecided` D-n that holds every
+   *  phase depending on it; a skipped cheap one takes the recommended option. */
+  costToChange?: PlanningCost;
+  /** The planner's one-line why behind costToChange. */
+  costReason?: string;
+  /** What the daemon repaired while parsing (`question_cost_missing`, …). */
+  lints?: string[];
 }
+
+/** Go `planning.CostCheap` / `CostExpensive`. */
+export type PlanningCost = 'cheap' | 'expensive';
 
 /** Go `planning.wizardAnswer` — the JSON stamped onto a history turn. */
 export interface PlanningAnswer {
@@ -2005,6 +2720,8 @@ export type PlanningWizardStatus =
  * matches the bytes on the wire.
  */
 export interface PlanningStatus {
+  /** planning_sessions.id — addresses PATCH …/turns/{seq}/cost; 0 when no wizard row. */
+  planningSessionId: number;
   active: boolean;
   sessionUuid: string;
   sessionId: number | null;
@@ -2100,10 +2817,88 @@ export interface RevisionConflict {
 
 /**
  * system_item_updated payload kind — which registry table itemId points into
- * (agents / skills / hooks / commands). Mirrors the Kind constants in
+ * (agents / skills / hooks / commands / mods). Mirrors the Kind constants in
  * internal/sysscan.
  */
-export type SystemItemKind = 'agent' | 'skill' | 'hook' | 'command';
+export type SystemItemKind = 'agent' | 'skill' | 'hook' | 'command' | 'mod';
+
+// --- mods-swarmery-link phase 9: System → Mods ---------------------------------
+// Go DTOs: internal/api/mods.go (modDTO / modDetailDTO) over internal/modscan's
+// Report and Badge. The folder path is served; module source never is.
+
+/** modscan.Badge — one risk marker derived from a mod's hooked events + calls. */
+export interface ModBadge {
+  level: 'red' | 'yellow' | 'unknown';
+  /** The matching rule: "tool.check", "process.*", … ("validate" for unknown). */
+  rule: string;
+  /** Server-side English label ("can approve tool calls"); the UI localises by rule. */
+  label: string;
+  /** The events/calls that hit the rule. */
+  matches: string[];
+}
+
+/** modscan.EnvAccess — env variables a module reads / writes. */
+export interface ModEnvAccess {
+  reads: string[];
+  writes: string[];
+}
+
+/** modscan.GatingHook — a hook that can hold the session (structured in validate). */
+export interface ModGatingHook {
+  module: string;
+  pattern: string;
+  hook: string;
+  hasCatch: boolean;
+}
+
+/** GET /api/system/mods — one row (modDTO), ordered by name then dir. */
+export interface ModSummary {
+  id: number;
+  name: string;
+  /** "<name>@<marketplace>"; null for a plugin-dir mod. */
+  pluginId: string | null;
+  /** Absolute plugin root — shown as text, never its module contents. */
+  dir: string;
+  source: 'cache' | 'plugin-dir';
+  version: string | null;
+  /** null = validate is retried on the next scan pass. */
+  moduleSha: string | null;
+  events: string[];
+  uses: string[];
+  env: ModEnvAccess;
+  state: string[];
+  risk: ModBadge[];
+  errors: string[];
+  validatedAt: string | null;
+}
+
+/** modscan.Report — the parsed `claude plugin validate --strict --json`. */
+export interface ModReport {
+  validated: boolean;
+  success: boolean;
+  errors: string[];
+  warnings: string[];
+  events: string[];
+  uses: string[];
+  env: ModEnvAccess;
+  state: string[];
+  gatingHooks: ModGatingHook[];
+  /** The validator's stdout, verbatim (absent on an unvalidated report). */
+  raw?: unknown;
+}
+
+/** GET /api/system/mods/{id} — the row plus the full report. */
+export interface ModDetail extends ModSummary {
+  report: ModReport;
+}
+
+/** POST /api/system/mods/rescan — sysscan.ModStats of the forced pass. */
+export interface ModRescanResult {
+  mods: number;
+  validated: number;
+  parseErrors: number;
+  removed: number;
+}
 
 /**
  * Payload of `system_item_updated` (phase 4 — system registry, frozen at
@@ -2222,6 +3017,8 @@ export interface SystemItem {
    * deliberately drops.
    */
   documented: boolean;
+  /** Agents only: frontmatter `planExecutor: true` — may be handed a whole plan. */
+  planExecutor: boolean;
   /** MAX(events.ts) by agent_id/skill_id; null while never referenced. */
   lastUsed: string | null;
   /** COUNT(DISTINCT session_id) over the last 30 days. */
@@ -2337,10 +3134,11 @@ export interface SystemStaleOverride {
   hint: string;
 }
 
-/** Go: deadComponentDTO — an active agent_dead lint finding, insight framing. */
+/** Go: deadComponentDTO — an active agent_dead / skill_dead lint finding,
+ * insight framing (usage matched by name over 30 days; advisory). */
 export interface SystemDeadComponent {
-  /** Always 'agent' today — agent_dead is the only telemetry-dead rule. */
-  kind: 'agent';
+  /** agent (agent_dead) | skill (skill_dead). */
+  kind: 'agent' | 'skill';
   id: number;
   name: string;
   scope: 'global' | 'project';
@@ -2381,6 +3179,55 @@ export interface SystemInsights {
    * drift scanner.
    */
   pluginDrift?: SystemPluginDrift[];
+  /** Active skill_desc_similar / session_skill_load_high findings. Additive
+   * optional: absent on a daemon older than the skill audit. */
+  skillAudit?: SystemSkillAuditFinding[];
+  /** The newest weekly skill-audit report; null before the routine wrote one,
+   * absent on an older daemon. */
+  skillAuditReport?: SystemSkillAuditReport | null;
+  /**
+   * Active session-start cost findings — claude_md_oversized,
+   * claude_md_over_200_lines, mcp_server_unused_30d, always_on_budget.
+   * Additive optional.
+   */
+  startCost?: SystemStartCost[];
+}
+
+/** Go: skillAuditFindingDTO — one active skill_desc_similar or
+ * session_skill_load_high finding (sysscan/skillaudit.go). */
+export interface SystemSkillAuditFinding {
+  rule: 'skill_desc_similar' | 'session_skill_load_high';
+  severity: LintSeverity;
+  message: string;
+  /** skill_desc_similar: the pair's two names; [] for a project finding. */
+  skills: string[];
+  /** session_skill_load_high: the flagged project; null for a pair. */
+  projectSlug: string | null;
+}
+
+/** Go: skillAuditReportDTO — the newest weekly skill-audit report on disk
+ * (<workspace>/swarmery/workspace/retro/skill-audit-<date>.md). */
+export interface SystemSkillAuditReport {
+  /** YYYY-MM-DD, from the file name. */
+  date: string;
+  path: string;
+}
+
+/** Go: skillAuditReportBodyDTO — GET /api/system/skill-audit/report. */
+export interface SystemSkillAuditReportBody extends SystemSkillAuditReport {
+  /** Redacted. */
+  markdown: string;
+}
+
+/** One active session-start cost finding (Go: startCostDTO). */
+export interface SystemStartCost {
+  rule: string;
+  severity: string;
+  target: string;
+  message: string;
+  /** Null for a user-scope MCP server — every project loads it. */
+  projectSlug: string | null;
+  projectPath: string;
 }
 
 /** One active plugin_* finding, resolved to the project it belongs to. */
@@ -3133,10 +3980,24 @@ export interface Account {
   ingested: boolean;
   /** Project paths EXPLICITLY bound to this account (not "every unbound project"). */
   projects: string[];
+  /** Bound paths with NO live (non-archived) projects row — visible, never
+   * presented as indexed. Absent on an older daemon. */
+  projectsUnindexed?: string[];
+}
+
+/** A binding file the read side ignores (git-tracked, indeterminate, or an
+ * untrusted mode/owner/type) — counted under no account. */
+export interface IgnoredBinding {
+  path: string;
+  /** The account key the file names ('' when it cannot be read). */
+  declares: string;
+  reason: string;
 }
 
 export interface AccountsResponse {
   accounts: Account[];
+  /** Never null on a current daemon; absent on an older one. */
+  ignoredBindings?: IgnoredBinding[];
 }
 
 /** Go: provisionResponse (internal/api/accounts.go:113) */
@@ -3312,7 +4173,10 @@ export interface RunEvent {
   id: number;
   /** The resumed session — the same uuid as the run's own, for cross-linking. */
   sessionUuid: string;
-  kind: 'continuation' | 'blocked' | 'partial' | 'done';
+  /** `criteria_tampered`: a copy-back restored acceptance criteria the executor
+   *  reworded or deleted (quality standard and up); its detail is
+   *  `{"edits": CriterionEdit[]}`. */
+  kind: 'continuation' | 'blocked' | 'partial' | 'done' | 'criteria_tampered';
   /** 1..2 for `continuation`; 0 otherwise. */
   attempt: number;
   /** The blocked reason, or the message the continuation was sent with. */
@@ -3359,7 +4223,32 @@ export type RunConflictCode =
   | 'phase-running'
   | 'plan-not-active'
   | 'no-phases'
-  | 'plan-complete';
+  | 'plan-complete'
+  /** the run's account cannot run — its circuit breaker is open (sign-in or access
+   *  refused, or a usage limit). Resolved from the Inbox alert's "Probe & resume". */
+  | 'account-breaker'
+  /** phase run only: the dependencies are complete, but on run branches that are
+   *  unmerged and have diverged — the body names `branches` and `base`, and the fix
+   *  is a merge the operator performs. */
+  | 'deps-unmerged'
+  /** phase run only: the last run ended blocked and nothing a re-run would see has
+   *  changed. Lapses at `retryAfter`; `{force: true}` on the request runs it anyway. */
+  | 'blocked-unchanged'
+  /** phase run only: the run was resolved onto a dependency branch but a leftover
+   *  worktree of this phase predates that branch's tip — `message` names it. */
+  | 'cannot-stack'
+  /** phase run only: the dependency commit to start from stopped resolving between
+   *  resolution and acquisition; the same request resolves afresh. */
+  | 'start-ref-unresolved'
+  /** phase run only: every open criterion is `[MANUAL]` — no run can close it; the
+   *  body adds `manualOpen` and a `hint`. The phase is listed in Needs you. */
+  | 'manual-only'
+  /** phase run only: the doc's `Earliest:` date is still in the future; the body
+   *  adds `earliest` (YYYY-MM-DD) and a `hint`. */
+  | 'not-yet-earliest'
+  /** phase run only: the doc's `**Depends on decisions:**` names a decision still
+   *  undecided and expensive to change; the body adds `decisions`, `detail`, `hint`. */
+  | 'decision-undecided';
 
 /** The phase doc's verification opt-in (epic_phases.verify_mode). */
 export type PhaseVerifyMode = 'off' | 'normal' | 'strict';
@@ -3367,9 +4256,121 @@ export type PhaseVerifyMode = 'off' | 'normal' | 'strict';
 /** A read-only verification verdict (epic_phases.verify_verdict / tasks.verify_verdict). */
 export type PhaseVerifyVerdict = 'pass' | 'fail' | 'inconclusive';
 
+/** The phase doc's opt-in to the DETERMINISTIC test-first check (`**TDD:** on`). */
+export type PhaseTddMode = 'on' | 'off';
+
+/** The test-first check's verdict (Go internal/tddcheck).
+ *
+ *  `not-applicable` is a PASSING answer: the project declares no `tdd.suites`, so
+ *  there was nothing to check and nothing is held. A run that merely made no
+ *  commits is `fail`, not this — "nothing to prove" and "nothing was proven" are
+ *  not the same answer. Neither is `error`, which is the check failing to RUN at
+ *  all (an unreadable history, a temp worktree it could not create): it holds the
+ *  phase, and the detail's `reason` is the only thing an operator can act on. */
+export type PhaseTddVerdict = 'pass' | 'fail' | 'not-applicable' | 'error';
+
+/** Which of the four questions the check failed on. '' for an `error`, which
+ *  reached none of them. */
+export type PhaseTddCheck = 'tests-only' | 'red' | 'green' | 'frozen' | 'hollow' | 'churn' | '';
+
+/** Whether the failure can still be fixed on this branch: `history` is a property
+ *  of commits already made (the run has to be redone), `fixable` of the current
+ *  tip (the next run can put it right). `blocked` is neither — the check never
+ *  reached an answer, so the branch is not what is wrong. */
+export type PhaseTddClass = 'history' | 'fixable' | 'blocked' | '';
+
+/** The strict test-writer stage's record on a phase (Go: api.testWriterDTO). */
+export interface PhaseTestWriter {
+  state: 'running' | 'done' | 'failed';
+  /** The stage's commit — the run's red commit; '' when it made none. */
+  commit: string;
+  /** Why the stage failed; '' otherwise. */
+  reason: string;
+}
+
+/** epic_phases.tdd_detail — what failed, where, and what the suite printed.
+ *  Go: phaserun.tddDetailDTO. */
+export interface TddDetail {
+  class: PhaseTddClass;
+  check: PhaseTddCheck;
+  /** The non-test paths of a mixed first commit, or the frozen tests that changed.
+   *  [] for the two suite checks, whose subject is a command, not a file. */
+  files: string[];
+  /** The commit the failed check judged. */
+  commit: string;
+  /** Tail of what the suite printed (<= 4 KiB), for the red and green checks. */
+  output: string;
+  /** The suite whose run failed; '' when the failure is not about one suite. */
+  suite: string;
+  /** One line for a case with no file and no command behind it. */
+  reason: string;
+  /** The churn check's edits to tests that existed before the run (quality
+   *  standard and up); absent when the check did not run or found nothing. */
+  churn?: TddChurnEntry[];
+  /** The remedy — what to do about this verdict, in a sentence or two. Set on
+   *  every fail and error; absent on a pass and on details stamped before it. */
+  fix?: string;
+  /** A hollow finding's 1-based line in `files[0]`; absent otherwise. */
+  line?: number;
+  /** The regex or glob a hollow finding matched (or, for no-assert, looked for
+   *  and did not find); absent otherwise. */
+  pattern?: string;
+}
+
+/** One acceptance-criteria edit a copy-back undid (Go wsingest.CriterionEdit):
+ *  `before` is the lent label, `after` what the executor returned. */
+export interface CriterionEdit {
+  kind: 'reworded' | 'added' | 'deleted';
+  before?: string;
+  after?: string;
+}
+
+/** A phase's effective quality level (Go internal/quality). `auto` never
+ *  reaches a phase: it resolves to standard or strict by the size band. */
+export type QualityLevel = 'off' | 'standard' | 'strict' | 'auto';
+
+/** Where the effective level came from (quality.Source*). */
+export type QualitySource = 'disabled' | 'header' | 'project' | 'auto' | 'default';
+
+/** A review hand-over's cause (review_handovers.cause). */
+export type HandoverCause = 'spec' | 'executor' | 'incomplete' | 'test-writer';
+
+/** cause → count, every cause present even at zero. */
+export type HandoverCounts = Record<HandoverCause, number>;
+
+/** GET /api/reviews/handovers (Go api.handoversDTO). */
+export interface ReviewHandovers {
+  handoversByCause: HandoverCounts;
+  byProject: { projectSlug: string; handoversByCause: HandoverCounts }[];
+  byPlan: { taskId: number; planTitle: string; projectSlug: string; handoversByCause: HandoverCounts }[];
+}
+
+/** One edit to a test that existed before the run. Go: tddcheck.ChurnEntry. */
+export interface TddChurnEntry {
+  file: string;
+  /** Line in the tip file for an edit; in the base file for a deletion. */
+  line: number;
+  /** deleted / weakened fail the check; changed is listed for the reviewer. */
+  kind: 'deleted' | 'weakened' | 'changed';
+  /** The expectation line before and after the edit; '' when there is none. */
+  old: string;
+  new: string;
+}
+
 /** One reason a phase did not progress — mirrors phasediag.Blocker. */
 export interface PhaseBlocker {
   kind:
+    /** the last run stopped (an agent `kind: stop` block, or the guard check) and
+     *  waits on an answer nobody gave yet — `decisionId` / `trigger` name it
+     *  (phasediag.KindDecisionOpen). Always emitted first. */
+    | 'decision-open'
+    /** the phase's own branch holds the stopped run's commits and an open decision
+     *  is what they wait on: answering lets a retry continue on them, so deleting
+     *  is the destructive alternative, not the fix (phasediag.KindBranchAwaitsDecision). */
+    | 'branch-awaits-decision'
+    /** the blocked run's stop was answered since, and the answer lets the next run
+     *  build on the branch — a retry continues on it (phasediag.KindBranchContinues). */
+    | 'branch-continues'
     | 'dep-incomplete'
     | 'dep-unmerged'
     | 'branch-blocks-retry'
@@ -3383,6 +4384,15 @@ export interface PhaseBlocker {
      *  `runOutcome` stays checkbox-derived, and this blocker carries the verifier's
      *  own reasons in `detail` (phasediag.KindVerifyFailed). */
     | 'verify-failed'
+    /** the phase opted into verification, every criterion is ticked, and no verdict
+     *  landed (or it was `inconclusive`) — the ABSENCE of a grade, not a grade
+     *  against the work (phasediag.KindUnverified). */
+    | 'unverified'
+    /** the work landed, but its record did not — an empty Completion Report
+     *  (phasediag.KindUnreported). */
+    | 'unreported'
+    /** ADVISORY: the plan has no lesson recorded; blocks nothing (phasediag.KindNoLesson). */
+    | 'no-lesson'
     | 'no-criteria'
     /** a swarm/phase-<id> branch whose id matches no phase row: work stranded under
      *  a previous id generation. A legitimate delete target, but only through the
@@ -3396,6 +4406,17 @@ export interface PhaseBlocker {
    *  client-side. Omitted on every other kind (Go `omitempty`). */
   branch?: string;
   commitsAhead?: number;
+  /** Branch kinds: the branch the counts were measured against — what the
+   *  inspect/merge commands run against. Absent from an older daemon. */
+  base?: string;
+  /** decision-open only: the open decision's `D-n` and the stop's trigger. */
+  decisionId?: string;
+  trigger?: string;
+  /** decision-open / branch-awaits-decision: protected files the stopped run's
+   *  branch changed. Empty or absent ⇒ any answer lets a retry continue on the
+   *  branch; non-empty ⇒ only the guard's `allow-add-to-scope` keeps the work
+   *  (phasediag.AnswerContinuesBranch). Absent from an older daemon. */
+  protectedChanged?: string[];
 }
 
 /** The executor's own last word — mirrors phasediag.AgentMessage. */
@@ -3427,6 +4448,179 @@ export interface PhaseDiagnosis {
   agentMessage: PhaseAgentMessage | null;
 }
 
+/** The one blocker/action codes (Go internal/phasestate) — a closed vocabulary;
+ *  an unknown string (a newer daemon) renders through phaseStateCopy's fallback. */
+export type PhaseStateBlockerCode =
+  | 'running'
+  | 'access-missing'
+  | 'decision-open'
+  | 'deps'
+  | 'verify-failed'
+  | 'branch-conflict'
+  | 'already-landed'
+  | 'not-pushed'
+  | 'pr-open'
+  | 'manual-open'
+  | 'not-started'
+  | 'done'
+  /** The operator skipped the phase (`Status: Skipped`): the only blocker, no
+   *  action — reopen undoes it. Sent by a daemon with POST …/skip. */
+  | 'skipped';
+
+export type PhaseStateActionId =
+  | 'run'
+  | 'retry'
+  | 'answer-decision'
+  | 'restore-access'
+  /** Push the run branch AND open its change request — one land {action:"pr"}. */
+  | 'push-pr'
+  /** The open change request's checks failed: land {action:"return",
+   *  reason:"ci-failure"} sends the phase back to its agent on the same branch. */
+  | 'return-ci'
+  | 'open-pr'
+  | 'merge-pr'
+  | 'close-phase'
+  | 'manual-tick'
+  | 'wait';
+
+/** One dependency a `deps` blocker waits on (Go phasestate.Dep), with that
+ *  dependency's own blocker `code` and `next` action id — depth 1. `code`/`next`
+ *  are '' when it could not be expanded (no phase id). */
+export interface PhaseStateDep {
+  kind: 'dep-incomplete' | 'dep-unmerged' | string;
+  summary: string;
+  branch?: string;
+  commitsAhead?: number;
+  /** The dependency's epic_phases id; absent when unknown. */
+  phaseId?: number;
+  seq: number;
+  name: string;
+  code: PhaseStateBlockerCode | '';
+  next: PhaseStateActionId | '';
+}
+
+/** What an answer's rerun did (POST …/decisions/{id} {rerun:true}): started with
+ *  the run's session, or not, with a code (`not-needed`, `not-attached`,
+ *  `state-unreadable`, or the run endpoint's own refusal code such as
+ *  `no-free-run-slot`) and the daemon's sentence. The answer is recorded either way. */
+export interface PhaseDecisionRerun {
+  started: boolean;
+  sessionUuid?: string;
+  code?: string;
+  message?: string;
+}
+
+/** POST …/skip's `dependents` answer (D-5): the dependents may start as if the
+ *  phase were done, or are skipped with it. */
+export type PhaseSkipDependents = 'release' | 'skip-too';
+
+/** One phase a skip touched, or a dependent the 409 `dependents-required` lists. */
+export interface PhaseSkipRef {
+  phaseId: number;
+  seq: number;
+  name: string;
+}
+
+export type PhaseStateWaitCode = 'executor-running' | 'settling' | 'ci-pending' | 'status-unread';
+
+/** One answer `answer-decision` offers (phasestate.Option). `label` is "" for
+ *  the daemon's own guard/review options (the UI labels them); non-empty for
+ *  an agent-declared stop's own wording. */
+export interface PhaseStateOption {
+  id: string;
+  label?: string;
+  /** `keeps-branch` | `drops-branch`, "" when the answer does not touch one. */
+  consequence?: string;
+}
+
+export interface PhaseStateWait {
+  code: PhaseStateWaitCode;
+}
+
+/** What kind of thing an access-error stop asks a human to do. */
+export type PhaseStateNeedKind = 'login' | 'operator-check' | 'external';
+
+/** One thing an access-error stop says a human has to do (phasestate.Need) —
+ *  `restore-access` lists them. The agent never gets the operator's
+ *  credentials: the operator does each need and marks it here. */
+export interface PhaseStateNeed {
+  /** What POST …/decisions/{decisionId}/needs/{index} addresses. */
+  index: number;
+  /** An unknown string is a newer daemon's kind — rendered as a plain row. */
+  kind: PhaseStateNeedKind | string;
+  label: string;
+  /** login: the command the operator runs themself — the daemon never does. */
+  command?: string;
+  /** external: the change request's URL. */
+  ref?: string;
+  done: boolean;
+  /** `operator` | `provider` once done. */
+  doneBy?: string;
+  /** RFC3339 — when it was marked done. The mark endpoint returns it; /state
+   *  does not carry it yet, so it is optional. */
+  doneAt?: string;
+  /** operator-check: what the operator saw. */
+  note?: string;
+}
+
+/** The one action the operator does next (phasestate.Action); absent ⇔ the
+ *  phase is done. */
+export interface PhaseStateAction {
+  id: PhaseStateActionId;
+  enabled: boolean;
+  waitingFor?: PhaseStateWait;
+  /** Where the action happens off the dashboard: `merge-pr`'s change request,
+   *  or a plan decision's planning turn. */
+  href?: string;
+  /** answer-decision's answers — and, on restore-access, the agent's options
+   *  for answering the stop otherwise. */
+  options?: PhaseStateOption[];
+  /** restore-access: what the operator has to do, with each one's done state. */
+  needs?: PhaseStateNeed[];
+}
+
+/** One reason the phase is not moving (phasestate.Blocker). */
+export interface PhaseStateBlocker {
+  code: PhaseStateBlockerCode;
+  params?: Record<string, unknown>;
+  /** ISO timestamp this blocker started to hold, when known. */
+  since?: string;
+}
+
+/** What the last run did, for the phase's narrative (phasestate.Story). */
+export interface PhaseStateStory {
+  runOutcome: PhaseRunOutcome;
+  /** null when the run's baseline was never measured. */
+  criteriaBefore: number | null;
+  criteriaAfter: number;
+  criteriaTotal: number;
+  agentMessage: PhaseAgentMessage | null;
+  /** How many attempts the phase guard refused during the run. */
+  guardBlocks: number;
+  /** How many runs the phase has had. */
+  runs: number;
+}
+
+/** The graders' answers about the work (phasestate.Checks). `''` ⇔ never graded. */
+export interface PhaseStateChecks {
+  verifyVerdict: PhaseVerifyVerdict | '';
+  verifyDetail: string;
+  reviewVerdict: PhaseVerifyVerdict | '';
+  /** Review findings no later round resolved. */
+  reviewFindings: number;
+}
+
+/** The one answer per phase — GET/POST …/phases/{id}/state|close (Go
+ *  internal/phasestate.PhaseState). Replaces the per-surface derivations
+ *  (reviewNextStep.ts, the run-outcome diagnosis modal's blockerGuide.ts). */
+export interface PhaseState {
+  blocker: PhaseStateBlocker;
+  next: PhaseStateAction | null;
+  others: PhaseStateBlocker[];
+  story: PhaseStateStory;
+  checks: PhaseStateChecks;
+}
+
 /** One epic phase — mirrors epicPhaseDTO in internal/api/epics.go. */
 /** Go: phaseModelUseDTO — one model a phase run actually used, and how many
  * assistant turns it carried. The count is what makes the list readable: "42
@@ -3435,6 +4629,28 @@ export interface PhaseDiagnosis {
 export interface PhaseModelUse {
   model: string;
   turns: number;
+}
+
+/** One decision holding a phase (Go `decisionHoldRefDTO`). */
+export interface DecisionHoldRef {
+  decisionId: string;
+  question: string;
+  /** The planning turn that asked it (D-n's n). */
+  seq: number;
+  /** null for a decision born in the README rather than an interview. */
+  planningSessionId: number | null;
+  /** The dashboard path of the planning turn that asked it (Go
+   *  phasegate.PlanningTurnLink) — the hold's "decide now" link. Absent for a
+   *  README decision, an unknown project slug, or an older daemon. */
+  planningTurn?: string;
+}
+
+/** A phase's decision hold (Go `decisionHoldDTO`): non-null while a decision it
+ *  depends on is undecided and expensive to change. */
+export interface DecisionHold {
+  /** `decision-undecided: D-3 (<question>)` — the run gate's refusal text. */
+  detail: string;
+  decisions: DecisionHoldRef[];
 }
 
 export interface EpicPhase {
@@ -3448,10 +4664,29 @@ export interface EpicPhase {
   dependsOn: number[];
   checkboxesDone: number;
   checkboxesTotal: number;
+  /** Optional on the type so fixtures predating migration 0122 stay valid; the
+   *  daemon always sends it (null when nothing holds the phase). */
+  decisionHold?: DecisionHold | null;
+  /** Unticked `[LAND]` criteria (migration 0105): closed by landing — the daemon
+   *  ticks them when the change request merges. Still inside checkboxesTotal. */
+  landOpen: number;
+  /** The branch the phase's last run committed on (`epic_phases.run_branch`) —
+   *  the only branch landing pushes. `''` when the daemon never ran the phase. */
+  runBranch: string;
+  /** Unticked `[MANUAL]` criteria: only a human closes them. A phase whose open
+   *  criteria are ALL manual is refused a run (409 `manual-only`) and listed in
+   *  Needs you. Still inside checkboxesTotal. */
+  manualOpen: number;
   /** The phase doc's own `Status:` header marker (normalized); null when the
    * doc carries none. Lets an executor flag "working on this now" before the
    * first checkbox tick. */
-  docStatus: 'pending' | 'in_progress' | 'done' | null;
+  docStatus: 'pending' | 'in_progress' | 'blocked' | 'done' | null;
+  /** What the agent driving a WHOLE-PLAN run says about this phase, off the doc's
+   * `Status:` marker — such a run never stamps the phase's own run fields, so
+   * without this the ledger cannot tell which phase it is on. `running`: a plan
+   * run is in flight and the doc says In progress. `blocked`: the doc says
+   * Blocked and the phase is not complete. Go: epicPhaseDTO.ExecutorState. */
+  executorState?: 'running' | 'blocked' | null;
   /** RFC3339 mtime of the phase doc at scan time — liveness signal (executor
    * edits change the doc and re-trigger the scan). */
   docUpdatedAt: string | null;
@@ -3523,6 +4758,27 @@ export interface EpicPhase {
    *  work land?" and the verdict answers "was it confirmed?" — two questions. */
   verifyVerdict: PhaseVerifyVerdict | null;
   verifyDetail: string | null;
+  /** The phase doc's opt-in to the deterministic test-first check (`**TDD:** on`),
+   *  the verdict git produced, and its detail. Beside the verify fields, never
+   *  merged into them: an agent's judgement of whether the work met its criteria
+   *  and git's answer to whether the tests came first are different questions with
+   *  different next actions. */
+  tddMode: PhaseTddMode;
+  tddVerdict: PhaseTddVerdict | null;
+  tddDetail: TddDetail | null;
+  /** The strict test-writer stage of the phase's current run (Go:
+   *  api.testWriterDTO, migration 0148): an independent session that wrote the
+   *  failing tests before the executor. null when that run never ran it. Optional
+   *  so fixtures that predate the field still type-check. */
+  testWriter?: PhaseTestWriter | null;
+  /** The phase's quality level (proportional quality gates): the doc's
+   *  `**Quality:**` row as written ('' when absent), and the effective level
+   *  its last run resolved at start with where it came from — off / '' for a
+   *  phase that never ran under it. Optional so fixtures that predate the
+   *  fields still type-check; absent reads as off / default. */
+  qualityHeader?: string;
+  qualityLevel?: QualityLevel | '';
+  qualitySource?: QualitySource | '';
   /** THE completion gate's answer (server-side, internal/phasegate): may this phase
    *  be called DONE? Read this instead of comparing checkboxesDone to
    *  checkboxesTotal — the client used to re-derive completion and could therefore
@@ -3535,6 +4791,27 @@ export interface EpicPhase {
   /** Why the gate refused, in the operator's words; [] when complete. A list because
    *  one gate cites every reason it has. */
   completionBlockers: string[];
+  /** The server's answer to "may this phase be graded again?" (phaserun.ReverifyEligible):
+   *  verification on, every criterion ticked, a run branch, not landed, verdict not
+   *  `pass`, no run live. Gates the **Verify again** action — the client never
+   *  re-derives it. Absent from a daemon older than the re-verify endpoint. */
+  canReverify?: boolean;
+  /** The server's answer to "may the test-first check be run now?" — `**TDD:** on`, no
+   *  verdict yet, a run branch, not running, no run slot held, no whole-plan run active.
+   *  Gates the **Check test-first** action (POST …/tdd-check). Absent from a daemon older
+   *  than the endpoint. */
+  canCheckTDD?: boolean;
+  /** When the operator accepted the inconclusive verdict without a re-grade
+   *  (POST …/verify/accept, migration 0148). Absent until accepted; cleared by the
+   *  next verdict stamp. The verdict itself is unchanged by an acceptance. */
+  verifyAcceptedAt?: string;
+  /** The reason the operator gave for that acceptance. Absent until accepted. */
+  verifyAcceptReason?: string;
+  /** The verdict is `inconclusive` and not yet accepted — the accept endpoint's own
+   *  condition. Absent from a daemon older than the accept endpoint. */
+  canAcceptVerify?: boolean;
+  /** A verification of this phase is in flight right now (verification_runs). */
+  verifyRunning?: boolean;
   /** The doc's `## Forecast` blocks (migration 0079) — the PRIOR the planner wrote
    *  and/or the POSTERIOR the executor wrote, in document order. [] for every phase
    *  that declares none, which is all of them until an author opts in.
@@ -3553,6 +4830,249 @@ export interface EpicPhase {
    *  scored: no forecast, no actuals, or nothing measurable. ADVISORY: nothing
    *  consults it for completion, and a run is never refused on it. */
   surprise: PhaseSurprise | null;
+  /** The phase's landing lifecycle (migration 0103) — see PhaseLanding. */
+  landing: PhaseLanding;
+  /** Every time this finished phase was reopened because a defect slipped past
+   *  its gates (migration 0104), oldest first. [] when never reopened. */
+  reopens: PhaseReopen[];
+  /** The phase's code reviews (migration 0106, phase_reviews scope='phase'),
+   *  newest first. [] when never reviewed. Absent from a daemon older than the
+   *  review stage — read it as `phase.reviews ?? []`. */
+  reviews?: PhaseReviewSummary[];
+  /** What the latest finished verification run was shown; `{}` or absent = not recorded. */
+  verifyInputs?: GraderInputs | undefined;
+  /** The doc's `kind: review` rounds as the daemon projected them (migration
+   *  0123), oldest round first, each with its findings. [] when the doc carries
+   *  none; absent from an older daemon — read it as `phase.reviewBlocks ?? []`. */
+  reviewBlocks?: ReviewBlock[];
+  /** D21: the phase was Done before review findings existed and carries no
+   *  block. A badge on the Review tab — never a blocker. */
+  legacyReview?: boolean;
+  /** The Completion Report's `**Decisions not in the doc**` lines (quality ≥
+   *  standard; [] at off). Absent from an older daemon — read `?? []`. */
+  declaredDecisions?: ImplicitDecision[];
+  /** The reviewers' `implicit_decisions` no declared line covers (same file,
+   *  ±10 lines). Advice: it never holds the phase. Absent from an older daemon —
+   *  read `?? []`. */
+  undeclaredDecisions?: ImplicitDecision[];
+  /** Where the phase's agent said it changed course (migration 0120, D23):
+   *  workaround words in its assistant prose, oldest first, at most 50 per
+   *  session with text. Absent from an older daemon — read `?? []`. */
+  workaroundHits?: WorkaroundHit[];
+  /** All hits, including the key-only ones past the per-session cap. */
+  workaroundTotal?: number;
+  /** D20: why the doc's latest review round is incomplete — "round N: <reason>"
+   *  — or "" when it is complete or there is none. The completion gate holds the
+   *  phase on it. Absent from an older daemon. */
+  reviewHold?: string;
+  /** The phase's OPEN guard decision: its last run touched protected paths and
+   *  nobody answered yet. null otherwise; absent from an older daemon. */
+  guardDecision?: NeedsYouDecision | null;
+  /** The phase's OPEN review decision (verify-not-trust phase 9): its review cycle
+   *  did not settle on its own — repeat the review or accept it as is. null
+   *  otherwise; absent from an older daemon. Answered inline on the Review tab. */
+  reviewDecision?: NeedsYouDecision | null;
+  /** The phase's current stall — its active stage stopped working (Go
+   *  phaseStallDTO, internal/stall). null when not stalled; absent from a daemon
+   *  older than the stall detector — read it as `phase.stalled ?? null`.
+   *  Notification only: nothing about completion consults it. */
+  stalled?: PhaseStall | null;
+}
+
+/** Which session of a phase run is stalled. */
+export type StallStage = 'executor' | 'reviewer' | 'verifier';
+
+/** Why it counts as stalled: no turn for stallMinutes, a session that ended
+ *  without its report/verdict/record, or a permission request pending too long. */
+export type StallReason = 'no-turns' | 'ended' | 'permission-pending';
+
+/** Mirrors api.phaseStallDTO (the stall_notices ledger the detector's tick keeps). */
+export interface PhaseStall {
+  stage: StallStage;
+  reason: StallReason;
+  /** When the stall began (RFC3339): the last sign of life, or the request's time. */
+  since: string;
+  sinceMinutes: number;
+  /** The stalled stage's session; '' while it has not linked one. */
+  sessionUuid: string;
+  /** The pending permission request behind `permission-pending`. */
+  requestId: number | null;
+}
+
+/** One finding of a review round (Go reviewFindingDTO, internal/api/review_findings.go). */
+export interface ReviewFinding {
+  /** The block's finding id (`R1-1`), else `r<round>-<n>`. */
+  id: string;
+  /** correctness | silent-failure | contract | plan-conformance | quality; ''
+   *  when the doc named another type (kept at the head of `note`). */
+  type: string;
+  file: string;
+  line: number | null;
+  /** The acceptance criterion (or spec SC-n) it breaks; '' when none. */
+  criterion: string;
+  /** An existing test failed because of it. */
+  testCaught: boolean;
+  evidence: string;
+  note: string;
+  /** The round whose `resolves:` closed it; null while open. */
+  resolvedBy: string | null;
+}
+
+/** One `kind: review` round of a phase doc (Go reviewBlockDTO). */
+export interface ReviewBlock {
+  /** "1", "2", … or "plan". */
+  round: string;
+  verdict: 'PASS' | 'FAIL' | 'INCONCLUSIVE';
+  /** false when the review stopped before covering its scope. */
+  complete: boolean;
+  scopeLeft: string[];
+  checkedCallers: string[];
+  resolves: string[];
+  /** The daemon's prose fallback: the reviewer wrote no readable block. */
+  unparsable: boolean;
+  source: 'daemon' | 'interactive' | 'backfill';
+  writtenAt: string;
+  findings: ReviewFinding[];
+}
+
+/** GET /api/epics/{taskId}/phases/{phaseId}/findings (Go phaseFindingsDTO). */
+export interface PhaseFindings {
+  legacyReview: boolean;
+  blocks: ReviewBlock[];
+}
+
+/** One workaround_hits row (Go workaround.Stored, internal/workaround/store.go;
+ *  also GET /api/epics/{taskId}/phases/{phaseId}/workaround-hits). */
+export interface WorkaroundHit {
+  id: number;
+  sessionUuid: string;
+  /** The turn's seq in its session; 0 when the turn is gone. */
+  turnSeq: number;
+  turnAt: string;
+  /** The subagent that said it; '' for the session's main chain. */
+  agentName: string;
+  /** The list entry that matched (as configured, e.g. "for now", "поки що"). */
+  word: string;
+  sentence: string;
+  /** The sentence before and after; '' at either end. */
+  before: string;
+  after: string;
+}
+
+/** One code review of a phase's run as the epic payload carries it (Go reviewDTO,
+ *  internal/api/reviews.go). The full row — with `findings`, which the epic
+ *  payload leaves '' for size — is GET /api/epics/{taskId}/phases/{phaseId}/reviews
+ *  (api/reviews.ts `Review`). */
+export interface PhaseReviewSummary {
+  id: number;
+  /** What the reviewer was shown, recorded beside its verdict; `{}` when not
+   *  recorded, absent from an older daemon. */
+  inputs?: GraderInputs;
+  verdict: 'pass' | 'fail' | 'inconclusive';
+  /** `<class>: <detail>` for an inconclusive review, else the reviewer's reasons. */
+  detail: string;
+  /** 0 for the first review of a run, 1 for the review of its fix re-run. */
+  fixRound: number;
+  /** The run the review graded. */
+  runSessionUuid: string;
+  startedAt: string;
+  finishedAt: string | null;
+  /** The run's guard check (migration 0124); `{}` before it, absent from an older daemon. */
+  guard?: GuardSummary;
+}
+
+/** What a grader (reviewer or verifier) was shown, recorded beside its verdict.
+ *  `{}` = not recorded. */
+export interface GraderInputs {
+  /** 1 when recorded. */
+  v?: number;
+  grader?: 'review' | 'verify';
+  round?: number;
+  /** An operator-triggered repeat, not the automatic grade. */
+  manual?: boolean;
+  /** Doc sections hidden from the grader: 'completion-report' | 'forecast-posterior' | 'review'. */
+  docStripped?: string[];
+  docSha256?: string;
+  diffBase?: string;
+  /** 'guard-summary' | 'look-first' | 'check-first' | 'blast-radius' | 'focus-hint' | 'round2-brief'. */
+  hints?: string[];
+  model?: string;
+  promptSha256?: string;
+}
+
+/** Which gate caught a defect in a finished phase — or that none did. */
+export type ReopenCaughtBy = 'verifier' | 'review' | 'operator' | 'none';
+
+/** One phase_reopens row (Go reopenDTO, internal/api/phase_reopen.go). */
+export interface PhaseReopen {
+  id: number;
+  reason: string;
+  /** The fix's PR/commit URL; '' when none was given. */
+  fixUrl: string;
+  caughtBy: ReopenCaughtBy;
+  /** The criterion labels the reopen unticked. */
+  criteria: string[];
+  createdAt: string;
+}
+
+/** Where a phase's run branch is on its way to the code host. `ready` is DERIVED
+ *  server-side (nothing landed yet and the run finished) and never stored. */
+export type PhaseLandingState = 'none' | 'ready' | 'pushed' | 'pr_open' | 'merged' | 'returned';
+
+/** Mirrors api.landingDTO. Every nullable field stays null until the step that
+ *  writes it has happened. */
+export interface PhaseLanding {
+  state: PhaseLandingState;
+  prUrl: string | null;
+  prNumber: number | null;
+  /** The provider that opened the change request: 'github' | 'gitlab'. */
+  prProvider: string | null;
+  /** The change request's last polled status (repoprovider.ChangeStatus), null
+   *  until polled. */
+  prStatus: PhaseChangeStatus | null;
+  landedAt: string | null;
+  /** The last landing failure the operator has to act on (today:
+   *  `not-authenticated: …`); cleared by the next successful push. */
+  error: string | null;
+}
+
+/** POST /api/epics/{taskId}/phases/{phaseId}/land `action`: push the run branch,
+ *  push it and open a change request, or send the phase back to its agent with
+ *  `feedback` (required for 'return', ≤ 20 KB; answers 202 and restarts the run). */
+export type PhaseLandAction = 'push' | 'pr' | 'return';
+
+/** Mirrors repoprovider.ChangeStatus — the normalized vocabulary every provider
+ *  maps onto (SC-13), so no surface branches on the provider to read it. A
+ *  draft is `state: 'open'` + `draft: true`. */
+export interface PhaseChangeStatus {
+  state: 'open' | 'merged' | 'closed';
+  draft: boolean;
+  ci: 'success' | 'failure' | 'pending' | 'none';
+  review: 'approved' | 'changes_requested' | 'review_required' | 'none';
+  /** When the daemon last read it (RFC 3339, UTC). */
+  checkedAt: string;
+}
+
+/** Mirrors repoprovider.Terms: the provider's vocabulary, so no surface branches
+ *  on the provider to pick a label. */
+export interface ProviderTerms {
+  provider: string;
+  change: string;
+  changeShort: string;
+}
+
+/** GET /api/epics/{taskId}/phases/{phaseId}/review — mirrors api.phaseReviewDTO:
+ *  the run branch's diff (the same reader as the board card diff — `base` is the
+ *  run's start point, or the checked-out branch for a phase that predates it),
+ *  plus the verdict, the landing lifecycle and the provider vocabulary. */
+export interface PhaseReview extends TaskDiff {
+  /** The branch the phase doc's `**Branch:**` header names; '' when it names
+   *  none (or prose). Informational only — land pushes `branch`, never this. */
+  headerBranch: string;
+  verifyVerdict: PhaseVerifyVerdict | null;
+  verifyDetail: string | null;
+  landing: PhaseLanding;
+  terms: ProviderTerms;
 }
 
 /** Surprise components — the keys of `PhaseSurprise.components`. */
@@ -3693,7 +5213,18 @@ export interface SpecCriterion {
   /** Phase seqs whose `**Covers:**` line declares this cid; empty = uncovered
    * (never null). */
   coveredBy: number[];
+  /** SC ↔ test trace (spec_trace): whether a tagged test PROVES the criterion,
+   * separate from the claim above. null when nothing was computed (quality off,
+   * or no covering phase has run); absent from a daemon older than the field. */
+  state?: SpecTraceState | null;
+  /** Test paths backing `state`; [] without a trace. */
+  tests?: string[];
+  /** Seq of the phase that set `state`; null without a trace. */
+  testPhase?: number | null;
 }
+
+/** A criterion's traced test state — mirrors sctrace.Verified/Partial/None. */
+export type SpecTraceState = 'verified' | 'partial' | 'none';
 
 /** A phase `**Covers:**` reference to an id the spec never declared — a
  * speculation signal. Mirrors specUnknownRefDTO. */
@@ -3709,6 +5240,112 @@ export interface EpicSpec {
   covered: number;
   total: number;
   unknownRefs: SpecUnknownRef[];
+}
+
+/** A decision-table chip, strongest first — mirrors the Chip* constants in
+ *  internal/wsingest/evidence_table.go. */
+export type DecisionChip = 'evidence' | 'remaining' | 'not-implemented' | 'not-verified';
+
+/** The latest plan review's state — mirrors wsingest.PlanReviewState. */
+export interface PlanReviewState {
+  status: 'none' | 'pass' | 'fail' | 'not-verified';
+  /** The inconclusive class (reviewer-timed-out, incomplete, …); "" otherwise. */
+  reason: string;
+  detail: string;
+  /** RFC 3339 when it finished; "" for none. */
+  at: string;
+}
+
+/** One decision_evidence row behind a chip — mirrors wsingest.EvidenceItem. */
+export interface DecisionEvidenceItem {
+  kind: 'report' | 'pr' | 'review';
+  status: 'evidence' | 'not-implemented' | 'missing';
+  /** doc — written into a phase doc; plan-review — the daemon's own plan review. */
+  source: 'doc' | 'plan-review';
+  phaseId: number | null;
+  phaseSeq: number | null;
+  excerpt: string;
+  reason: string;
+}
+
+/** One declared id of the plan — mirrors wsingest.DecisionTableRow. */
+export interface DecisionTableRow {
+  /** "D-2" | "SC-4". */
+  id: string;
+  kind: 'decision' | 'criterion';
+  text: string;
+  /** The decision's answer; "" for a criterion. */
+  answer: string;
+  /** decided | undecided | recommended for a decision, done | open for a criterion. */
+  status: string;
+  chip: DecisionChip;
+  /** The not-implemented why, or the plan review's reason class. */
+  reason: string;
+  /** Seqs of the phases claiming it, ascending; never null. */
+  phases: number[];
+  /** Never null. */
+  evidence: DecisionEvidenceItem[];
+}
+
+/** Rows per chip — mirrors wsingest.DecisionTableCounts. */
+export interface DecisionTableCounts {
+  evidence: number;
+  remaining: number;
+  notImplemented: number;
+  notVerified: number;
+}
+
+/** The decision → phase → evidence table — mirrors wsingest.DecisionTable (the
+ *  epic payload's `evidence`). */
+export interface DecisionTable {
+  planReview: PlanReviewState;
+  /** Never null; empty for a plan with neither decisions nor spec criteria. */
+  rows: DecisionTableRow[];
+  counts: DecisionTableCounts;
+}
+
+/** GET /api/epics/{taskId}/evidence — the table keyed by its task. */
+export interface EpicEvidence extends DecisionTable {
+  taskId: number;
+}
+
+/** One row of GET /api/epics/{taskId}/terminal-sessions: a session that has this
+ *  plan open in a terminal (a `terminal` pick, or an automatic resolution in the
+ *  last 10 minutes), newest first. `phaseId` is the EpicPhase id as a string, or
+ *  null for a pick of the plan without a phase. */
+export interface TerminalSession {
+  sessionId: number;
+  sessionUuid: string;
+  phaseId: string | null;
+  chosenBy: 'terminal' | 'auto';
+  at: string;
+  live: boolean;
+}
+
+/** One row of GET /api/term/sessions — a live dock PTY, mirrors termSessionDTO
+ *  in internal/api/term.go. `detachedAt` is present only while nobody is
+ *  attached (a background terminal); `foreground` is the shell's current
+ *  foreground process (e.g. `claude`), when the daemon could read it.
+ *  `closesAt` is when the daemon's detach-grace reaper closes a detached
+ *  session. `project`/`projectPath` name the registered project the cwd
+ *  belongs to (absent for one that belongs to none, e.g. an account
+ *  terminal) — the terminal cap is daemon-wide, so the too-many overlay lists
+ *  every project's sessions and labels each one. */
+export interface DockTermSession {
+  id: string;
+  cwd: string;
+  label?: string;
+  startedAt: string;
+  attached: boolean;
+  detachedAt?: string;
+  closesAt?: string;
+  foreground?: string;
+  project?: string;
+  projectPath?: string;
+  /** Effective title of the Claude Code session the terminal runs (a rename wins). */
+  sessionTitle?: string;
+  /** Last PTY activity, RFC 3339. */
+  lastActiveAt?: string;
 }
 
 /** One epic (a workspace plan) — mirrors epicDTO in internal/api/epics.go.
@@ -3739,11 +5376,20 @@ export interface Epic {
   /** Set when this plan is a MICRO-PLAN: the external id of the board card whose
    * dispatch materialized it. The two are one unit of work seen from two pages. */
   cardExternalId: string | null;
+  /** True when the request's `reportsFor` left this plan's completion reports
+   * out: every phase's `completionReport` is null because it was not sent, NOT
+   * because the phase has none. Absent on a full response. */
+  reportsOmitted?: boolean;
   /** Every session task_sessions attaches to this plan: the daemon's own runs
    * (explicit) and the interactive sessions inferred from the plan files they
    * edited (heuristic). Never null — [] means nothing has worked on this plan,
    * which is a different claim from "we don't know". */
   linkedSessions: LinkedSession[];
+  /** The decision → phase → evidence table (verify-not-trust phase 12); absent
+   *  from an older daemon. */
+  evidence?: DecisionTable;
+  /** evidence.planReview.status lifted onto the epic; absent from an older daemon. */
+  planReviewStatus?: PlanReviewState['status'];
 }
 
 /** One task_sessions row joined to its session — mirrors linkedSessionDTO.
@@ -3769,7 +5415,7 @@ export interface LinkedSession {
 /** How a plan run executes its phases. `auto` leaves the run-plan skill's own
  * DAG triage authoritative; the other two force the one call it cannot derive
  * from the manifest. */
-export type PlanRunMode = 'auto' | 'subagents' | 'inline';
+export type PlanRunMode = 'orchestrate' | 'auto' | 'subagents' | 'inline';
 
 /** The plan_runs row for one epic. */
 export interface PlanRun {
@@ -3797,6 +5443,10 @@ export interface PlanDoc {
 // Reuses Recommendation / AgentChangeProposal / RetroLesson for the Insights tab
 // (same shapes the Retro page renders) — no forked contracts.
 
+/** An agent's picker group (fixed vocabulary; scripts/tests/agent-roles.test.sh
+ * enforces it on the shipped roles.json files). Go: knownRoles. */
+export type AgentRole = 'orchestrate' | 'implement' | 'review' | 'research' | 'ops' | 'domain';
+
 /** One roster card: a registry identity + its 30-day rollups (folded by
  * normalised agent name). Go: agentRosterRow. */
 export interface AgentRosterRow {
@@ -3809,6 +5459,13 @@ export interface AgentRosterRow {
   model: string | null;
   path: string;
   description: string | null;
+  /** Picker group, read from the roles.json beside the agent's file
+   * (plugins/<pack>/agents/ or a project's .claude/agents/); 'domain' when the
+   * file names no role. */
+  role: AgentRole;
+  /** False for a plugin agent whose pack the scoped project does not enable;
+   * local agents and the unscoped fleet view are always true. */
+  enabledInProject: boolean;
   /** The agent resolves to a live registry row the rewriter can act on. */
   improvable: boolean;
   runs30d: number;
@@ -4039,4 +5696,211 @@ export interface WorktreesResponse {
   /** False when SWARMERY_WTJANITOR disables the sweeper — the history below is
    * then historical, not current, and the panel says so. */
   enabled: boolean;
+}
+
+// --- phase landing (Phase 5): land request/response + project VCS --------------
+// PhaseLanding / PhaseReview / ProviderTerms live with EpicPhase above.
+
+/** The provider vocabulary under the name the project VCS endpoint uses. */
+export type VcsTerms = ProviderTerms;
+
+/** Body of POST /api/epics/{taskId}/phases/{phaseId}/land. `return` sends the
+ *  phase back to its agent with the reviewer's feedback; `reason: "ci-failure"`
+ *  (the state's return-ci) may leave the feedback out — the daemon writes the
+ *  standard red-CI note naming the change request. */
+export type PhaseLandRequest =
+  | { action: 'push' }
+  | { action: 'pr'; draft?: boolean }
+  | { action: 'return'; feedback: string }
+  | { action: 'return'; reason: 'ci-failure'; feedback?: string };
+
+/** 200 of POST …/land — mirrors the land handler's response. */
+export interface PhaseLandResponse {
+  branch: string;
+  base: string;
+  action: PhaseLandRequest['action'];
+  landing: PhaseLanding;
+  /** The provider's vocabulary (push/pr only; absent on a return). */
+  terms?: VcsTerms;
+}
+
+/** The stable discriminators of a land/review refusal (409 and 422 bodies). */
+export type PhaseLandErrorCode =
+  | 'phase-running'
+  | 'no-run-branch'
+  /** 409: the run branch is gone from the repo. A finished phase was settled
+   *  as merged on the spot (the body then carries `landing`). */
+  | 'run-branch-gone'
+  | 'push-to-base-refused'
+  | 'fork-workflow-unsupported'
+  | 'not-authenticated'
+  | 'no-push-access'
+  | 'remote-diverged'
+  | 'no-remote'
+  | 'binary-missing'
+  | 'provider-unknown'
+  | 'push-failed'
+  | 'change-request-failed'
+  /** POST …/orphan-branch/land only: the orphan gate's refusals
+   *  (api.resolveOrphanBranch) — not a swarm/phase-<id> name, a live phase's
+   *  branch, or a project with no known path. */
+  | 'branch-refused'
+  | 'branch-live-phase'
+  | 'no-project-path';
+
+/** POST /api/epics/{taskId}/orphan-branch/land — mirrors api.landOrphanBranch.
+ *  Nothing is stored: the change request is the record, `url` its link. */
+export interface OrphanLandResponse {
+  branch: string;
+  base: string;
+  url: string;
+  /** null when the URL carried no number. */
+  number: number | null;
+  terms: ProviderTerms;
+}
+
+/** Mirrors api.vcsRemoteDTO: the project's `origin`, credentials stripped. */
+export interface VcsRemote {
+  /** '' when the repo has no origin. */
+  url: string;
+  present: boolean;
+  /** '' when the repo has no origin. */
+  protocol: 'https' | 'ssh' | '';
+}
+
+/** Mirrors api.vcsAuthDTO: whether the daemon is signed in to the host. */
+export interface VcsAuth {
+  status: 'ok' | 'missing' | 'expired' | 'unknown';
+  /** '' when unknown. */
+  login: string;
+  source: 'cli' | 'store' | 'none';
+}
+
+/** GET /api/projects/{id}/vcs — mirrors api.vcsDTO (cached 60s server-side).
+ *  `provider` is for icon lookup only: every label comes from `terms`. */
+export interface VcsInfo {
+  provider: 'github' | 'gitlab' | 'unknown';
+  host: string;
+  terms: VcsTerms;
+  remote: VcsRemote;
+  auth: VcsAuth;
+  /** The configured change-request target; '' = the host's default branch. */
+  baseBranch: string;
+  allowPushToBase: boolean;
+  /** Why `provider` is what it is. */
+  source: 'config' | 'host' | 'probe' | 'unknown';
+  /** The provider CLI's sign-in command for `host` ("<cli> auth login
+   *  --hostname <host>"), chosen by the daemon so the UI never branches on
+   *  `provider`; '' when there is no CLI to name (unknown provider, no host). */
+  cliLogin: string;
+  /** True when the origin exists but its host could not be classified: the UI
+   *  asks once which service hosts it (PUT …/vcs/provider). */
+  askProvider?: boolean;
+}
+
+/** The answer PUT /api/projects/{id}/vcs/provider accepts. */
+export type VcsProviderAnswer = 'github' | 'gitlab';
+
+// --- vcs sign-in (phase 8) ---
+
+/** POST /api/projects/{id}/vcs/login {"method":"device"} → 202 — what the
+ *  human needs to finish a device-flow sign-in in a browser. The device code
+ *  itself never leaves the daemon; `loginId` is the handle to poll. */
+export interface VcsLoginStart {
+  loginId: string;
+  userCode: string;
+  verificationUri: string;
+  /** The verification URI with the user code pre-filled, when the host sends one. */
+  verificationUriComplete?: string;
+  /** Seconds until the user code expires. */
+  expiresIn: number;
+  /** Seconds to wait between polls. */
+  interval: number;
+}
+
+/** One device-flow poll step's outcome. */
+export type VcsLoginStatus = 'pending' | 'ok' | 'expired' | 'denied';
+
+/** GET /api/projects/{id}/vcs/login/{loginId} → 200 (ONE poll step). */
+export interface VcsLoginPoll {
+  status: VcsLoginStatus;
+  /** The signed-in account, on `ok` ('' when the host could not be asked). */
+  login?: string;
+  /** Seconds to wait before the next poll — raised when the host said slow_down. */
+  interval: number;
+}
+
+/** POST /api/projects/{id}/vcs/login {"method":"token","token":"…"} → 200. */
+export interface VcsTokenResult {
+  status: 'ok';
+  login: string;
+}
+
+/** The `code` of a refused sign-in request (409 / 422 / 429 / 404 / 502). */
+export type VcsLoginErrorCode =
+  | 'device-flow-unconfigured'
+  | 'device-flow-disabled'
+  | 'device-flow-failed'
+  | 'too-many-pending-logins'
+  | 'login-not-found'
+  | 'token-unverified'
+  | 'not-authenticated'
+  | 'no-remote'
+  | 'provider-unknown'
+  | 'no-project-path';
+
+// --- landing status (phase 7) ---
+
+/** The stable discriminators of a refused POST
+ *  /api/epics/{taskId}/phases/{phaseId}/landing/refresh: 409
+ *  `no-change-request` (the phase has no PR/MR to read), or a 422 whose code is
+ *  the landing_error code the daemon stamped (`status-failed` for a read that
+ *  failed for any unclassified reason). */
+export type PhaseLandingRefreshErrorCode =
+  | 'no-change-request'
+  | 'not-authenticated'
+  | 'binary-missing'
+  | 'no-remote'
+  | 'provider-unknown'
+  | 'status-failed';
+
+// --- session-start cost: GET /api/projects/{id}/first-request ---------------
+
+/** Go: firstreq.Measured — real usage of each session's first request. */
+export interface FirstRequestMeasured {
+  /** Median cache write (5m + 1h) of the first assistant turn. */
+  medianTokens: number;
+  /** Median whole first prompt (input + cache read + cache write). */
+  medianPromptTokens: number;
+  sessions: number;
+}
+
+/** Go: firstreq.Breakdown — an ESTIMATE (~bytes/4) of medianPromptTokens. */
+export interface FirstRequestEstimate {
+  claudeMd: number;
+  mcp: number;
+  skills: number;
+  /** Measured prompt minus the three parts above. */
+  other: number;
+  /** The caveat, verbatim. */
+  note: string;
+  claudeMdFiles: string[];
+  mcpTools: number;
+  mcpSchemas: number;
+  skillCount: number;
+}
+
+/** Go: mcpcfg.ConfiguredServer. */
+export interface ConfiguredMcpServer {
+  name: string;
+  scope: string;
+  source: string;
+}
+
+/** Go: firstRequestDTO. */
+export interface FirstRequest {
+  windowDays: number;
+  measured: FirstRequestMeasured;
+  estimate: FirstRequestEstimate;
+  mcpServers: ConfiguredMcpServer[];
 }

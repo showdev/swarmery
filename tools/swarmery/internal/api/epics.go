@@ -39,14 +39,69 @@ import (
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/phasegate"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/phaserun"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/planrun"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/poolcfg"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/quality"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/runcore"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/store"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/surprise"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/workaround"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/wsingest"
 )
 
 // ── DTOs ────────────────────────────────────────────────────────────────────
 
 // epicPhaseDTO is one phase row (camelCase, mirrored in web/src/api/types.ts).
+// decisionHoldDTO is a phase's decision hold (migration 0122): the decisions its
+// doc depends on that are still undecided and expensive to change. Detail is the
+// phase-run start gate's refusal text; each entry links back to the planning
+// session turn that asked it (null for a decision born in the README).
+type decisionHoldDTO struct {
+	Detail    string               `json:"detail"`
+	Decisions []decisionHoldRefDTO `json:"decisions"`
+}
+
+// phaseAttemptDTO is one `## Attempts` entry: its number, when it was archived,
+// why the run was discarded, the decision whose answer discarded it, and the
+// archived ref with its tip as the doc writes it (12 characters) — "" when the
+// branch was already gone.
+type phaseAttemptDTO struct {
+	N          int    `json:"n"`
+	At         string `json:"at"`
+	Outcome    string `json:"outcome"`
+	DecisionID string `json:"decisionId"`
+	Ref        string `json:"ref"`
+	Tip        string `json:"tip"`
+}
+
+// attemptDTOs projects a doc's attempts onto the wire shape; [] for none.
+func attemptDTOs(body string) []phaseAttemptDTO {
+	out := []phaseAttemptDTO{}
+	for _, a := range wsingest.ParseAttempts(body) {
+		out = append(out, phaseAttemptDTO{N: a.N, At: a.At, Outcome: a.Outcome, DecisionID: a.DecisionID, Ref: a.Ref, Tip: a.Tip})
+	}
+	return out
+}
+
+type decisionHoldRefDTO struct {
+	DecisionID        string `json:"decisionId"`
+	Question          string `json:"question"`
+	Seq               int    `json:"seq"`
+	PlanningSessionID *int64 `json:"planningSessionId"`
+	// PlanningTurn is the dashboard path of the planning turn that asked it
+	// (phasegate.PlanningTurnLink) — the hold's "decide now" link; "" for a
+	// decision born in the README.
+	PlanningTurn string `json:"planningTurn,omitempty"`
+}
+
+// testWriterDTO is the strict test-writer stage of a phase's current run
+// (epic_phases.testwriter_*, migration 0148): state running | done | failed,
+// the commit it made ("" when none) and why it failed ("" otherwise).
+type testWriterDTO struct {
+	State  string `json:"state"`
+	Commit string `json:"commit"`
+	Reason string `json:"reason"`
+}
+
 type epicPhaseDTO struct {
 	ID              int64  `json:"id"`
 	Seq             int    `json:"seq"`
@@ -56,10 +111,33 @@ type epicPhaseDTO struct {
 	DependsOn       []int  `json:"dependsOn"`
 	CheckboxesDone  int    `json:"checkboxesDone"`
 	CheckboxesTotal int    `json:"checkboxesTotal"`
+	// DecisionHold is non-null while the phase's `**Depends on decisions:**` names
+	// a decision still undecided and expensive — the run would be refused.
+	DecisionHold *decisionHoldDTO `json:"decisionHold"`
+	// LandOpen / ManualOpen: how many of the UNTICKED criteria carry a `[LAND]` /
+	// `[MANUAL]` class marker (migration 0105, wsingest/classes.go). Both are
+	// still inside CheckboxesTotal — the completion gate counts every criterion —
+	// and neither is the phase run's to close: [LAND] closes on merge, [MANUAL]
+	// when the operator ticks it.
+	LandOpen   int `json:"landOpen"`
+	ManualOpen int `json:"manualOpen"`
+	// RunBranch is the branch the phase's last run committed on
+	// (epic_phases.run_branch, migration 0043) — the only branch landing ever
+	// pushes. "" when the phase was never run by the daemon: the Criteria tab
+	// then explains a [LAND] criterion instead of offering Push.
+	RunBranch string `json:"runBranch"`
 	// Normalized `Status:` header marker from the phase doc itself
 	// (pending|in_progress|done); null when the doc carries none. Lets an
 	// executor flag "working on this now" before the first checkbox tick.
 	DocStatus *string `json:"docStatus"`
+	// ExecutorState is what the agent driving a WHOLE-PLAN run says about this
+	// phase, read off the doc's `Status:` marker — the only per-phase signal such a
+	// run leaves, since it never stamps the phase's own run columns:
+	//   "running" — a plan run is in flight and the doc says In progress;
+	//   "blocked" — the doc says Blocked and the phase is not complete.
+	// Null otherwise. Derived by planRunExecutorState; RunState stays the phase
+	// run's own, so nothing offers to cancel a phase run that does not exist.
+	ExecutorState *string `json:"executorState"`
 	// RFC3339 mtime of the phase doc at scan time — a liveness signal (every
 	// executor edit changes the doc and re-triggers the scan).
 	DocUpdatedAt *string `json:"docUpdatedAt"`
@@ -137,6 +215,36 @@ type epicPhaseDTO struct {
 	VerifyMode    string  `json:"verifyMode"`
 	VerifyVerdict *string `json:"verifyVerdict"`
 	VerifyDetail  *string `json:"verifyDetail"`
+	// The deterministic test-first check (migration 0142): the doc's opt-in and
+	// the verdict git produced. TDDMode is on|off — `off`, the default, is what
+	// keeps the check invisible to every plan that never asked. TDDVerdict is
+	// pass|fail|not-applicable|error, null until a run has been checked — `error`
+	// is a check that could not RUN (an unreadable history, no temp root), which
+	// holds the phase like a failure but for a reason that is about the daemon, not
+	// the branch; TDDDetail is
+	// the {class, check, files, commit, output, suite, reason} JSON the phase view
+	// renders, null when there is none.
+	//
+	// Beside the verify fields rather than inside them: an agent's judgement of
+	// whether the work met its criteria and git's answer to whether the tests came
+	// first are different questions with different next actions, and one chip for
+	// both would make the operator guess which.
+	TDDMode    string          `json:"tddMode"`
+	TDDVerdict *string         `json:"tddVerdict"`
+	TDDDetail  json.RawMessage `json:"tddDetail"`
+	// TestWriter is the strict test-writer stage of the phase's current run
+	// (phaserun/testwriter.go, migration 0148): state running | done | failed,
+	// the commit it made (the run's red commit) and why it failed. null when that
+	// run never ran the stage — every phase below strict or without `**TDD:** on`.
+	TestWriter *testWriterDTO `json:"testWriter"`
+	// The phase's quality level (proportional quality gates, phase 1):
+	// QualityHeader is the doc's `**Quality:**` row as written ("" when absent);
+	// QualityLevel / QualitySource are the effective level its last run resolved
+	// at start and where it came from (disabled | header | project | auto |
+	// default) — off / "" for a phase that never ran under it.
+	QualityHeader string `json:"qualityHeader"`
+	QualityLevel  string `json:"qualityLevel"`
+	QualitySource string `json:"qualitySource"`
 	// RunEvents is this run's completion-loop timeline (migration 0077): the
 	// continuations the harness sent, and the decision it settled on.
 	//
@@ -161,6 +269,34 @@ type epicPhaseDTO struct {
 	// because one gate cites every reason it has, rather than several gates each
 	// refusing for its own.
 	CompletionBlockers []string `json:"completionBlockers"`
+	// CanReverify: the row is eligible for "Verify again" (POST …/verify) —
+	// phaserun.ReverifyEligible, the SAME predicate the endpoint applies before
+	// its live gates, so the UI never re-derives the rule. Live conditions (a
+	// held slot, a plan run, a busy branch) are answered by the endpoint only.
+	CanReverify bool `json:"canReverify"`
+	// CanCheckTDD: the row is eligible for "Check test-first" (POST …/tdd-check)
+	// — TDD on, no verdict yet, a recorded run branch, not running
+	// (phaserun.TDDCheckEligible), and no run slot held nor whole-plan run active
+	// right now. The endpoint (AdmitTDDRecheck) answers the remaining live gates.
+	CanCheckTDD bool `json:"canCheckTDD"`
+	// The operator's acceptance of an inconclusive verdict (migration 0149,
+	// POST …/verify/accept): when and why. Omitted until accepted; cleared by
+	// the next verdict stamp. The verdict itself is never rewritten by it.
+	VerifyAcceptedAt   *string `json:"verifyAcceptedAt,omitempty"`
+	VerifyAcceptReason string  `json:"verifyAcceptReason,omitempty"`
+	// CanAcceptVerify: the verdict is inconclusive and not yet accepted — the
+	// accept endpoint's own condition, so the UI never re-derives it.
+	CanAcceptVerify bool `json:"canAcceptVerify"`
+	// VerifyRunning: a verification of this phase is in flight right now (a
+	// verification_runs row in status 'running' for its target key) — whether a
+	// run's own grading or a re-verification.
+	VerifyRunning bool `json:"verifyRunning"`
+	// VerifyInputs is what the phase's latest finished verification showed its
+	// verifier (verification_runs.inputs_json, migration 0139,
+	// runcore.GraderInputs): {} for a cache hit, a run that stopped before the
+	// verifier started, or one from before the record existed. Omitted when the
+	// phase was never verified.
+	VerifyInputs json.RawMessage `json:"verifyInputs,omitempty"`
 	// Forecasts are the doc's `## Forecast` blocks (migration 0079): the PRIOR the
 	// planner wrote and/or the POSTERIOR the executor wrote, in document order.
 	// Empty for every phase that declares none, which is all of them until an
@@ -171,9 +307,15 @@ type epicPhaseDTO struct {
 	// nothing may start to. A forecast is a prediction to be scored later, not a
 	// contract a phase can violate.
 	Forecasts []phaseForecastDTO `json:"forecasts"`
+	// Attempts are the doc's `## Attempts` entries (quality gates phase 14,
+	// wsingest.ParseAttempts), oldest first: every run a relaunch answer
+	// discarded, with its archived ref. Read from the doc on each request, like
+	// the plan lints below. Never null.
+	Attempts []phaseAttemptDTO `json:"attempts"`
 	// ForecastLints is what is wrong with those blocks — an unknown band, a
 	// confidence outside 0..1, a forecast naming no areas, a posterior with no
-	// prior to score against.
+	// prior to score against — plus blast_radius_missing, a forecast listing
+	// files in a doc with no `Blast radius:` line (wsingest.LintBlastRadius).
 	//
 	// Computed in the READ path from the stored rows, exactly like the spec
 	// rollup's `unknownRefs` beside it, and for the same reason: a lint is a thing
@@ -189,6 +331,137 @@ type epicPhaseDTO struct {
 	// ADVISORY, like the forecast: nothing in CompletionState, CompletionBlockers
 	// or RunOutcome consults it, and nothing may start to.
 	Surprise *surprise.Stored `json:"surprise"`
+	// Landing is the phase's landing lifecycle (migration 0103, phase_landing.go):
+	// none | ready | pushed | pr_open | merged | returned, with the change
+	// request's URL/number/provider once opened. `ready` is derived here, never
+	// stored: nothing landed yet and the run finished.
+	Landing landingDTO `json:"landing"`
+	// Reopens is the phase's reopen ledger (migration 0104, phase_reopen.go),
+	// oldest first: every time a finished phase was sent back because a defect
+	// slipped past its gates, with the gate that caught it. Never null.
+	Reopens []reopenDTO `json:"reopens"`
+	// WorkaroundHits are the places the phase's agent said it changed course
+	// (migration 0120, workaround_hits.go), oldest first; WorkaroundTotal counts
+	// the key-only ones past the per-session cap too. Never null.
+	WorkaroundHits  []workaround.Stored `json:"workaroundHits"`
+	WorkaroundTotal int                 `json:"workaroundTotal"`
+	// Reviews are the phase's code reviews (migration 0106, phase_reviews
+	// scope='phase', reviews.go), newest first, with Findings always "" — the Runs
+	// tab fetches the latest review's findings from …/phases/{id}/reviews. Never null.
+	Reviews []reviewDTO `json:"reviews"`
+	// ReviewBlocks are the doc's `kind: review` rounds as wsingest projected them
+	// (migration 0123, review_findings.go), oldest round first, each with its
+	// findings. Never null; empty for a phase whose doc carries no block.
+	ReviewBlocks []reviewBlockDTO `json:"reviewBlocks"`
+	// DeclaredDecisions are the Completion Report's `**Decisions not in the doc**`
+	// lines; UndeclaredDecisions the reviewers' `implicit_decisions` none of them
+	// covers (same file, ±wsingest.DecisionMatchLines lines). Both from quality
+	// standard up (proportional quality gates, phase 12), empty at off. Advice
+	// only: nothing in CompletionState or the review verdict consults them.
+	// Never null.
+	DeclaredDecisions   []implicitDecisionDTO `json:"declaredDecisions"`
+	UndeclaredDecisions []implicitDecisionDTO `json:"undeclaredDecisions"`
+	// LegacyReview (D21): the phase was Done before review findings existed and
+	// carries no block — a badge, never a blocker.
+	LegacyReview bool `json:"legacyReview"`
+	// ReviewHold (D20): why the doc's latest review round is incomplete —
+	// "round N: <reason>" — or "" when it is complete or there is none. The
+	// completion gate holds the phase on it (phasegate.ReviewHoldSQL).
+	ReviewHold string `json:"reviewHold"`
+	// GuardDecision is the phase's OPEN guard decision (verify-not-trust phase 4):
+	// its last run touched protected paths and the operator has not answered yet.
+	// null otherwise. The phase card shows its badge and answer buttons from it.
+	GuardDecision *needsYouDecision `json:"guardDecision"`
+	// ReviewDecision is the phase's OPEN review decision (verify-not-trust phase
+	// 9): its review cycle did not settle on its own — repeat the review or accept
+	// it as is. null otherwise. The Review tab answers it inline.
+	ReviewDecision *needsYouDecision `json:"reviewDecision"`
+	// Stalled is the phase's current stall — the active stage (executor, reviewer
+	// or verifier) stopped working (internal/stall, phase_stall.go). Null when the
+	// phase is not stalled. Notification only: nothing in CompletionState or
+	// RunOutcome consults it.
+	Stalled *phaseStallDTO `json:"stalled"`
+	// Resources is the phase doc's `**Resources:**` request beside what the
+	// pool last granted the phase's run (shared-resource-pool plan, Phase 8).
+	// Always an object; each field is null when there is nothing to show.
+	Resources phaseResourcesDTO `json:"resources"`
+}
+
+// implicitDecisionDTO is one behaviour the phase doc did not specify: declared by
+// the executor or found by the reviewer. File is "" and Line 0 when not given.
+type implicitDecisionDTO struct {
+	What string `json:"what"`
+	File string `json:"file"`
+	Line int    `json:"line"`
+}
+
+// phaseDecisions is the phase's two decision lists at level: both empty (never
+// null) below standard.
+func phaseDecisions(docBody string, level quality.Level) (declared, undeclared []implicitDecisionDTO) {
+	declared, undeclared = []implicitDecisionDTO{}, []implicitDecisionDTO{}
+	if !quality.AtLeast(level, quality.Standard) {
+		return declared, undeclared
+	}
+	ds, us := wsingest.DocDecisions(docBody)
+	for _, d := range ds {
+		declared = append(declared, implicitDecisionDTO{What: d.What, File: d.File, Line: d.Line})
+	}
+	for _, u := range us {
+		undeclared = append(undeclared, implicitDecisionDTO{What: u.What, File: u.File, Line: u.Line})
+	}
+	return declared, undeclared
+}
+
+// phaseResourcesDTO: what a phase asks of the resource pool and what it got.
+//
+//   - Declared is the doc's `**Resources:**` value, verbatim (null when the doc
+//     declares none) — the operator has to SEE the text to fix it.
+//   - Requested is that value parsed: the keys the doc sets (a key left null is
+//     supplied by the phase profile at start). Null when nothing is declared or
+//     the row does not parse. Bounds are judged at start, not here.
+//   - Granted is the latest ledger row for the phase's run (kind phase, key
+//     phaserun:<id>) — null before the first run under the pool. Its source is
+//     "phase-doc" when the doc's request was granted, "profile:phase" otherwise.
+//   - Lint is the phase_resources_invalid message for a malformed row, else null.
+type phaseResourcesDTO struct {
+	Declared  *string                `json:"declared"`
+	Requested *wsingest.DocResources `json:"requested"`
+	Granted   *phaseResourceGrantDTO `json:"granted"`
+	Lint      *string                `json:"lint"`
+}
+
+// phaseResourceGrantDTO is the share a run was admitted with.
+type phaseResourceGrantDTO struct {
+	Workers    int    `json:"workers"`
+	MemMB      int    `json:"memMb"`
+	Source     string `json:"source"`
+	AdmittedAt string `json:"admittedAt"` // RFC3339
+}
+
+// phaseResources builds a phase's Resources from its doc body and the
+// reservation ledger. A doc that cannot be read ("" body) shows no declaration;
+// a ledger read that fails shows no grant (logged) — advisory fields, never a
+// reason to fail the plan read.
+func (h *Handler) phaseResources(phaseID int64, body string) phaseResourcesDTO {
+	var out phaseResourcesDTO
+	if declared := wsingest.ParseResources(body); declared != "" {
+		out.Declared = &declared
+		if l := wsingest.ResourcesLint(declared); l != nil {
+			out.Lint = &l.Message
+		} else if asked, err := wsingest.ParseResourcesValue(declared); err == nil && !asked.Empty() {
+			out.Requested = &asked
+		}
+	}
+	g, ok, err := runcore.NewLedger(h.rdb()).ByKeyLatest(runcore.SlotKey(phaserun.Engine, phaseID), poolcfg.KindPhase)
+	if err != nil {
+		log.Printf("warning: epics: phase %d: resource grant: %v", phaseID, err)
+	} else if ok {
+		out.Granted = &phaseResourceGrantDTO{
+			Workers: g.Share.Workers, MemMB: g.Share.MemMB, Source: g.Source,
+			AdmittedAt: g.AdmittedAt.UTC().Format(time.RFC3339),
+		}
+	}
+	return out
 }
 
 // phaseForecastDTO is one stored `## Forecast` block. Every text field is
@@ -234,6 +507,16 @@ type specCriterionDTO struct {
 	Text      string `json:"text"`
 	Done      bool   `json:"done"`
 	CoveredBy []int  `json:"coveredBy"` // phase seqs declaring this cid; empty = uncovered
+	// State is the SC ↔ test trace (spec_trace, internal/sctrace): verified |
+	// partial | none, or null when nothing was computed (quality off, or no
+	// phase covering it has run yet). Separate from CoveredBy on purpose — a
+	// phase's claim never reads as a verified test.
+	State *string `json:"state"`
+	// Tests are the test paths backing State; [] (never null) without a trace.
+	Tests []string `json:"tests"`
+	// TestPhase is the seq of the phase that set State; null without a trace,
+	// or when that phase's row is gone (a renamed doc mints a new id).
+	TestPhase *int `json:"testPhase"`
 }
 
 // specUnknownRefDTO is a phase Covers reference to an id the spec never
@@ -271,9 +554,16 @@ type epicDTO struct {
 	HasSpec bool `json:"hasSpec"`
 	// Spec is the per-epic spec coverage (criteria + coveredBy phase seqs +
 	// covered/total + unknown refs); null when the task has no spec_criteria rows.
-	Spec   *epicSpecDTO   `json:"spec"`
-	Phases []epicPhaseDTO `json:"phases"`
-	Rollup epicRollupDTO  `json:"rollup"`
+	Spec *epicSpecDTO `json:"spec"`
+	// Evidence is the decision → phase → evidence table (verify-not-trust phase
+	// 12, wsingest.LoadDecisionTable) — the same body GET …/evidence serves.
+	// Never null; rows is [] for a plan with no decisions or spec criteria.
+	Evidence wsingest.DecisionTable `json:"evidence"`
+	// PlanReviewStatus is Evidence.PlanReview.Status lifted onto the epic:
+	// none | pass | fail | not-verified (an INCONCLUSIVE plan review).
+	PlanReviewStatus string         `json:"planReviewStatus"`
+	Phases           []epicPhaseDTO `json:"phases"`
+	Rollup           epicRollupDTO  `json:"rollup"`
 	// Whole-plan run state (migration 0040), null until the plan has ever been
 	// run. Distinct from the per-phase RunState above: this is ONE agent handed
 	// the whole plan, so it never stamps individual phases.
@@ -289,6 +579,45 @@ type epicDTO struct {
 	// two pages, and the chip is what makes that navigable instead of a coincidence
 	// of names.
 	CardExternalID *string `json:"cardExternalId"`
+	// ReportsOmitted is true when the request's reportsFor named other plans:
+	// every phase's completionReport is null here because it was left out, not
+	// because the phase has none. Clients must not read null as "no report".
+	ReportsOmitted bool `json:"reportsOmitted,omitempty"`
+}
+
+// reportsFilter is the parsed reportsFor query parameter of GET /api/epics.
+//
+// The completion reports are most of the list's bytes (~65% on a real
+// workspace) and only the plan open on the Plans page renders them, so the page
+// asks for that one plan's reports. Absent → every plan keeps its reports (the
+// original contract, for the CLI and any other caller). Present → only the
+// named plans keep them; an empty value keeps none. A name is an externalId or
+// a numeric task id.
+type reportsFilter struct {
+	active bool
+	keep   map[string]bool
+}
+
+func parseReportsFilter(r *http.Request) reportsFilter {
+	q := r.URL.Query()
+	if !q.Has("reportsFor") {
+		return reportsFilter{}
+	}
+	f := reportsFilter{active: true, keep: map[string]bool{}}
+	for _, v := range strings.Split(q.Get("reportsFor"), ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			f.keep[v] = true
+		}
+	}
+	return f
+}
+
+// omit reports whether this epic's completion reports are left out.
+func (f reportsFilter) omit(e *epicDTO) bool {
+	if !f.active {
+		return false
+	}
+	return !f.keep[e.ExternalID] && !f.keep[strconv.FormatInt(e.TaskID, 10)]
 }
 
 // linkedSessionDTO is one task_sessions row joined to its session, as the Plans
@@ -347,6 +676,36 @@ func (h *Handler) planUpdatedPayload(taskID int64) (*wsPlanPayload, error) {
 	return &p, nil
 }
 
+// applyExecutorState fills each phase's ExecutorState from its doc marker and
+// the plan's whole-plan run (see epicPhaseDTO.ExecutorState). Pure.
+func applyExecutorState(phases []epicPhaseDTO, run *planRunDTO) {
+	planRunning := run != nil && run.RunState == "running"
+	for i := range phases {
+		phases[i].ExecutorState = executorState(phases[i], planRunning)
+		// AdmitTDDRecheck refuses while a whole-plan run is active (plan-running);
+		// an orchestrate-mode plan run does not count, as in planRunActive.
+		if planRunning && run.Mode != "orchestrate" {
+			phases[i].CanCheckTDD = false
+		}
+	}
+}
+
+func executorState(p epicPhaseDTO, planRunning bool) *string {
+	if p.DocStatus == nil || p.RunState == "running" || p.CompletionState == phasegate.StateComplete {
+		return nil
+	}
+	var v string
+	switch {
+	case *p.DocStatus == "in_progress" && planRunning:
+		v = "running"
+	case *p.DocStatus == "blocked":
+		v = "blocked"
+	default:
+		return nil
+	}
+	return &v
+}
+
 // planStatus derives the plan lifecycle state. Precedence: zone > README >
 // rollup — an archived task is "archived" whatever its README says, a paused
 // README beats a complete rollup, and a full rollup reads "done" even before
@@ -376,6 +735,12 @@ func planStatus(archived bool, taskStatus string, done, total int, allPhasesComp
 
 // listEpics returns every workspace task that has ≥1 epic_phase, optionally
 // scoped by projectId, newest first, each with its phases and checkbox rollup.
+//
+// It and every helper below it read through h.rdb(), like the other hot GETs:
+// the listing is ~15 queries per plan, and on the single writer connection each
+// one queued behind ingest, so the Plans page waited seconds (minutes under a
+// busy fleet) for what takes ~0.3 s on an idle connection. Nothing on this path
+// writes; TestEpicsServeWhileWriterHeld holds the writer to keep it that way.
 func (h *Handler) listEpics(w http.ResponseWriter, r *http.Request) {
 	q := `
 		SELECT t.id, COALESCE(t.external_id,''), t.project_id, p.slug, t.title,
@@ -391,8 +756,9 @@ func (h *Handler) listEpics(w http.ResponseWriter, r *http.Request) {
 		args = append(args, pid)
 	}
 	q += ` ORDER BY t.started_at DESC, t.id DESC`
+	reports := parseReportsFilter(r)
 
-	rows, err := h.DB.Query(q, args...)
+	rows, err := h.rdb().Query(q, args...)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -457,9 +823,21 @@ func (h *Handler) listEpics(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, err)
 			return
 		}
+		applyExecutorState(phases, out[i].PlanRun)
+		if reports.omit(&out[i]) {
+			for j := range phases {
+				phases[j].CompletionReport = nil
+			}
+			out[i].ReportsOmitted = true
+		}
 		out[i].Phases = phases
 		out[i].Rollup = rollup
 		out[i].Spec = buildEpicSpec(specCriteria[out[i].TaskID], covers)
+		if out[i].Evidence, err = wsingest.LoadDecisionTable(h.rdb(), out[i].TaskID); err != nil {
+			writeErr(w, err)
+			return
+		}
+		out[i].PlanReviewStatus = out[i].Evidence.PlanReview.Status
 		if card, ok := microPlanCards[out[i].TaskID]; ok {
 			out[i].CardExternalID = &card
 		}
@@ -490,7 +868,7 @@ func (h *Handler) listEpics(w http.ResponseWriter, r *http.Request) {
 // holds the dir, which is the durable identity: a workspace task row is re-derived
 // from the tree, so an id cached at mint time would go stale on the first rename.
 func (h *Handler) microPlanCardsByTask() (map[int64]string, error) {
-	rows, err := h.DB.Query(`
+	rows, err := h.rdb().Query(`
 		SELECT ta.task_id, c.external_id
 		  FROM tasks c
 		  JOIN task_artifacts ta ON ta.kind = 'plan' AND ta.path = c.workspace_dir || '/plan'
@@ -525,7 +903,7 @@ func (h *Handler) microPlanCardsByTask() (map[int64]string, error) {
 // the same expression the sessions list uses, so a session's cost reads identically
 // in both places.
 func (h *Handler) linkedSessionsByTask() (map[int64][]linkedSessionDTO, error) {
-	rows, err := h.DB.Query(`
+	rows, err := h.rdb().Query(`
 		SELECT ts.task_id, se.session_uuid, ts.link_source, ts.confidence,
 		       (SELECT SUM(t.cost_usd) FROM turns t WHERE t.session_id = se.id),
 		       se.started_at, se.ended_at
@@ -569,7 +947,7 @@ func (h *Handler) linkedSessionsByTask() (map[int64][]linkedSessionDTO, error) {
 // runs are rare (one row per plan that has ever been run), so the whole table is
 // cheaper to fetch once than to look up per epic.
 func (h *Handler) planRunsByTask() (map[int64]*planRunDTO, error) {
-	rows, err := h.DB.Query(`
+	rows, err := h.rdb().Query(`
 		SELECT workspace_task_id, agent, mode, run_state, run_session_uuid, run_started_at, run_error
 		  FROM plan_runs`)
 	if err != nil {
@@ -607,7 +985,7 @@ func (h *Handler) planRunsByTask() (map[int64]*planRunDTO, error) {
 	// single-connection deadlock this ordering avoids.
 	rows.Close()
 	for taskID, dto := range out {
-		dto.RunEvents = runEventsOrEmpty(runcore.RunEvents(h.DB, planrun.Engine, taskID))
+		dto.RunEvents = runEventsOrEmpty(runcore.RunEvents(h.rdb(), planrun.Engine, taskID))
 	}
 	return out, nil
 }
@@ -616,10 +994,15 @@ func (h *Handler) planRunsByTask() (map[int64]*planRunDTO, error) {
 // in spec.md order. Plans with a spec are rare enough that one whole-table
 // fetch is cheaper (and pool-safer) than a per-epic lookup.
 func (h *Handler) specCriteriaByTask() (map[int64][]specCriterionDTO, error) {
-	rows, err := h.DB.Query(`
-		SELECT workspace_task_id, cid, text, done
-		  FROM spec_criteria
-		 ORDER BY workspace_task_id, pos`)
+	// LEFT JOINs: a criterion without a trace row is still a criterion, and a
+	// trace whose phase row was replaced keeps its state with a null phase.
+	rows, err := h.rdb().Query(`
+		SELECT sc.workspace_task_id, sc.cid, sc.text, sc.done,
+		       st.state, COALESCE(st.tests_json, '[]'), ep.seq
+		  FROM spec_criteria sc
+		  LEFT JOIN spec_trace st ON st.task_id = sc.workspace_task_id AND st.sc_id = sc.cid
+		  LEFT JOIN epic_phases ep ON ep.id = st.phase_id
+		 ORDER BY sc.workspace_task_id, sc.pos`)
 	if err != nil {
 		return nil, err
 	}
@@ -627,13 +1010,26 @@ func (h *Handler) specCriteriaByTask() (map[int64][]specCriterionDTO, error) {
 	out := map[int64][]specCriterionDTO{}
 	for rows.Next() {
 		var (
-			taskID int64
-			c      specCriterionDTO
+			taskID    int64
+			c         specCriterionDTO
+			state     sql.NullString
+			testsJSON string
+			seq       sql.NullInt64
 		)
-		if err := rows.Scan(&taskID, &c.Cid, &c.Text, &c.Done); err != nil {
+		if err := rows.Scan(&taskID, &c.Cid, &c.Text, &c.Done, &state, &testsJSON, &seq); err != nil {
 			return nil, err
 		}
 		c.CoveredBy = []int{} // empty array, not null — "uncovered" is a value
+		if state.Valid {
+			c.State = &state.String
+		}
+		if err := json.Unmarshal([]byte(testsJSON), &c.Tests); err != nil || c.Tests == nil {
+			c.Tests = []string{}
+		}
+		if seq.Valid {
+			n := int(seq.Int64)
+			c.TestPhase = &n
+		}
 		out[taskID] = append(out[taskID], c)
 	}
 	return out, rows.Err()
@@ -696,16 +1092,27 @@ func (h *Handler) epicPhases(taskID int64, planDir string) ([]epicPhaseDTO, epic
 	// condition was removed from the gate — see phasegate.Check.)
 	closureRequired := phasegate.ClosureGateEnabled()
 
-	rows, err := h.DB.Query(`
+	rows, err := h.rdb().Query(`
 		SELECT e.id, e.seq, e.name, e.doc_path, e.depends_on, e.covers,
 		       e.checkboxes_total, e.checkboxes_done, e.doc_status, e.doc_updated_at,
+		       e.criteria_land_open, e.criteria_manual_open, e.legacy_review,
+		       `+phasegate.ReviewHoldSQL+`, `+phasegate.ReviewDecisionSQL+`,
 		       e.completion_report, e.activated_at, e.activated_board_task_id,
 		       bt.external_id, bt.board_column,
 		       e.run_state, e.run_session_uuid, e.run_started_at, e.run_error,
 		       e.run_ended_at, e.run_checkboxes_before, e.run_checkboxes_after,
 		       e.verify_mode, e.verify_verdict, e.verify_detail,
+		       COALESCE(e.tdd_mode, 'off'), e.tdd_verdict, e.tdd_detail,
+		       `+phasegate.TDDDecisionSQL+`,
+		       e.testwriter_state, e.testwriter_commit, e.testwriter_reason,
+		       e.quality_header, e.quality_level, e.quality_source,
 		       e.doc_model,
-		       se.model
+		       se.model,
+		       COALESCE(e.run_branch, ''),
+		       e.blast_radius,
+		       e.decision_deps,
+		       e.verify_accepted_at, COALESCE(e.verify_accept_reason, ''),
+		       `+landingColumns+`
 		FROM epic_phases e
 		LEFT JOIN tasks bt ON bt.id = e.activated_board_task_id
 		-- The run's own record of which model it used. LEFT, so a phase that never
@@ -721,6 +1128,8 @@ func (h *Handler) epicPhases(taskID int64, planDir string) ([]epicPhaseDTO, epic
 
 	phases := []epicPhaseDTO{}
 	covers := []phaseCovers{}
+	blastRadii := map[int64]string{}
+	decisionDeps := map[int64][]string{}
 	var rollup epicRollupDTO
 	for rows.Next() {
 		var (
@@ -746,6 +1155,10 @@ func (h *Handler) epicPhases(taskID int64, planDir string) ([]epicPhaseDTO, epic
 			// is the normal state: verification is opt-in per doc.
 			verifyVerdict sql.NullString
 			verifyDetail  sql.NullString
+			// The TDD columns (0142). NOT NULL with '' defaults, so "never checked"
+			// arrives as the empty string rather than a NULL.
+			tddVerdict string
+			tddDetail  string
 			// sessions.model for the linked run. NULL both when no session is
 			// joined and when that session has no model recorded yet.
 			runModel sql.NullString
@@ -753,15 +1166,44 @@ func (h *Handler) epicPhases(taskID int64, planDir string) ([]epicPhaseDTO, epic
 			// every phase whose doc carries no `**Model:**` header, which is all of
 			// them until an author opts in.
 			docModel sql.NullString
+			// epic_phases.run_branch (0043): served as p.RunBranch and read
+			// for canReverify.
+			runBranch string
+			// epic_phases.blast_radius (0126): the doc's `Blast radius:` line,
+			// read only to lint its absence beside the forecast lints.
+			blastRadius string
+			// The landing columns (0103), daemon-owned.
+			landing landingRow
+			// epic_phases.decision_deps (0122), doc-owned JSON list of D-n.
+			decisionDepsJSON string
+			// phasegate.ReviewDecisionSQL: the latest review decision's state.
+			reviewDecision string
+			// phasegate.TDDDecisionSQL: the latest test-first decision's state.
+			tddDecision string
+			// epic_phases.verify_accepted_at (0149): NULL until the operator
+			// accepts an inconclusive verdict.
+			verifyAcceptedAt sql.NullString
+			// The test-writer stage (0148), NOT NULL with '' defaults.
+			tw testWriterDTO
 		)
-		if err := rows.Scan(&p.ID, &p.Seq, &p.Name, &p.DocPath, &depsJSON, &coversJSON,
+		dest := []any{&p.ID, &p.Seq, &p.Name, &p.DocPath, &depsJSON, &coversJSON,
 			&p.CheckboxesTotal, &p.CheckboxesDone, &docStatus, &docUpdatedAt,
+			&p.LandOpen, &p.ManualOpen, &p.LegacyReview, &p.ReviewHold, &reviewDecision,
 			&completion, &p.ActivatedAt, &boardTaskID, &boardExtID, &boardCol,
 			&p.RunState, &runUUID, &runStartedAt, &runError,
 			&runEndedAt, &runCheckboxesBefore, &runCheckboxesAfter,
-			&p.VerifyMode, &verifyVerdict, &verifyDetail, &docModel, &runModel); err != nil {
+			&p.VerifyMode, &verifyVerdict, &verifyDetail, &p.TDDMode, &tddVerdict, &tddDetail, &tddDecision,
+			&tw.State, &tw.Commit, &tw.Reason,
+			&p.QualityHeader, &p.QualityLevel, &p.QualitySource,
+			&docModel, &runModel, &runBranch, &blastRadius,
+			&decisionDepsJSON, &verifyAcceptedAt, &p.VerifyAcceptReason}
+		if err := rows.Scan(append(dest, landing.dest()...)...); err != nil {
 			return nil, epicRollupDTO{}, nil, err
 		}
+		p.Landing = landing.dto(p.RunState)
+		decisionDeps[p.ID] = decodeStrList(decisionDepsJSON)
+		p.RunBranch = runBranch
+		blastRadii[p.ID] = blastRadius
 		p.DependsOn = decodeIntList(depsJSON)
 		covers = append(covers, phaseCovers{seq: p.Seq, cids: decodeStrList(coversJSON)})
 		p.DocRelPath = relToPlan(planDir, p.DocPath)
@@ -815,6 +1257,20 @@ func (h *Handler) epicPhases(taskID int64, planDir string) ([]epicPhaseDTO, epic
 		if verifyDetail.Valid {
 			p.VerifyDetail = &verifyDetail.String
 		}
+		p.VerifyAcceptedAt = nullStrPtr(verifyAcceptedAt)
+		p.CanAcceptVerify = verifyVerdict.String == phasegate.VerdictInconclusive && !verifyAcceptedAt.Valid
+		// "" is "never checked", which must read as null rather than as a verdict
+		// whose name is the empty string — the chip keys off the null.
+		if tddVerdict != "" {
+			p.TDDVerdict = &tddVerdict
+		}
+		if json.Valid([]byte(tddDetail)) && tddDetail != "" {
+			p.TDDDetail = json.RawMessage(tddDetail)
+		}
+		// "" is "this run never ran the stage": null, not a state with no name.
+		if tw.State != "" {
+			p.TestWriter = &tw
+		}
 		// OutcomeFromRow, never the pure Outcome: the row-aware version is where the
 		// stamped right edge beats the live count and a NULL baseline stays
 		// unmeasured. Diagnose goes through the same call, so the list chip and the
@@ -832,8 +1288,15 @@ func (h *Handler) epicPhases(taskID int64, planDir string) ([]epicPhaseDTO, epic
 			LegacyDone:       boardCol.String == "done" || (p.BoardTaskID != nil && p.ActivatedAt != nil && boardCol.String == "archived"),
 			CompletionReport: completion.String,
 			Ran:              runEndedAt.Valid,
+			Dispatched:       runStartedAt.Valid,
 			ClosureRequired:  closureRequired,
+			ReviewHold:       p.ReviewHold,
+			LegacyReview:     p.LegacyReview,
+			TDDMode:          p.TDDMode,
+			TDDVerdict:       tddVerdict,
 		}
+		gateIn.ReviewDecisionOpen, gateIn.ReviewAccepted = phasegate.ParseReviewDecision(reviewDecision)
+		gateIn.TDDDecisionOpen, gateIn.TDDAccepted = phasegate.ParseTDDDecision(tddDecision)
 		gate := phasegate.Check(gateIn)
 		p.CompletionState = gate.State
 		p.CompletionBlockers = gate.Reasons
@@ -843,6 +1306,22 @@ func (h *Handler) epicPhases(taskID int64, planDir string) ([]epicPhaseDTO, epic
 		if gate.HoldsPlanBack(gateIn) {
 			rollup.IncompletePhases++
 		}
+		// The endpoint's own row predicate, never a copy of it.
+		p.CanReverify = phaserun.ReverifyEligible(phaserun.Eligibility{
+			VerifyMode:    p.VerifyMode,
+			VerifyVerdict: verifyVerdict.String,
+			RunState:      p.RunState,
+			RunBranch:     runBranch,
+			CriteriaDone:  p.CheckboxesDone,
+			CriteriaTotal: p.CheckboxesTotal,
+			LandOpen:      p.LandOpen,
+			ManualOpen:    p.ManualOpen,
+			Landed:        landing.landed(),
+		}) == nil
+		// A held slot (a run, a re-verification, a check already running) reads
+		// as not checkable, so the button does not reappear while the check runs.
+		p.CanCheckTDD = phaserun.TDDCheckEligible(p.TDDMode, tddVerdict, p.RunState, runBranch) &&
+			(phaserunSvc == nil || !phaserunSvc.InFlight(p.ID))
 		rollup.Done += p.CheckboxesDone
 		rollup.Total += p.CheckboxesTotal
 		phases = append(phases, p)
@@ -861,10 +1340,31 @@ func (h *Handler) epicPhases(taskID int64, planDir string) ([]epicPhaseDTO, epic
 	// Same rule, same reason: one query for the whole task AFTER the cursor is
 	// closed, never one per phase inside the loop.
 	usage := h.phaseRunModels(taskID)
-	forecasts := h.phaseForecasts(taskID) // same rule, same reason: one query, cursor closed
-	surprises := h.phaseSurprises(taskID) // and again
+	h.attachDecisionHolds(taskID, phases, decisionDeps) // same rule: one query, cursor closed
+	forecasts := h.phaseForecasts(taskID)               // same rule, same reason: one query, cursor closed
+	surprises := h.phaseSurprises(taskID)               // and again
+	docs := make(map[int64]string, len(phases))
+	for _, p := range phases {
+		docs[p.ID] = p.DocPath
+	}
+	reopens := h.phaseReopens(taskID, docs)           // and again
+	reviews := h.phaseReviews(taskID)                 // and again
+	blocks := h.phaseReviewBlocks(taskID, docs)       // and again
+	verifying := h.phasesVerifying(phases)            // and again
+	verifyInputs := h.phasesVerifyInputs(phases)      // and again
+	workarounds := h.phaseWorkaroundHits(taskID)      // and again
+	guards := h.phaseGuardDecisions(taskID)           // and again
+	reviewDecs := h.phaseReviewDecisions(taskID)      // and again
+	stalls := h.phaseStalls(taskID, time.Now().UTC()) // and again
+	tddSuites := h.planDeclaresTDDSuites(taskID)      // and again
+
+	// Same project.json files as tddSuites, read once for the whole plan.
+	projQuality, projQualitySet := h.planProjectQuality(taskID)
 	for i := range phases {
-		phases[i].RunEvents = runEventsOrEmpty(runcore.RunEvents(h.DB, phaserun.Engine, phases[i].ID))
+		phases[i].Stalled = stalls[phases[i].ID]
+		phases[i].VerifyRunning = verifying[phases[i].ID]
+		phases[i].VerifyInputs = verifyInputs[phases[i].ID]
+		phases[i].RunEvents = runEventsOrEmpty(runcore.RunEvents(h.rdb(), phaserun.Engine, phases[i].ID))
 		used := usage[phases[i].ID]
 		if used == nil {
 			used = []phaseModelUseDTO{} // [] not null: the UI maps over it
@@ -872,8 +1372,61 @@ func (h *Handler) epicPhases(taskID int64, planDir string) ([]epicPhaseDTO, epic
 		phases[i].RunModels, phases[i].RunModelFellBack = used, fellBack(used)
 		fs := forecasts[phases[i].ID]
 		phases[i].Forecasts = forecastDTOs(fs)
-		phases[i].ForecastLints = wsingest.LintForecasts(forecastsOnly(fs))
+		only := forecastsOnly(fs)
+		// The blast-radius lint rides the forecast channel: it judges the forecast's
+		// files against the doc's `Blast radius:` line, and is as advisory.
+		// The doc is read once per phase, here: the plan-side lints below and the
+		// Resources declaration both judge its body. Unreadable ⇒ "" ⇒ neither.
+		docBody := ""
+		if b, err := os.ReadFile(phases[i].DocPath); err == nil {
+			docBody = string(b)
+		}
+		phases[i].Attempts = attemptDTOs(docBody)
+		phases[i].ForecastLints = append(wsingest.LintForecasts(only),
+			wsingest.LintBlastRadius(only, blastRadii[phases[i].ID])...)
+		// Plan-authoring lints on the same advisory channel: an operator-worded
+		// criterion with no [LAND]/[MANUAL] marker, and a guard that protects the
+		// phase's own files (D-6: a lint, never an automatic allow).
+		phases[i].ForecastLints = append(phases[i].ForecastLints, wsingest.LintOperatorUnmarked(docBody)...)
+		phases[i].ForecastLints = append(phases[i].ForecastLints, wsingest.LintGuardOwnFiles(docBody)...)
+		// `**TDD:** on` in a project with nothing to run: said before the phase
+		// runs, because afterwards it is only a `not-applicable` chip.
+		phases[i].ForecastLints = append(phases[i].ForecastLints, wsingest.LintTDDWithoutSuites(docBody, tddSuites)...)
+		// Falsifiable criteria and an `## Out of scope` section, asked for from
+		// standard up: the level the phase's next run would resolve (project
+		// level, the doc's `**Quality:**` row, the prior forecast's band).
+		qres := quality.Effective(quality.Inputs{
+			Project: projQuality, ProjectSet: projQualitySet,
+			Header:   wsingest.ParseQuality(docBody),
+			Band:     priorBand(fs),
+			Disabled: quality.GatesDisabled(),
+		})
+		phases[i].ForecastLints = append(phases[i].ForecastLints, wsingest.LintPlanQuality(docBody, qres.Level)...)
+		// The report's `**Decisions not in the doc**` field, asked for at the same
+		// level, and the two decision lists it is matched into.
+		phases[i].ForecastLints = append(phases[i].ForecastLints, wsingest.LintReportDecisions(docBody, qres.Level)...)
+		phases[i].DeclaredDecisions, phases[i].UndeclaredDecisions = phaseDecisions(docBody, qres.Level)
 		phases[i].Surprise = surprises[phases[i].ID]
+		phases[i].Reopens = reopens[phases[i].ID]
+		if phases[i].Reopens == nil {
+			phases[i].Reopens = []reopenDTO{} // [] not null: the UI maps over it
+		}
+		phases[i].Reviews = reviews[phases[i].ID]
+		if phases[i].Reviews == nil {
+			phases[i].Reviews = []reviewDTO{}
+		}
+		phases[i].ReviewBlocks = blocks[phases[i].ID]
+		if phases[i].ReviewBlocks == nil {
+			phases[i].ReviewBlocks = []reviewBlockDTO{}
+		}
+		wh := workarounds[phases[i].ID]
+		phases[i].WorkaroundHits, phases[i].WorkaroundTotal = wh.Hits, wh.Total
+		if phases[i].WorkaroundHits == nil {
+			phases[i].WorkaroundHits = []workaround.Stored{} // [] not null: the UI maps over it
+		}
+		phases[i].GuardDecision = guards[phases[i].ID]
+		phases[i].ReviewDecision = reviewDecs[phases[i].ID]
+		phases[i].Resources = h.phaseResources(phases[i].ID, docBody)
 	}
 	if rollup.Total > 0 {
 		rollup.Pct = float64(rollup.Done) / float64(rollup.Total) * 100
@@ -889,6 +1442,17 @@ func (h *Handler) epicPhases(taskID int64, planDir string) ([]epicPhaseDTO, epic
 type storedForecast struct {
 	wsingest.Forecast
 	DocHash string
+}
+
+// priorBand is the size band of the latest non-post-hoc PRIOR forecast in fs —
+// what `auto` resolves by, as phaserun.priorSizeBand reads it at run start.
+func priorBand(fs []storedForecast) string {
+	for i := len(fs) - 1; i >= 0; i-- {
+		if strings.EqualFold(strings.TrimSpace(fs[i].Kind), "prior") && !fs[i].PostHoc {
+			return strings.TrimSpace(fs[i].SizeBand)
+		}
+	}
+	return ""
 }
 
 // forecastDTOs renders stored forecasts for the wire. Always a non-nil slice:
@@ -944,7 +1508,7 @@ func nonNilStrs(v []string) []string {
 // never be able to take the Plans page down.
 func (h *Handler) phaseForecasts(taskID int64) map[int64][]storedForecast {
 	out := map[int64][]storedForecast{}
-	rows, err := h.DB.Query(`
+	rows, err := h.rdb().Query(`
 		SELECT f.phase_id, f.kind, f.written_at, f.areas_json, f.files_json,
 		       f.size_band, f.duration_band, f.outcome, f.risks_json,
 		       f.confidence, f.post_hoc, f.doc_hash, f.post_hoc_reason
@@ -1003,7 +1567,7 @@ type phaseModelUseDTO struct {
 // this is a decoration on a page that must still render.
 func (h *Handler) phaseRunModels(taskID int64) map[int64][]phaseModelUseDTO {
 	out := map[int64][]phaseModelUseDTO{}
-	rows, err := h.DB.Query(`
+	rows, err := h.rdb().Query(`
 		SELECT e.id, tr.model, COUNT(*) AS turns, MIN(tr.seq) AS first_seq
 		  FROM epic_phases e
 		  JOIN sessions se ON se.session_uuid = e.run_session_uuid
@@ -1217,9 +1781,20 @@ func (h *Handler) putPlanDoc(w http.ResponseWriter, r *http.Request) {
 // checkboxLineRe matches an acceptance checkbox line and captures its state.
 var checkboxLineRe = regexp.MustCompile(`^(\s*[-*]\s+\[)( |x|X)(\]\s.*)$`)
 
-// patchPlanDoc — PATCH /api/epics/{taskId}/docs?path= {line, done}. Flip one
-// checkbox by 0-based line index (the exact `- [ ]`↔`- [x]` line). Takes a
-// backup first; the next wsingest rescan folds the new count into the rollup.
+// patchPlanDoc — PATCH /api/epics/{taskId}/docs?path= with one of two bodies,
+// both addressing a checkbox by 0-based line index:
+//
+//   - {line, done}  flip it (the exact `- [ ]`↔`- [x]` line);
+//   - {line, class} mark it `[LAND]` or `[MANUAL]` (phase-run outcomes plan,
+//     phase 3, D3 — the Criteria tab's lint button): `- [ ] push` becomes
+//     `- [ ] [LAND] push`. class "" removes the marker — the undo of a mark,
+//     and the operator's way back from a run's automatic [LAND] (D-4). The
+//     class is case-insensitive on the wire; 400 for any other class, 422 when
+//     the line is not a criterion outside a fence.
+//
+// Takes a backup first; the next wsingest rescan folds the new counts into the
+// rollup. A tick that closes the doc's last open criterion also hands the phase
+// to the plan branch review (planReviewOnTick), as a run's `done` stamp does.
 // requireLocalOrigin.
 func (h *Handler) patchPlanDoc(w http.ResponseWriter, r *http.Request) {
 	taskID, ok := parseTaskIDParam(w, r)
@@ -1232,23 +1807,175 @@ func (h *Handler) patchPlanDoc(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var reqBody struct {
-		Line *int  `json:"line"`
-		Done *bool `json:"done"`
+		Line  *int    `json:"line"`
+		Done  *bool   `json:"done"`
+		Class *string `json:"class"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&reqBody); err != nil {
 		writeClientErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if reqBody.Line == nil || reqBody.Done == nil {
-		writeClientErr(w, http.StatusBadRequest, "line and done are required")
+	if reqBody.Line == nil || (reqBody.Done == nil) == (reqBody.Class == nil) {
+		writeClientErr(w, http.StatusBadRequest, "line and exactly one of done or class are required")
 		return
 	}
+	if reqBody.Class != nil {
+		class := strings.ToUpper(strings.TrimSpace(*reqBody.Class))
+		if class != wsingest.ClassLand && class != wsingest.ClassManual && class != "" {
+			writeClientErr(w, http.StatusBadRequest, `class must be "LAND", "MANUAL" or "" (remove the marker)`)
+			return
+		}
+		h.markPlanDocCriterion(w, taskID, rel, *reqBody.Line, class)
+		return
+	}
+	line := *reqBody.Line
+	resp, err := h.flipPlanDocCheckbox(taskID, rel, *reqBody.Done, func(lines []string) (int, error) {
+		if line < 0 || line >= len(lines) {
+			return 0, &planDocRefusal{status: http.StatusBadRequest, msg: "line index out of range"}
+		}
+		return line, nil
+	})
+	if err != nil {
+		writePlanDocEditErr(w, err)
+		return
+	}
+	writeJSON(w, resp, nil)
+}
+
+// planDocRefusal is a client-facing refusal from a shared doc-edit core, with
+// the status and message the HTTP surface answers it with.
+type planDocRefusal struct {
+	status int
+	msg    string
+}
+
+func (e *planDocRefusal) Error() string { return e.msg }
+
+// writePlanDocEditErr renders an error from flipPlanDocCheckbox: a
+// planDocRefusal as its own status, anything else through writePlanDocErr
+// (confinement → 400, no plan dir → 404, the rest → 500).
+func writePlanDocEditErr(w http.ResponseWriter, err error) {
+	var ref *planDocRefusal
+	if errors.As(err, &ref) {
+		writeClientErr(w, ref.status, ref.msg)
+		return
+	}
+	writePlanDocErr(w, err)
+}
+
+// flipPlanDocCheckbox is THE checkbox flip — PATCH /api/epics/{taskId}/docs
+// {line, done} and the link's POST /api/link/plan/tick both go through it, so
+// the terminal and the Criteria tab cannot write a tick differently.
+//
+// locate picks the 0-based line to flip from the doc's lines as read HERE (one
+// read, so the address and the write see the same bytes); it returns a
+// planDocRefusal for an address that does not exist. The line must still be a
+// `- [ ]`/`- [x]` checkbox (400 otherwise). Takes a backup first; a tick that
+// closes the doc's last open criterion hands the phase to the plan branch
+// review (planReviewOnTick).
+func (h *Handler) flipPlanDocCheckbox(taskID int64, rel string, done bool, locate func(lines []string) (int, error)) (planDocResponse, error) {
+	path, err := h.resolvePlanDoc(taskID, rel)
+	if err != nil {
+		return planDocResponse{}, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return planDocResponse{}, &planDocRefusal{status: http.StatusNotFound, msg: "doc not found"}
+		}
+		return planDocResponse{}, err
+	}
+	// Split preserving the trailing-newline shape: strings.Split keeps a final
+	// "" for a trailing \n, which Join restores exactly.
+	lines := strings.Split(string(raw), "\n")
+	i, err := locate(lines)
+	if err != nil {
+		return planDocResponse{}, err
+	}
+	m := checkboxLineRe.FindStringSubmatch(lines[i])
+	if m == nil {
+		return planDocResponse{}, &planDocRefusal{status: http.StatusBadRequest, msg: "line is not a checkbox"}
+	}
+	mark := " "
+	if done {
+		mark = "x"
+	}
+	lines[i] = m[1] + mark + m[3]
+	content := strings.Join(lines, "\n")
+
+	backup, err := writePlanDocFile(path, content)
+	if err != nil {
+		return planDocResponse{}, err
+	}
+	// Only a tick that flipped an open line can close the doc's last criterion;
+	// an untick or a re-tick of a ticked line closes nothing.
+	if done && m[2] == " " {
+		h.planReviewOnTick(taskID, path, content)
+	}
+	return planDocResponse{Path: rel, Content: content, Backup: backup}, nil
+}
+
+// planReviewOnTick tells h.PlanReview that a Criteria-tab tick left the doc at
+// path (content: the doc as just written) with no open criterion — [LAND] and
+// [MANUAL] ones count as open until ticked. A doc that is no phase of the task
+// (the README, spec.md) triggers nothing. Best effort: the tick is already on
+// disk, and the stamp or the next tick asks again.
+func (h *Handler) planReviewOnTick(taskID int64, path, content string) {
+	if h.PlanReview == nil || !phasediag.CriteriaMet(wsingest.CountCheckboxes(content)) {
+		return
+	}
+	phaseID, docPath, ok := h.phaseOfDoc(taskID, path)
+	if !ok {
+		return
+	}
+	h.PlanReview.MaybePlanReview(phaseID, docPath)
+}
+
+// phaseOfDoc finds the task's epic_phases row whose doc is path and returns its
+// id and its stored doc_path (the path a run's stamp hands the plan review).
+// resolvePlanDoc resolves the plan dir through its symlinks while wsingest
+// stores doc_path as scanned, so a row matches on either spelling.
+func (h *Handler) phaseOfDoc(taskID int64, path string) (int64, string, bool) {
+	rows, err := h.DB.Query(`SELECT id, COALESCE(doc_path, '') FROM epic_phases WHERE workspace_task_id = ?`, taskID)
+	if err != nil {
+		log.Printf("warning: api: plan review on tick task=%d: phases unreadable: %v", taskID, err)
+		return 0, "", false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			id  int64
+			doc string
+		)
+		if err := rows.Scan(&id, &doc); err != nil {
+			log.Printf("warning: api: plan review on tick task=%d: %v", taskID, err)
+			return 0, "", false
+		}
+		if doc == "" {
+			continue
+		}
+		if doc == path {
+			return id, doc, true
+		}
+		if real, err := filepath.EvalSymlinks(doc); err == nil && real == path {
+			return id, doc, true
+		}
+	}
+	return 0, "", false
+}
+
+// markPlanDocCriterion is patchPlanDoc's {line, class} arm: class is already
+// validated and upper-cased. The doc write itself is wsingest.MarkCriterionClass
+// (atomic, fence-aware, idempotent — the same walker that counts the classes);
+// the backup holds the bytes read before it and is written only when the doc
+// actually changed.
+func (h *Handler) markPlanDocCriterion(w http.ResponseWriter, taskID int64, rel string, line int, class string) {
 	path, err := h.resolvePlanDoc(taskID, rel)
 	if err != nil {
 		writePlanDocErr(w, err)
 		return
 	}
-	raw, err := os.ReadFile(path)
+	before, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			writeClientErr(w, http.StatusNotFound, "doc not found")
@@ -1257,31 +1984,31 @@ func (h *Handler) patchPlanDoc(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	// Split preserving the trailing-newline shape: strings.Split keeps a final
-	// "" for a trailing \n, which Join restores exactly.
-	lines := strings.Split(string(raw), "\n")
-	i := *reqBody.Line
-	if i < 0 || i >= len(lines) {
-		writeClientErr(w, http.StatusBadRequest, "line index out of range")
+	if line < 0 {
+		writeClientErr(w, http.StatusUnprocessableEntity, "line is not an acceptance criterion")
 		return
 	}
-	m := checkboxLineRe.FindStringSubmatch(lines[i])
-	if m == nil {
-		writeClientErr(w, http.StatusBadRequest, "line is not a checkbox")
+	switch err := wsingest.MarkCriterionClass(path, line+1, class); {
+	case errors.Is(err, wsingest.ErrNoCriterionAtLine):
+		writeClientErr(w, http.StatusUnprocessableEntity, "line is not an acceptance criterion (a checkbox outside a code fence)")
+		return
+	case err != nil:
+		writeErr(w, err)
 		return
 	}
-	mark := " "
-	if *reqBody.Done {
-		mark = "x"
-	}
-	lines[i] = m[1] + mark + m[3]
-
-	backup, err := writePlanDocFile(path, strings.Join(lines, "\n"))
+	after, err := os.ReadFile(path)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, planDocResponse{Path: rel, Content: strings.Join(lines, "\n"), Backup: backup}, nil)
+	backup := ""
+	if string(after) != string(before) {
+		if backup, err = backupPlanDoc(path, before); err != nil {
+			writeErr(w, err)
+			return
+		}
+	}
+	writeJSON(w, planDocResponse{Path: rel, Content: string(after), Backup: backup}, nil)
 }
 
 // writePlanDocFile backs up the current file (when it exists) next to it under
@@ -1291,17 +2018,26 @@ func (h *Handler) patchPlanDoc(w http.ResponseWriter, r *http.Request) {
 func writePlanDocFile(path, content string) (string, error) {
 	backup := ""
 	if cur, err := os.ReadFile(path); err == nil {
-		ts := time.Now().UTC().Format("2006-01-02T15-04-05Z")
-		bdir := filepath.Join(filepath.Dir(path), ".backups", ts)
-		if err := os.MkdirAll(bdir, 0o755); err != nil {
-			return "", err
-		}
-		backup = filepath.Join(bdir, filepath.Base(path))
-		if err := os.WriteFile(backup, cur, 0o644); err != nil {
+		if backup, err = backupPlanDoc(path, cur); err != nil {
 			return "", err
 		}
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return "", err
+	}
+	return backup, nil
+}
+
+// backupPlanDoc writes cur — the doc's content before a write — to
+// `.backups/<ts>/<name>` beside the doc and returns that path.
+func backupPlanDoc(path string, cur []byte) (string, error) {
+	ts := time.Now().UTC().Format("2006-01-02T15-04-05Z")
+	bdir := filepath.Join(filepath.Dir(path), ".backups", ts)
+	if err := os.MkdirAll(bdir, 0o755); err != nil {
+		return "", err
+	}
+	backup := filepath.Join(bdir, filepath.Base(path))
+	if err := os.WriteFile(backup, cur, 0o644); err != nil {
 		return "", err
 	}
 	return backup, nil
@@ -1336,4 +2072,54 @@ func runEventsOrEmpty(evs []runcore.RunEvent) []runcore.RunEvent {
 		return []runcore.RunEvent{}
 	}
 	return evs
+}
+
+// attachDecisionHolds sets each phase's DecisionHold from ONE read of the plan's
+// decisions, judged by the same phasegate call the phase-run start gate makes.
+// Best-effort: a failed read leaves every hold null (the start gate still refuses).
+func (h *Handler) attachDecisionHolds(taskID int64, phases []epicPhaseDTO, deps map[int64][]string) {
+	declared := false
+	for _, d := range deps {
+		if len(d) > 0 {
+			declared = true
+			break
+		}
+	}
+	if !declared {
+		return
+	}
+	ds, err := store.ListTaskDecisions(h.rdb(), taskID)
+	if err != nil {
+		log.Printf("warn: api: decisions for task %d: %v", taskID, err)
+		return
+	}
+	judged := make([]phasegate.Decision, 0, len(ds))
+	byID := make(map[string]store.Decision, len(ds))
+	for _, d := range ds {
+		judged = append(judged, phasegate.Decision{ID: d.DecisionID, Question: d.Question, Cost: d.Cost, Status: d.Status})
+		byID[d.DecisionID] = d
+	}
+	slug := ""
+	slugRead := false
+	for i := range phases {
+		hold := phaserun.HoldFor(deps[phases[i].ID], judged)
+		if hold == nil {
+			continue
+		}
+		if !slugRead { // one read, and only for a plan that has a hold at all
+			slugRead = true
+			_ = h.rdb().QueryRow(`SELECT COALESCE(p.slug, '') FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
+				WHERE t.id = ?`, taskID).Scan(&slug)
+		}
+		dto := &decisionHoldDTO{Detail: hold.Detail, Decisions: []decisionHoldRefDTO{}}
+		for _, id := range hold.Decisions {
+			d := byID[id]
+			ref := decisionHoldRefDTO{DecisionID: id, Question: d.Question, Seq: d.Seq, PlanningSessionID: d.PlanningSessionID}
+			if d.PlanningSessionID != nil {
+				ref.PlanningTurn = phasegate.PlanningTurnLink(slug, *d.PlanningSessionID, d.Seq)
+			}
+			dto.Decisions = append(dto.Decisions, ref)
+		}
+		phases[i].DecisionHold = dto
+	}
 }

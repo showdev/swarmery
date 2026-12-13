@@ -79,6 +79,29 @@ type wsTaskDeletedPayload struct {
 	ProjectID int64 `json:"projectId"`
 }
 
+// wsLinkCommandPayload is the link_command payload (docs/mods-link-protocol.md
+// "Commands"): one control-command transition.
+type wsLinkCommandPayload struct {
+	SessionID int64  `json:"sessionId"`
+	CommandID int64  `json:"commandId"`
+	Kind      string `json:"kind"`  // stop | prompt
+	State     string `json:"state"` // queued | delivered | done | failed | expired
+	Message   string `json:"message,omitempty"`
+}
+
+// wsSwarmMessagePayload is the swarm_message payload (docs/mods-link-protocol.md
+// "Swarm"): a thin hint — the client refetches GET /api/swarm/messages.
+type wsSwarmMessagePayload struct {
+	SessionID int64 `json:"sessionId"`
+	ProjectID int64 `json:"projectId"`
+}
+
+// wsSwarmClaimPayload is the swarm_claim payload: the project whose live
+// claims changed; the client refetches GET /api/swarm/claims.
+type wsSwarmClaimPayload struct {
+	ProjectID int64 `json:"projectId"`
+}
+
 // GET /api/ws — upgrades to WebSocket and streams WSMessage JSON text frames.
 func (h *Handler) ws(w http.ResponseWriter, r *http.Request) {
 	if wsBus == nil {
@@ -87,9 +110,16 @@ func (h *Handler) ws(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		// The daemon is a localhost tool; the vite dev server proxies /api
-		// from another origin, so cross-origin upgrades must be allowed.
+		// Origin is enforced by requireLocalOrigin at the route (origin.go):
+		// the daemon's own origin or an opted-in one, and no Origin at all for
+		// non-browser clients. The library's own Host-derived check is opened so
+		// it cannot re-derive a different policy (the vite dev proxy forwards the
+		// dev origin, which `make dev` opts in via SWARMERY_TRUSTED_ORIGINS).
 		OriginPatterns: []string{"*"},
+		// The dashboard offers swarmery.v1 plus its session entry
+		// (requireLocalOrigin checked the session); select exactly
+		// swarmery.v1, never the entry that carries the token.
+		Subprotocols: wsAcceptProtocols,
 	})
 	if err != nil {
 		log.Printf("warn: ws: accept: %v", err)
@@ -208,6 +238,35 @@ func (h *Handler) buildWSMessage(n ingest.Notification) ([]byte, error) {
 			return nil, nil
 		}
 		payload = p
+	case ingest.NoteLinkCommand:
+		// mods-swarmery-link phase 4: a control command's transition. Carried on
+		// the notification itself (no re-read), so a fast queued → delivered →
+		// done sequence reaches the client as three frames, in order.
+		payload = wsLinkCommandPayload{
+			SessionID: n.SessionID,
+			CommandID: n.CommandID,
+			Kind:      n.Kind,
+			State:     n.State,
+			Message:   n.Message,
+		}
+	case ingest.NoteTurnSurprise:
+		// mods-swarmery-link phase 10: a turn's forecast-vs-actual score landed
+		// (link_forecast.go). Hydrated from turn_forecasts; skipped if gone.
+		p, err := h.turnSurprisePayload(n.TurnForecastID)
+		if err != nil {
+			return nil, err
+		}
+		if p == nil {
+			return nil, nil
+		}
+		payload = p
+	case ingest.NoteSwarmMessage:
+		// mods-swarmery-link phase 6: a swarm message was stored or its delivery
+		// changed. Ids only, carried on the notification (no re-read).
+		payload = wsSwarmMessagePayload{SessionID: n.SessionID, ProjectID: n.ProjectID}
+	case ingest.NoteSwarmClaim:
+		// mods-swarmery-link phase 6: a project's live file claims changed.
+		payload = wsSwarmClaimPayload{ProjectID: n.ProjectID}
 	default:
 		return nil, errors.New("unknown notification type " + n.Type)
 	}

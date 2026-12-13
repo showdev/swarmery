@@ -5,13 +5,16 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/claudeacct"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/store"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/worktree"
 )
@@ -727,9 +730,9 @@ func TestOverlapGateBlocksSecondSameProject(t *testing.T) {
 	db := testDB(t)
 	// Never-returning runs so both would-be admissions stay "active".
 	blockCh := make(chan struct{})
-	var started sync.WaitGroup
+	started := make(chan string, 8)
 	r := &stubRunner{run: func(spec RunSpec) (*Run, error) {
-		started.Done()
+		noteStart(started, spec)
 		<-blockCh // hold the slot
 		return &Run{SessionUUID: spec.SessionUUID, ExitCode: 0}, nil
 	}}
@@ -741,9 +744,8 @@ func TestOverlapGateBlocksSecondSameProject(t *testing.T) {
 	a := insertTask(t, db, "T-a", taskOpts{fileScope: `["src/api"]`, createdAt: "2026-07-24T00:00:00.000Z"})
 	b := insertTask(t, db, "T-b", taskOpts{fileScope: `["src/api/handlers.go"]`, createdAt: "2026-07-24T00:00:01.000Z"})
 
-	started.Add(1)
 	s.Schedule()
-	started.Wait() // first run is live and holding src/api
+	awaitStarts(t, started, 1) // first run is live and holding src/api
 
 	// Second Schedule pass: b overlaps a's active scope → must NOT admit.
 	s.Schedule()
@@ -764,9 +766,9 @@ func TestOverlapGateBlocksSecondSameProject(t *testing.T) {
 func TestDisjointScopesRunConcurrentlyToLimit(t *testing.T) {
 	db := testDB(t)
 	blockCh := make(chan struct{})
-	var started sync.WaitGroup
+	started := make(chan string, 8)
 	r := &stubRunner{run: func(spec RunSpec) (*Run, error) {
-		started.Done()
+		noteStart(started, spec)
 		<-blockCh
 		return &Run{SessionUUID: spec.SessionUUID, ExitCode: 0}, nil
 	}}
@@ -778,9 +780,8 @@ func TestDisjointScopesRunConcurrentlyToLimit(t *testing.T) {
 	insertTask(t, db, "T-2", taskOpts{fileScope: `["b"]`, createdAt: "2026-07-24T00:00:01.000Z"})
 	third := insertTask(t, db, "T-3", taskOpts{fileScope: `["c"]`, createdAt: "2026-07-24T00:00:02.000Z"})
 
-	started.Add(2)
 	s.Schedule()
-	started.Wait()
+	awaitStarts(t, started, 2)
 
 	if r.count() != 2 {
 		close(blockCh)
@@ -791,6 +792,100 @@ func TestDisjointScopesRunConcurrentlyToLimit(t *testing.T) {
 		t.Fatalf("third task should wait for a free slot")
 	}
 	close(blockCh)
+	// Completion alone must admit the third task: no Schedule call, no poll tick.
+	waitForWithin(t, 30*time.Second, func() bool { return column(t, db, third) == "in_review" })
+}
+
+// TestCompletionAloneAdmitsWaitingTask pins that a finished run admits the next
+// waiting task by itself. PollInterval is an hour and nothing calls Schedule
+// after the first pass, so the run's own exit is the only thing that can admit
+// T-2 — and it can only do that if the exit frees the slot BEFORE it pokes.
+func TestCompletionAloneAdmitsWaitingTask(t *testing.T) {
+	db := testDB(t)
+	release := make(chan struct{})
+	started := make(chan string, 8)
+	var calls atomic.Int32
+	r := &stubRunner{run: func(spec RunSpec) (*Run, error) {
+		noteStart(started, spec)
+		if calls.Add(1) == 1 {
+			<-release // only the FIRST run holds its slot
+		}
+		return &Run{SessionUUID: spec.SessionUUID, ExitCode: 0}, nil
+	}}
+	s := newTestService(t, db, r, &stubWt{})
+	s.Go = func(fn func()) { go fn() }
+	s.Cfg.MaxConcurrent = 1
+
+	insertTask(t, db, "T-1", taskOpts{fileScope: `["a"]`, createdAt: "2026-07-24T00:00:00.000Z"})
+	t2 := insertTask(t, db, "T-2", taskOpts{fileScope: `["b"]`, createdAt: "2026-07-24T00:00:01.000Z"})
+
+	s.Schedule()
+	awaitStarts(t, started, 1)
+	if got := column(t, db, t2); got != "todo" {
+		close(release)
+		t.Fatalf("T-2 column = %q while T-1 holds the only slot, want todo", got)
+	}
+
+	close(release)
+	waitForWithin(t, 30*time.Second, func() bool { return column(t, db, t2) == "in_review" })
+}
+
+// TestOverlappingPokeIsNotDropped pins that a poke arriving while another pass
+// holds the scheduling guard is not thrown away. Pass A is parked inside admit
+// (the QuotaCheck seam) with a candidate list that holds only T-1; T-2 is
+// inserted and poked during that window. A pass that has already loaded its
+// candidates cannot see T-2, so only a follow-up pass can admit it — and that
+// follow-up must run before A's Schedule returns, so no polling is needed.
+func TestOverlappingPokeIsNotDropped(t *testing.T) {
+	db := testDB(t)
+	hold := make(chan struct{})
+	r := &stubRunner{run: func(spec RunSpec) (*Run, error) {
+		<-hold // every run holds its slot until cleanup
+		return &Run{SessionUUID: spec.SessionUUID, ExitCode: 0}, nil
+	}}
+	s := newTestService(t, db, r, &stubWt{})
+	s.Go = func(fn func()) { go fn() }
+	s.Cfg.MaxConcurrent = 10
+	// Registered after testDB's db.Close, so it runs first (LIFO): the held runs
+	// finish against a live database.
+	t.Cleanup(func() {
+		close(hold)
+		waitForWithin(t, 30*time.Second, func() bool { return s.activeCount() == 0 })
+	})
+
+	entered := make(chan struct{})
+	gate := make(chan struct{})
+	var quotaCalls atomic.Int32
+	s.QuotaCheck = func(*sql.DB, claudeacct.Resolution, time.Time) error {
+		if quotaCalls.Add(1) == 1 {
+			close(entered)
+			<-gate
+		}
+		return nil
+	}
+
+	insertTask(t, db, "T-1", taskOpts{fileScope: `["a"]`, createdAt: "2026-07-24T00:00:00.000Z"})
+	doneA := make(chan struct{})
+	go func() { s.Schedule(); close(doneA) }()
+	select {
+	case <-entered: // pass A holds the guard; its candidate list is only T-1
+	case <-time.After(30 * time.Second):
+		close(gate)
+		t.Fatal("pass A never reached the quota gate")
+	}
+
+	t2 := insertTask(t, db, "T-2", taskOpts{fileScope: `["b"]`, createdAt: "2026-07-24T00:00:01.000Z"})
+	s.Poke()
+	close(gate)
+	select {
+	case <-doneA:
+	case <-time.After(30 * time.Second):
+		t.Fatal("pass A did not return within 30s")
+	}
+
+	if got := column(t, db, t2); got == "todo" {
+		t.Fatalf("T-2 column = %q: the poke that overlapped pass A was dropped", got)
+	}
 }
 
 func TestMaxWorktreesCap(t *testing.T) {
@@ -818,12 +913,9 @@ func TestMaxWorktreesCap(t *testing.T) {
 func TestPriorityOrdering(t *testing.T) {
 	db := testDB(t)
 	blockCh := make(chan struct{})
-	var started sync.WaitGroup
-	var firstSpec string
-	var once sync.Once
+	started := make(chan string, 8)
 	r := &stubRunner{run: func(spec RunSpec) (*Run, error) {
-		once.Do(func() { firstSpec = spec.SessionUUID })
-		started.Done()
+		noteStart(started, spec)
 		<-blockCh
 		return &Run{SessionUUID: spec.SessionUUID, ExitCode: 0}, nil
 	}}
@@ -835,9 +927,8 @@ func TestPriorityOrdering(t *testing.T) {
 	insertTask(t, db, "T-low", taskOpts{priority: 7, fileScope: `["x"]`, createdAt: "2026-07-24T00:00:00.000Z"})
 	urgent := insertTask(t, db, "T-urgent", taskOpts{priority: 1, fileScope: `["y"]`, createdAt: "2026-07-24T00:00:05.000Z"})
 
-	started.Add(1)
 	s.Schedule()
-	started.Wait()
+	firstSpec := awaitStarts(t, started, 1)[0]
 	close(blockCh)
 
 	// The urgent task got uuid-1 (admitted first). Confirm it's the one that left todo.
@@ -1046,9 +1137,58 @@ func TestNilNotifyAndNilWtAreSafe(t *testing.T) {
 	s.removeWorktree("/r", "/p", "b") // nil Wt → no-op
 }
 
+// A panic in a dispatch goroutine must never take the daemon down: spawn
+// recovers it and logs the value. (Before the scheduling tests counted starts on
+// a channel, their WaitGroup's negative-counter panic was the only thing that
+// reached this branch, and only on some interleavings.)
+func TestSpawnRecoversAndLogsAPanic(t *testing.T) {
+	// Guarded: goroutines an earlier test left behind may still log through the
+	// global logger while this test reads the buffer.
+	var buf lockedBuf
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	s := NewService(testDB(t), Config{MaxConcurrent: 1, MaxWorktrees: 1, RunTimeout: time.Minute, Enabled: true},
+		&stubRunner{}, &stubWt{})
+	s.Go = func(fn func()) { fn() } // inline: a panic that escaped would fail this test
+	s.spawn(func() { panic("boom from a dispatch goroutine") })
+
+	if got := buf.String(); !strings.Contains(got, "dispatch: goroutine panic recovered: boom from a dispatch goroutine") {
+		t.Errorf("log = %q, want the recovered panic named", got)
+	}
+}
+
+// lockedBuf is an io.Writer whose writes and reads share one mutex, so a test
+// can read what the global logger captured while stray goroutines still write.
+type lockedBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	waitForWithin(t, 2*time.Second, cond)
+}
+
+// waitForWithin is waitFor with the caller's ceiling, for a condition that
+// waits on a real subprocess (a git probe) rather than on in-process state —
+// one a loaded machine can legitimately take seconds to start.
+func waitForWithin(t *testing.T, d time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -1056,6 +1196,34 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	t.Fatal("condition not met within deadline")
+}
+
+// noteStart records a stub run's start on a buffered channel without ever
+// blocking. A channel, not a WaitGroup: a finished run re-pokes Schedule,
+// which can admit a run the test never counted, and an extra start must be
+// harmless rather than a negative-counter panic.
+func noteStart(started chan<- string, spec RunSpec) {
+	select {
+	case started <- spec.SessionUUID:
+	default:
+	}
+}
+
+// awaitStarts receives n starts from noteStart's channel, failing the test if
+// any one of them takes longer than 30 s, and returns their session UUIDs in
+// start order.
+func awaitStarts(t *testing.T, started <-chan string, n int) []string {
+	t.Helper()
+	got := make([]string, 0, n)
+	for len(got) < n {
+		select {
+		case uuid := <-started:
+			got = append(got, uuid)
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%d of %d run start(s) seen within 30s", len(got), n)
+		}
+	}
+	return got
 }
 
 // ── HealDeadProcess: evidence-driven reclaim (phase 1, close-the-run-loops) ──
@@ -1502,45 +1670,57 @@ func TestDepGateEmptyDepsPass(t *testing.T) {
 // (PATCH /api/board/tasks/{id}). Disjoint scopes here reproduce exactly that,
 // and without a worktree-identity gate both rows admit and two headless agents
 // get the same checkout on the same branch.
+//
+// The first run HOLDS its checkout (real goroutines, a blocking runner) while the
+// single-flight assertion is made, so "concurrently" is literal. With an inline
+// run the checkout is already free again by the time the pass ends, and the
+// run's exit poke legitimately admits the second row in the same Schedule call.
 func TestScheduleWorktreeSingleFlight(t *testing.T) {
 	db := testDB(t)
-	r := &stubRunner{}
+	release := make(chan struct{})
+	started := make(chan string, 8)
+	var calls atomic.Int32
+	r := &stubRunner{run: func(spec RunSpec) (*Run, error) {
+		noteStart(started, spec)
+		if calls.Add(1) == 1 {
+			<-release // the first row holds the worktree until released
+		}
+		return &Run{SessionUUID: spec.SessionUUID, ExitCode: 0}, nil
+	}}
 	wt := &stubWt{}
 	s := newTestService(t, db, r, wt)
+	s.Go = func(fn func()) { go fn() }
 
 	// Same external id (⇒ same worktree + branch), deliberately DISJOINT scopes
 	// so the file-scope gate cannot be what saves us.
 	insertTask(t, db, "T-root1", taskOpts{fileScope: `["a/"]`})
 	insertTask(t, db, "T-root1", taskOpts{fileScope: `["b/"]`, priority: 3})
 
-	s.Schedule()
-
-	var n int
-	for _, id := range wt.acquiredIDs() {
-		if id == "T-root1" {
-			n++
+	acquired := func() int {
+		var n int
+		for _, id := range wt.acquiredIDs() {
+			if id == "T-root1" {
+				n++
+			}
 		}
+		return n
 	}
-	if n != 1 {
+
+	s.Schedule()
+	awaitStarts(t, started, 1)
+	s.Schedule() // a second pass while the checkout is held must skip the row too
+	if n := acquired(); n != 1 {
+		close(release)
 		t.Fatalf("Acquire(T-root1) called %d time(s), want 1 — two board rows sharing an "+
 			"external id must never hold the same worktree/branch concurrently", n)
 	}
 
-	// The gate DEFERS, it does not drop: the run above finished inline and left
-	// in_review, so the checkout is free and the loser admits on the next pass.
-	// Without this half, a gate that silently stranded the second row forever
-	// would pass the assertion above.
-	s.Schedule()
-	n = 0
-	for _, id := range wt.acquiredIDs() {
-		if id == "T-root1" {
-			n++
-		}
-	}
-	if n != 2 {
-		t.Fatalf("Acquire(T-root1) called %d time(s) across two passes, want 2 — the "+
-			"deferred row must be admitted once the checkout is free", n)
-	}
+	// The gate DEFERS, it does not drop: once the first run leaves in_review the
+	// checkout is free, and that run's exit admits the loser. Without this half, a
+	// gate that silently stranded the second row forever would pass the assertion
+	// above.
+	close(release)
+	waitForWithin(t, 30*time.Second, func() bool { return acquired() == 2 && s.activeCount() == 0 })
 }
 
 // ── dispatched-prompt assembly (board redesign v2 phase 3) ──

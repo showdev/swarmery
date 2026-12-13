@@ -33,9 +33,10 @@ package phasegate
 
 import (
 	"fmt"
-	"os"
 	"regexp"
 	"strings"
+
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/settings"
 )
 
 // Completion states. Closed set.
@@ -67,6 +68,39 @@ const (
 	VerdictInconclusive = "inconclusive"
 )
 
+// TDD vocabulary, mirrored from wsingest / tddcheck without importing either:
+// phasegate must stay leaf-level so both api and phaserun can depend on it.
+const (
+	// TDDOn / TDDOff are the epic_phases.tdd_mode values — the doc's `**TDD:**`
+	// opt-in. Empty is TDDOff, matching wsingest's own normalisation.
+	TDDOn  = "on"
+	TDDOff = "off"
+	// TDDVerdictPass / TDDVerdictFail are the deterministic check's answer
+	// (internal/tddcheck).
+	TDDVerdictPass = "pass"
+	TDDVerdictFail = "fail"
+	// TDDVerdictNotApplicable: the project declares no `tdd.suites`, so there was
+	// nothing to check. It is a PASSING verdict here, and that is the whole of
+	// SC-7: a project that has not configured its suites behaves exactly as it did
+	// before the check existed, even for a doc that asks for `**TDD:** on`.
+	//
+	// The daemon never stamps it for a run that merely made no commits — that case
+	// is `fail`, because "nothing to prove" and "nothing was proven" must not
+	// arrive here as the same word (see tddcheck.VerdictNotApplicable).
+	TDDVerdictNotApplicable = "not-applicable"
+	// TDDVerdictError: the check COULD NOT RUN — an unreadable history, a temp
+	// worktree that could not be created, a daemon with no git boundary wired.
+	// It HOLDS, like a `fail` but for a different reason, and the hold says which:
+	// a failure is about the phase's commits, an error is about the check never
+	// reaching them.
+	//
+	// It exists because every one of those cases used to arrive as
+	// `not-applicable` — a passing verdict — so a phase that asked to be checked
+	// could close with no suite ever executed. Holding is the only honest answer:
+	// the doc claims test-first, and nothing confirmed it.
+	TDDVerdictError = "error"
+)
+
 // VerifyOff is the verify_mode value meaning "this doc never asked to be graded".
 // A phase that did not opt in cannot be held to a verdict it never requested —
 // gating those would stall every plan that does not use verification.
@@ -76,6 +110,16 @@ const VerifyOff = "off"
 type Input struct {
 	CriteriaDone  int
 	CriteriaTotal int
+	// ManualOpen is the unticked `[MANUAL]` criteria (epic_phases.
+	// criteria_manual_open) — hand checks only an operator can close. Check
+	// ignores it: a phase with a hand check open is not complete. Only
+	// DependencySatisfied reads it (D-3): a hand check does not hold the next
+	// phase back.
+	ManualOpen int
+	// SkipReleased: the phase was skipped (`Status: Skipped`) and the operator
+	// answered D-5 for its dependents with `release` — they may start without
+	// it. Only DependencySatisfied reads it; callers select SkipReleasedSQL.
+	SkipReleased bool
 	// VerifyMode is the doc's `**Verify:**` opt-in: off | normal | strict. Empty
 	// is treated as off, matching wsingest's own normalisation.
 	VerifyMode string
@@ -109,10 +153,176 @@ type Input struct {
 	// it, the gate bites on the three dispatched phases that genuinely shipped
 	// without a report, which is the case SC-11 exists for.
 	Ran bool
+	// Dispatched reports whether the daemon's phase runner ever STARTED this
+	// phase — epic_phases.run_started_at is set. It is what makes a missing
+	// verdict a debt rather than an impossibility.
+	//
+	// The verifier runs only behind a phaserun run (and Verify again needs that
+	// run's branch), so a phase worked through by hand, by an interactive
+	// session or by a plan run can never be graded, whatever its doc's
+	// **Verify:** line asks for. Holding such a phase to a verdict left it
+	// `unverified` forever — every criterion ticked, the code merged, no action
+	// that could clear it (2026-10-19: all six phases of the phase-reverify and
+	// reverify-rekeyed-phases plans).
+	//
+	// It is deliberately NOT Ran: during a run the executor ticks the last
+	// criterion before the verifier grades, and run_ended_at is not yet set —
+	// keying on Ran would let that phase read complete, and unblock its
+	// dependents, before its grade landed.
+	Dispatched bool
 	// ClosureRequired is the closure gate's own opt-in, resolved by the caller
 	// from ClosureGateEnabled(). Off ⇒ the report is not required, which is the
 	// migration path for plans already in flight when the gate shipped.
 	ClosureRequired bool
+	// ReviewHold is the review-incomplete hold (D20): why the phase doc's latest
+	// numbered `kind: review` round is incomplete (`complete: false` — a
+	// reviewer that stopped early, timed out, wrote no readable block, …), ""
+	// when it is complete or there is none. Callers read it with ReviewHoldSQL.
+	// Unlike a verdict it is not keyed on Dispatched: run-plan's interactive
+	// reviewer writes the same blocks, and an incomplete review is never a
+	// passed one whoever ran it.
+	ReviewHold string
+	// ReviewAccepted: the operator answered the phase's latest review decision
+	// with accept-as-is, which lifts ReviewHold (and is recorded as a D-n
+	// decision). Callers read it with ReviewDecisionSQL / ParseReviewDecision.
+	ReviewAccepted bool
+	// ReviewDecisionOpen is the `D-n` of the phase's OPEN review decision (an
+	// incomplete review, or one still failing after its automatic rounds, handed
+	// to the operator), "" when there is none. An open one holds the phase even
+	// when the doc's latest round is complete: a FAIL at round 2 waits on it.
+	ReviewDecisionOpen string
+	// LegacyReview: D21 — the phase finished before review blocks existed
+	// (epic_phases.legacy_review). Excluded from the review-incomplete rule.
+	LegacyReview bool
+	// TDDMode is the doc's `**TDD:**` opt-in (epic_phases.tdd_mode): on | off.
+	// Empty is off — a plan that never asked keeps today's behaviour exactly.
+	TDDMode string
+	// TDDVerdict is the DETERMINISTIC test-first check's stamped answer
+	// (epic_phases.tdd_verdict): "" (never checked) | pass | fail |
+	// not-applicable.
+	//
+	// It sits beside VerifyVerdict rather than inside it because the two answer
+	// different questions and are produced by different things. VerifyVerdict is
+	// an agent's judgement of whether the work met its criteria; this is git's
+	// answer to whether the branch was written test-first — four questions about a
+	// history and two exit codes, with no judgement in them. Folding a `fail` of
+	// one into the other would make the operator's next action unguessable: one
+	// says "the work may be wrong", the other says "the work may be fine and the
+	// process was not".
+	//
+	// Keyed on Dispatched for the reason VerificationOwed is: the check runs only
+	// behind a phaserun run (it needs that run's base and branch), so a phase
+	// worked through by hand can never carry a verdict, whatever its doc asks for
+	// — and holding it on one forever would be a debt with no action that clears
+	// it.
+	TDDVerdict string
+	// TDDAccepted: the operator answered the phase's latest test-first decision
+	// with accept-as-is, which lifts the hold of a verdict that did not pass. The
+	// counterpart of ReviewAccepted, and read with TDDDecisionSQL /
+	// ParseTDDDecision. It is the only way a failed verdict stops holding without
+	// the doc itself retracting the opt-in (`**TDD:** off`, the tdd-off answer).
+	TDDAccepted bool
+	// TDDDecisionOpen is the `D-n` of the phase's OPEN test-first decision — a
+	// failure no further commit can change, or one still failing after its
+	// automatic fix rounds, handed to the operator — "" when there is none. It
+	// adds nothing to WHETHER the phase is held (the verdict already holds it);
+	// it names the question the phase is waiting on.
+	TDDDecisionOpen string
+}
+
+// TDDDecisionSQL is the SQL expression a caller selects for the phase's latest
+// test-first decision, for a query whose epic_phases alias is `e`: "open:D-n",
+// "accepted:D-n", "answered:D-n" or ”. Decode it with ParseTDDDecision.
+//
+// The decision is a phase_decisions row of source 'stop' told apart by the
+// `"tdd":true` marker in its guard_json (store.DecisionTDDMarker; the source
+// column's CHECK is a closed set). `accept as is` is how phaserun records the
+// accept answer (TDDAnswerAccept).
+const TDDDecisionSQL = `COALESCE((
+	SELECT CASE WHEN d.status = 'undecided' THEN 'open:'
+	            WHEN d.answer LIKE 'accept as is%' THEN 'accepted:'
+	            ELSE 'answered:' END || d.decision_id
+	  FROM phase_decisions d
+	 WHERE d.phase_id = e.id AND d.source = 'stop' AND d.guard_json LIKE '%"tdd":true%'
+	 ORDER BY d.seq DESC LIMIT 1), '')`
+
+// ParseTDDDecision decodes a TDDDecisionSQL value into Input's fields. The
+// encoding is ReviewDecisionSQL's, on purpose.
+func ParseTDDDecision(v string) (open string, accepted bool) {
+	return ParseReviewDecision(v)
+}
+
+// ReviewHoldSQL is the SQL expression a caller selects as Input.ReviewHold, for
+// a query whose epic_phases alias is `e`: the latest numbered review round of
+// the doc (review_blocks, projected by wsingest) when it is incomplete —
+// "round N: <its last scope_left entry>" — else ”. A constant, not a query:
+// the gate itself stays free of the database.
+const ReviewHoldSQL = `COALESCE((
+	SELECT CASE WHEN rb.complete = 0 THEN
+	       'round ' || rb.round || ': ' ||
+	       COALESCE(NULLIF(json_extract(rb.scope_left_json, '$[#-1]'), ''), 'complete: false')
+	       END
+	  FROM review_blocks rb
+	 WHERE rb.doc_path = e.doc_path AND rb.round <> 'plan'
+	 ORDER BY CAST(rb.round AS INTEGER) DESC LIMIT 1), '')`
+
+// ReviewDecisionSQL is the SQL expression a caller selects for the phase's latest
+// review decision (phase_decisions, source 'review'), for a query whose
+// epic_phases alias is `e`: "open:D-n", "accepted:D-n", "answered:D-n" or ”.
+// Decode it with ParseReviewDecision.
+const ReviewDecisionSQL = `COALESCE((
+	SELECT CASE WHEN d.status = 'undecided' THEN 'open:'
+	            WHEN d.answer LIKE 'accept as is%' THEN 'accepted:'
+	            ELSE 'answered:' END || d.decision_id
+	  FROM phase_decisions d
+	 WHERE d.phase_id = e.id AND d.source = 'review'
+	 ORDER BY d.seq DESC LIMIT 1), '')`
+
+// Skip vocabulary (D-5): what a skip did to the skipped phase's dependents, as
+// phaserun.SkipPhase records it in the skip decision's guard_json
+// (`{"skip":true,"dependents":"release"|"skip-too"}`).
+const (
+	DocStatusSkipped      = "skipped"
+	SkipDependentsRelease = "release"
+	SkipDependentsSkipToo = "skip-too"
+)
+
+// SkipReleasedSQL is the SQL expression a caller selects as Input.SkipReleased,
+// for a query whose epic_phases alias is `e`: 1 when the doc reads `Status:
+// Skipped` AND the phase's latest skip decision (phase_decisions rows whose
+// guard_json carries `"skip": true`; a reopen writes one too, without
+// dependents) released its dependents, else 0.
+const SkipReleasedSQL = `(COALESCE(e.doc_status, '') = 'skipped' AND COALESCE((
+	SELECT json_extract(d.guard_json, '$.dependents')
+	  FROM phase_decisions d
+	 WHERE d.phase_id = e.id AND json_valid(d.guard_json) AND json_extract(d.guard_json, '$.skip') = 1
+	 ORDER BY d.seq DESC LIMIT 1), '') = 'release')`
+
+// ParseReviewDecision decodes a ReviewDecisionSQL value into Input's fields.
+func ParseReviewDecision(v string) (open string, accepted bool) {
+	state, id, _ := strings.Cut(strings.TrimSpace(v), ":")
+	switch state {
+	case "open":
+		return id, false
+	case "accepted":
+		return "", true
+	}
+	return "", false
+}
+
+// ReviewHoldReason is the gate's reason for a ReviewHold.
+func ReviewHoldReason(hold string) string {
+	hold = strings.TrimSpace(hold)
+	return ReviewIncomplete + ": the latest review is incomplete (" + hold +
+		") — it is not a passed review; repeat the review or accept it as is"
+}
+
+// ReviewIncomplete is the hold's class, as phaserun.ClassReviewIncomplete.
+const ReviewIncomplete = "review-incomplete"
+
+// reviewHeld reports whether the review-incomplete hold applies.
+func (in Input) reviewHeld() bool {
+	return strings.TrimSpace(in.ReviewHold) != "" && !in.ReviewAccepted && !in.LegacyReview
 }
 
 // Result is the gate's answer. Reasons is empty exactly when State is
@@ -141,7 +351,7 @@ func (r Result) Complete() bool { return r.State == StateComplete }
 // stricter rule (a 0/0 dependency cannot unblock a dependent), because there the
 // question is "may work START on top of this", where unprovable must mean no.
 func (r Result) HoldsPlanBack(in Input) bool {
-	if in.CriteriaTotal == 0 && !in.VerificationRequired() {
+	if in.CriteriaTotal == 0 && !in.VerificationOwed() && !in.TDDOwed() {
 		return false
 	}
 	return !r.Complete()
@@ -150,6 +360,69 @@ func (r Result) HoldsPlanBack(in Input) bool {
 // VerificationRequired reports whether this phase opted into being graded.
 func (in Input) VerificationRequired() bool {
 	return in.VerifyMode != "" && in.VerifyMode != VerifyOff
+}
+
+// VerificationOwed reports whether the gate holds this phase to a verdict: it
+// asked to be graded AND the daemon dispatched it, so a grade can land. See
+// Input.Dispatched.
+func (in Input) VerificationOwed() bool {
+	return in.VerificationRequired() && in.Dispatched
+}
+
+// TDDRequired reports whether this phase's doc opted into the test-first check.
+func (in Input) TDDRequired() bool {
+	return in.TDDMode != "" && in.TDDMode != TDDOff
+}
+
+// TDDOwed reports whether the gate holds this phase to a TDD verdict: it asked
+// for the check AND the daemon dispatched it, so a verdict can land. See
+// Input.TDDVerdict.
+func (in Input) TDDOwed() bool { return in.TDDRequired() && in.Dispatched }
+
+// tddUnmet reports whether the TDD condition is unsatisfied, and why.
+//
+// `pass` and `not-applicable` are the two met answers (see
+// TDDVerdictNotApplicable). Everything else — a `fail`, or no verdict at all —
+// holds, and the reason names the rule rather than the grade, because the
+// operator's next move depends on which check failed and that detail lives in
+// epic_phases.tdd_detail, not here.
+func (in Input) tddUnmet() (string, bool) {
+	if !in.TDDOwed() {
+		return "", false
+	}
+	switch in.TDDVerdict {
+	case TDDVerdictPass, TDDVerdictNotApplicable:
+		return "", false
+	}
+	// The operator's accept-as-is: the verdict stands as recorded, and the phase
+	// stops waiting on it. After the passing verdicts, so a pass never needs it;
+	// before everything else, so it lifts a fail and an error alike.
+	if in.TDDAccepted {
+		return "", false
+	}
+	if in.TDDDecisionOpen != "" {
+		return "the test-first check did not pass (TDD verdict: " + in.TDDVerdict + ") and decision " +
+			in.TDDDecisionOpen + " is open — relaunch the phase from a clean branch, accept it as is, " +
+			"or turn the check off for this phase", true
+	}
+	switch in.TDDVerdict {
+	case "":
+		// Never a dead end: the daemon's missing-verdict sweep (phaserun
+		// TDDSweep) runs the check on its own once the run's work is finished,
+		// and the phase view offers the action that runs it now.
+		return "this phase asked for the test-first check (TDD: " + in.TDDMode +
+			") and carries no verdict yet — the daemon re-runs it on its own within 10 minutes once the run's work " +
+			"is finished, or run it now with \"Check test-first\"", true
+	case TDDVerdictError:
+		// Named rather than left to the default, because the operator's move is
+		// different: nothing is wrong with the branch, something stopped the check,
+		// and the reason for that is in epic_phases.tdd_detail.
+		return "the test-first check could not run — see the phase's TDD detail for what stopped it; " +
+			"the phase is held because nothing confirms the tests came first", true
+	default:
+		return "the test-first check did not pass (TDD verdict: " + in.TDDVerdict +
+			") — see the phase's TDD detail for which check failed, on which files, and what the suite printed", true
+	}
 }
 
 // criteriaMet is the pre-existing derivation, inlined here so this package stays
@@ -161,6 +434,58 @@ func criteriaMet(done, total int) bool { return total > 0 && done >= total }
 // "has this phase's work landed?" answer WITHOUT running the whole gate — an
 // advisory blocker, for instance, that should only speak about finished work.
 func CriteriaMetForDisplay(done, total int) bool { return criteriaMet(done, total) }
+
+// DependencyCriteriaMet is the criteria half of DependencySatisfied: every
+// criterion a run can close is ticked, and what is left open is only `[MANUAL]`
+// hand checks (D-3). An open `[LAND]` still counts against it — the dependency's
+// code is not merged, and that wait is the point of the class. Zero criteria is
+// unprovable, as in criteriaMet.
+//
+// Exported for the diagnosis (phasediag), which reports a dependency as
+// incomplete by the same rule the phase runner admits on, so the dashboard
+// never shows "waiting on phase N" while a run would start.
+func DependencyCriteriaMet(done, manualOpen, total int) bool {
+	if manualOpen < 0 {
+		manualOpen = 0
+	}
+	return total > 0 && done+manualOpen >= total
+}
+
+// DependencySatisfied answers "may a dependent phase START on top of this one?"
+// — the dependency gate, not the completion gate.
+//
+// It is Check with two differences, both deliberate:
+//
+//   - open `[MANUAL]` criteria do not hold it (D-3). A hand check such as "look
+//     at it in production" is done by a human after the code shipped; holding
+//     the next phase back on it stalled whole plan chains for days over work
+//     that was finished. An open `[LAND]` does hold it: the merge is what puts
+//     the dependency's code under its dependents (or the run stacks on the
+//     unmerged branch — phaserun's deps-unmerged handles that, not this gate).
+//   - the closure conditions never apply: a predecessor's unwritten Completion
+//     Report is paperwork, and the DAG must not stall on paperwork.
+//
+// Everything else — the owed verdict, the review hold, an open review decision,
+// a legacy board task — is Check's own rule, applied unchanged. A graded FAIL
+// therefore still satisfies (decision D5), and a missing or inconclusive grade
+// on a dispatched phase still does not.
+//
+// A skipped phase whose operator released its dependents (D-5 `release`)
+// satisfies them outright: it will never be done, and the operator said the
+// work on top of it does not need it. A skipped phase whose dependents were not
+// released (`skip-too` skips them with it) falls through to the rule above.
+func DependencySatisfied(in Input) bool {
+	if in.LegacyDone || in.SkipReleased {
+		return true
+	}
+	if !DependencyCriteriaMet(in.CriteriaDone, in.ManualOpen, in.CriteriaTotal) {
+		return false
+	}
+	// The hand checks count as met for the rest of the gate.
+	in.CriteriaDone = in.CriteriaTotal
+	in.ClosureRequired = false
+	return Check(in).Complete()
+}
 
 // Check runs the gate.
 func Check(in Input) Result {
@@ -186,19 +511,49 @@ func Check(in Input) Result {
 	// operator sees everything standing between this phase and done in one
 	// answer instead of fixing one thing and being refused for the next.
 	verificationUnmet := false
-	if in.VerificationRequired() {
+	if in.VerificationOwed() {
 		switch in.VerifyVerdict {
 		case "":
 			verificationUnmet = true
 			reasons = append(reasons,
 				"this phase asked to be verified (verify: "+in.VerifyMode+
-					") and carries no verdict — the grade never landed, so the ticked criteria are unconfirmed")
+					") and carries no verdict — the grade never landed, so the ticked criteria are unconfirmed; "+
+					"the daemon grades a recently finished run on its own within 10 minutes, or run it now with \"Verify again\"")
 		case VerdictInconclusive:
 			verificationUnmet = true
 			reasons = append(reasons,
 				"verification could not conclude, so the ticked criteria are unconfirmed — "+
 					"see the verify detail for whether the verifier ran at all")
 		}
+	}
+
+	// The deterministic test-first check. Collected with the verification
+	// condition rather than short-circuiting, for the reason given above: one
+	// gate, every reason it has.
+	//
+	// It lands in StateUnverified, not a state of its own. The operator question
+	// both answer is the same one — "the criteria are ticked and something still
+	// says they are not confirmed" — and a fourth state would split that question
+	// without changing the action.
+	if why, unmet := in.tddUnmet(); unmet {
+		verificationUnmet = true
+		reasons = append(reasons, why)
+	}
+
+	// D20: a review that stopped early is incomplete, never passed — the ticked
+	// criteria are as unconfirmed as with no verdict at all.
+	switch {
+	case in.reviewHeld():
+		verificationUnmet = true
+		reason := ReviewHoldReason(in.ReviewHold)
+		if id := strings.TrimSpace(in.ReviewDecisionOpen); id != "" {
+			reason += " (decision " + id + " is open)"
+		}
+		reasons = append(reasons, reason)
+	case strings.TrimSpace(in.ReviewDecisionOpen) != "" && !in.LegacyReview:
+		verificationUnmet = true
+		reasons = append(reasons, ReviewIncomplete+": review decision "+strings.TrimSpace(in.ReviewDecisionOpen)+
+			" is open — the review did not settle on its own; repeat the review or accept it as is")
 	}
 
 	// The report is owed by a phase the daemon RAN — see Input.Ran.
@@ -298,7 +653,7 @@ func firstWords(s string, n int) string {
 // backfilled should be able to say so explicitly — rather than discovering the
 // gate by having a finished plan reopen itself.
 func ClosureGateEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("SWARMERY_CLOSURE_GATE"))) {
+	switch strings.ToLower(strings.TrimSpace(settings.Getenv("SWARMERY_CLOSURE_GATE"))) {
 	case "0", "false", "off", "no":
 		return false
 	}

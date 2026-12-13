@@ -28,14 +28,15 @@ package planrun
 import (
 	"context"
 	"log"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/claudeflags"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/claudeprobe"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/planning"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/runcore"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/runsettings"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/settings"
 )
 
 // Runner is the spawn seam the service depends on.
@@ -63,6 +64,13 @@ type RunSpec struct {
 	// unchanged; model and effort are re-resolved identically by this runner.
 	Resume bool
 
+	// Orchestrate marks an orchestrating controller (ModeOrchestrate). It drives
+	// the plan through `swarmery api`, so it carries
+	// claudeflags.OrchestratorDenyArgs instead of the executor deny set that
+	// refuses every daemon API call. A resume copies the spec, so a continuation
+	// keeps it.
+	Orchestrate bool
+
 	// ProjectPath is the plan's project — planInfo.ProjectPath (projects.path),
 	// the SAME value SettingsFile is derived from. Used ONLY to resolve the
 	// Claude account this run must execute under: Cwd is the acquired
@@ -72,6 +80,13 @@ type RunSpec struct {
 	// site. "" (no known project path) means no account resolution at all;
 	// see runcore.AccountFor's guard.
 	ProjectPath string
+
+	// Grant is the run's pool reservation (Slots.Reserve in Start), handed to
+	// runcore.Spec.Grant: the session's test-worker, memory and command-time
+	// budget is the one fixed at admission, for the original spawn and every
+	// continuation alike. nil — a service with no Requests seam — keeps the
+	// landed per-spawn budget.
+	Grant *runcore.Grant
 }
 
 // Run is the outcome of a completed plan-run process.
@@ -106,7 +121,7 @@ const DefaultEffort = "high"
 // the most expensive one available, for eight hours at a time. Exported, like
 // DefaultAgent, so the API can tell the UI what an un-picked run will use.
 func DefaultModel() string {
-	if m := strings.TrimSpace(os.Getenv(modelEnv)); m != "" {
+	if m := strings.TrimSpace(settings.Getenv(modelEnv)); m != "" {
 		return m
 	}
 	return planning.DefaultModel
@@ -125,7 +140,7 @@ const planRunTimeout = 8 * time.Hour
 // SWARMERY_PLANRUN_AGENT override, else fallbackAgent. Exported so the API can
 // tell the UI which agent an un-picked "Run plan" will actually use.
 func DefaultAgent() string {
-	if a := strings.TrimSpace(os.Getenv(agentEnv)); a != "" {
+	if a := strings.TrimSpace(settings.Getenv(agentEnv)); a != "" {
 		return a
 	}
 	return fallbackAgent
@@ -133,7 +148,7 @@ func DefaultAgent() string {
 
 // runTimeout resolves the configured plan-run window.
 func runTimeout() time.Duration {
-	raw := strings.TrimSpace(os.Getenv(timeoutEnv))
+	raw := strings.TrimSpace(settings.Getenv(timeoutEnv))
 	if raw == "" {
 		return planRunTimeout
 	}
@@ -145,6 +160,18 @@ func runTimeout() time.Duration {
 	return d
 }
 
+// denyArgsFor is the --disallowedTools pair for a plan run. bypassPermissions
+// honours deny rules. A worktree run gets the executor's set: no remote writes,
+// no PR/MR, no daemon API (claudeflags.AgentDenyArgs). An orchestrating run
+// gets the same minus the `swarmery api` client it exists to call
+// (claudeflags.OrchestratorDenyArgs).
+func denyArgsFor(spec RunSpec) []string {
+	if spec.Orchestrate {
+		return claudeflags.OrchestratorDenyArgs(0)
+	}
+	return claudeflags.AgentDenyArgs(0)
+}
+
 // ClaudeRunner spawns `claude -p <prompt> --session-id <uuid> [--agent <a>]
 // [--model <m>]` with cwd set to the worktree. The prompt is passed as an
 // argument (not stdin) so --session-id positioning is unambiguous (same as
@@ -152,6 +179,18 @@ func runTimeout() time.Duration {
 type ClaudeRunner struct {
 	// Timeout overrides the env/default window when > 0 (tests shrink it).
 	Timeout time.Duration
+
+	// AccountVerdict, when set, is called after a run finishes with the account
+	// the run used ("" = the default account, Resolution.Account's own
+	// convention) and how its exit reads as a readiness verdict — the same hook
+	// dispatch, verify and phaserun carry: a plan run already executes `claude`
+	// under the account's config dir, so its death on a login demand, a refused
+	// account or a usage limit is a free authoritative probe, and the verdict is
+	// what opens the account's circuit breaker. Optional: a nil hook leaves run
+	// behaviour byte-identical (the child's stdout stays discarded — the bounded
+	// tail is captured only to classify). Not called on a timeout or a failed
+	// start: neither is an exit, so neither says anything about the account.
+	AccountVerdict func(account string, r claudeprobe.Result)
 }
 
 // Start maps this engine's RunSpec onto runcore.Spec and its Result back onto
@@ -175,7 +214,16 @@ func (r ClaudeRunner) Start(ctx context.Context, spec RunSpec) (*Run, error) {
 	// with one, the estate's EstateKeys are added to what the lent file lacks.
 	settingsFile := runsettings.Compose("planrun", resolution, runsettings.Inputs{Fallback: spec.SettingsFile})
 
+	// A bounded stdout tail is kept ONLY when a verdict hook wants the exit
+	// classified (the CLI prints its account failures on stdout). With no hook
+	// stdout stays discarded at the OS level, as it always was.
+	tailBytes := 0
+	if r.AccountVerdict != nil {
+		tailBytes = runcore.StderrTailBytes
+	}
+
 	res, err := runcore.ClaudeRunner{Engine: "planrun"}.Start(ctx, runcore.Spec{
+		ExtraArgs:   denyArgsFor(spec),
 		Prompt:      spec.Prompt,
 		SessionUUID: spec.SessionUUID,
 		Cwd:         spec.Cwd,
@@ -194,11 +242,19 @@ func (r ClaudeRunner) Start(ctx context.Context, spec RunSpec) (*Run, error) {
 		// plan's acquired worktree. An empty path resolves nothing and an unbound,
 		// estate-less project adds nothing, so cmd.Env then stays a byte-identical
 		// copy of os.Environ().
-		Resolution: resolution,
-		Timeout:    timeout,
+		Resolution:      resolution,
+		Timeout:         timeout,
+		StdoutTailBytes: tailBytes,
+		// The admission grant: the session budget (env + watchdog) it fixed.
+		Grant: spec.Grant,
 		// Bin left nil: runcore resolves through claudebin by default (launchd's
 		// minimal PATH omits npm/homebrew, so a bare lookup would miss).
 	})
+	// A clean exit and a nonzero one both say something about the account; a
+	// timeout and a failed start are not exits, so they say nothing.
+	if r.AccountVerdict != nil && err == nil && !res.TimedOut {
+		r.AccountVerdict(resolution.Account, claudeprobe.ClassifyRun(res.ExitCode, res.StdoutTail, res.Stderr))
+	}
 	return &Run{
 		SessionUUID: res.SessionUUID,
 		ExitCode:    res.ExitCode,

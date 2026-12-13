@@ -15,15 +15,21 @@ import (
 
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/improve"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/ingest"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/plainsum"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/probe"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/projectscan"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/provision"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/retroanalysis"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/worktree"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/wtcleanup"
 )
 
 // Handler bundles the API dependencies.
 type Handler struct {
 	DB *sql.DB
+	// RO is the daemon's read-only pool (store.OpenReader), nil in tests and
+	// when it failed to open. Read it through rdb(), never directly.
+	RO *sql.DB
 	// Watching reports whether the live ingest pipeline is attached
 	// (serve without --no-ingest); surfaced by GET /api/health.
 	Watching bool
@@ -34,9 +40,21 @@ type Handler struct {
 	// read and its guarded status write — a test seam for the 409 conflict
 	// path (nil in production).
 	recPatchHook func()
+	// triageAcceptHook, when non-nil, runs between a triage accept's claim and
+	// its action — a test seam for an item that changes after the open check
+	// (nil in production).
+	triageAcceptHook func()
+	// closeNoChangeHook, when non-nil, runs between close-no-change's running
+	// check and its guarded status write — a test seam for a card the
+	// dispatcher picks up in that gap (nil in production).
+	closeNoChangeHook func()
 	// Improve is the agent-rewriter service behind the /api/retro/proposals
 	// endpoints (self-improvement phase 3).
 	Improve *improve.Service
+	// ProposalProbe runs a proposal's promptfoo suite on base vs variant
+	// (harness² phase 4) behind /api/improve/proposals/{id}/probe. Advisory;
+	// nil answers the POST with 503.
+	ProposalProbe *probe.Service
 	// RetroAnalysis owns the page-level "analyse the whole system" runs behind
 	// /api/retro/analysis. Attached in NewServer next to Improve; nil disables
 	// the endpoints with a 503 rather than a panic.
@@ -53,6 +71,18 @@ type Handler struct {
 	// probes single-flights the account readiness probe (accounts.go) — one
 	// `claude` per account at a time; concurrent re-checks share the result.
 	probes probeFlights
+	// autoMode holds the last auto mode classifier summary GET /api/health
+	// computed, so the sidebar's health poll does not scan events on every
+	// request (health.go).
+	autoMode autoModeCache
+	// healthSlow holds GET /api/health's database-backed fields, refreshed in
+	// the background so a health probe never queues for the store's one
+	// connection (health.go).
+	healthSlow healthSlowCache
+	// bindings caches GET /api/accounts' binding discovery for a few seconds,
+	// single-flighted, and is invalidated by this API's own binding writes
+	// (accounts.go bindingCache).
+	bindings bindingCache
 	// Wt re-attaches the worktree of a finished run so its session stays
 	// answerable after the janitor removed the directory (session_message.go).
 	// Its own instance rather than the dispatcher's: the Manager holds no run
@@ -66,6 +96,28 @@ type Handler struct {
 	// NewServer fills it from AttachInboxTTL; a bare &Handler{DB: db} (tests)
 	// leaves it off.
 	InboxTTL time.Duration
+	// PlanReview is told when a Criteria-tab tick closes the last open
+	// criterion of a phase doc, so the plan branch review starts on a hand tick
+	// too, not only on a run's `done` stamp (epics.go patchPlanDoc). NewServer
+	// sets it to the attached phase-run service; nil (tests, a daemon without
+	// phase runs) disables the trigger.
+	PlanReview PlanReviewHook
+	// Plain retells plan docs in plain words for the Plans page's "In plain
+	// words" tabs (plain.go). Nil disables the endpoints with a 503.
+	Plain *plainsum.Service
+	// wtCleanupForce / wtCleanupGit replace the janitor and git behind
+	// POST /api/worktree-cleanup/{id}/apply: test seams, nil in the daemon
+	// (worktree_cleanup.go builds the real ones per call).
+	wtCleanupForce wtcleanup.Forcer
+	wtCleanupGit   wtcleanup.Git
+}
+
+// PlanReviewHook starts the plan branch review of a phase's plan when the plan
+// is complete (production: *phaserun.Service, whose own check decides; an
+// unfinished plan is a no-op there). landpoll declares its own twin, so neither
+// package imports the other.
+type PlanReviewHook interface {
+	MaybePlanReview(phaseID int64, docPath string)
 }
 
 type projectDTO struct {
@@ -151,19 +203,24 @@ type sessionDTO struct {
 	// operator escalating sonnet -> opus is the same crying-wolf this phase
 	// removed from the hooks. Same rule as a phase run's runModelFellBack —
 	// both call modelid.IsFallback, deliberately one function.
-	ModelFellBack bool `json:"modelFellBack"`
-	GitBranch    *string `json:"gitBranch"`
-	CWD         *string `json:"cwd"`
-	Status      string  `json:"status"`
-	StartedAt   string  `json:"startedAt"`
-	EndedAt     *string `json:"endedAt"`
-	Title       *string `json:"title"`
-	Source      string  `json:"source"`
+	ModelFellBack bool    `json:"modelFellBack"`
+	GitBranch     *string `json:"gitBranch"`
+	CWD           *string `json:"cwd"`
+	Status        string  `json:"status"`
+	StartedAt     string  `json:"startedAt"`
+	EndedAt       *string `json:"endedAt"`
+	Title         *string `json:"title"`
+	Source        string  `json:"source"`
 	// Account is the Claude Code subscription this session ran under
 	// (migration 0047), derived at ingest from the config dir of its
 	// transcript root. "" — pre-0047 rows and every hook-minted session —
 	// means the stock account and is displayed as ingest.DefaultAccount.
 	Account string `json:"account"`
+	// LaunchAccount is what the run was LAUNCHED as (the SessionStart shim's
+	// CLAUDE_CONFIG_DIR; migration session_launch_account). "" = unknown. It
+	// differs from Account when a terminal under one account ran in a project
+	// whose transcript landed under another — store.AccountDrift.
+	LaunchAccount string `json:"launchAccount"`
 	// Parity contract: per-session aggregates over deduped turns.
 	// tokens = SUM(tokens_in + tokens_out), null while the session has no
 	// turns; costUsd = SUM(cost_usd), null while no turn is priced.
@@ -184,6 +241,10 @@ type sessionDTO struct {
 	// process liveness (migration 0009): proc_state and pid, null when untracked.
 	ProcState *string `json:"procState"`
 	ProcPID   *int64  `json:"procPid"`
+	// ProcTree is the process-tree watchdog's latest sample of a running
+	// session's tree (procs, test workers, RSS) with its budgets; omitted when
+	// the session is not running or has no sample. See session_proctree.go.
+	ProcTree *procTreeDTO `json:"procTree,omitempty"`
 	// Manual verdict (migration 0014): success | fail | abandoned; null = not judged.
 	Outcome *string `json:"outcome"`
 	// why: a one-line intent summary derived from the first user turn's prose
@@ -213,6 +274,26 @@ type sessionDTO struct {
 	// rather than an omitted key — that null is what the widget uses to offer
 	// "open in dashboard" instead of "focus the terminal".
 	Terminal *sessionTerminalDTO `json:"terminal"`
+	// Link is the swarmery link mod's live view of the session (migration
+	// 0107): status, context %, rate limits and per-process cost, plus a
+	// server-computed live flag. Always present as an explicit "link": null when
+	// no mod ever reported on the session. See internal/api/session_link.go.
+	Link *sessionLinkDTO `json:"link"`
+
+	// ModelSwitched: the session's OWN turns ran on more than one model —
+	// subagent and synthetic turns excluded, `[1m]` folded — and Models lists
+	// them in first-use order (never null). Broader than ModelChanged, which
+	// compares only the two ends: a session that went opus → sonnet → opus
+	// switched without changing. See session_model.go.
+	ModelSwitched bool     `json:"modelSwitched"`
+	Models        []string `json:"models"`
+
+	// CacheCold is the «cache cold» prediction (migration 0127): the session's
+	// prompt cache expired while it sat idle and its next message re-writes the
+	// whole context. Always present as an explicit "cacheCold": null when the
+	// session is warm, ended, or under the handoff threshold. See
+	// internal/cachecold and session_cache_cold.go.
+	CacheCold *sessionCacheColdDTO `json:"cacheCold"`
 }
 
 // handoffDTO is the latest handoffs row projected onto a session, without the
@@ -238,6 +319,9 @@ type turnDTO struct {
 	TokensCacheWrite *int64   `json:"tokensCacheWrite"`
 	CostUSD          *float64 `json:"costUsd"`
 	Text             *string  `json:"text"`
+	// ColdRestart marks a turn that paid for a cold prompt cache after a pause
+	// (migration 0127, internal/cachecold.IsColdRestart).
+	ColdRestart bool `json:"coldRestart"`
 	// StopReason is why the turn ended (migration 0078): end_turn, tool_use,
 	// max_tokens, stop_sequence, refusal. Null on user turns and on every turn
 	// ingested before that migration — which makes it double as the marker the
@@ -279,6 +363,22 @@ type sessionDetailDTO struct {
 	// success cleared — the "auto-recovered" count in the detail header.
 	// Always present (0 when nothing errored or nothing recovered).
 	Recovered int64 `json:"recovered"`
+	// ColdRestarts counts the session's turns marked cold_restart (migration
+	// 0127) — main thread and subagents alike, though only the main thread is
+	// ever marked. Always present.
+	ColdRestarts int64 `json:"coldRestarts"`
+	// Runtime is the toolchain the daemon pinned when it spawned this session
+	// (session_runtime, migration 0138). Omitted for a session the daemon did not
+	// spawn — one started from a terminal, or one that predates the table.
+	Runtime *sessionRuntimeDTO `json:"runtime,omitempty"`
+}
+
+// sessionRuntimeDTO: nodePath is "" when no node was found at boot; pathSource
+// is "override" (SWARMERY_NODE_DIR) or "spawnpath" (the daemon's PATH).
+type sessionRuntimeDTO struct {
+	NodePath    string `json:"nodePath"`
+	NodeVersion string `json:"nodeVersion"`
+	PathSource  string `json:"pathSource"`
 }
 
 // projectSelect projects the registry row plus per-project session/token/cost
@@ -348,7 +448,7 @@ func (h *Handler) listProjects(w http.ResponseWriter, r *http.Request) {
 	query := strings.Replace(projectSelect, "{{WHERE}}", where, 1) +
 		" ORDER BY p.pinned DESC, p.last_activity DESC"
 
-	rows, err := h.DB.Query(query)
+	rows, err := h.rdb().Query(query)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -381,7 +481,7 @@ func (h *Handler) getProject(w http.ResponseWriter, r *http.Request) {
 	// The row: reuse projectSelect with an id predicate. archived rows are
 	// reachable by direct id (the list hides them, detail still resolves them).
 	query := strings.Replace(projectSelect, "{{WHERE}}", "WHERE p.id = ?", 1)
-	rows, err := h.DB.Query(query, id)
+	rows, err := h.rdb().Query(query, id)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -433,7 +533,7 @@ const recentProjectSessionsLimit = 10
 // recentSessions returns the project's most recent non-hidden sessions with
 // their per-session token/cost totals (one grouped pass, no N+1).
 func (h *Handler) recentSessions(projectID int64) ([]projectRecentSessionDTO, error) {
-	rows, err := h.DB.Query(`
+	rows, err := h.rdb().Query(`
 		SELECT s.id, s.session_uuid, COALESCE(s.custom_title, s.title), s.status, s.started_at, s.model,
 		       SUM(CASE WHEN t.id IS NOT NULL
 		                THEN COALESCE(t.tokens_in, 0) + COALESCE(t.tokens_out, 0) END) AS tokens,
@@ -499,7 +599,7 @@ var sessionSelect = `SELECT ` + sessionCols + sessionFrom
 const sessionCols = `
 	       s.id, s.project_id, p.slug, p.name, s.session_uuid, s.model, s.git_branch, s.cwd,
 	       s.status, s.started_at, s.ended_at, COALESCE(s.custom_title, s.title), s.source,
-	       s.account,
+	       s.account, s.launch_account,
 	       -- Session totals are the TRUE cost: every turn including subagents
 	       -- (phase 2). The Chat tab still shows the orchestrator turns only, but
 	       -- the card's cost/tokens reflect the whole session — consistent with
@@ -523,7 +623,7 @@ const sessionCols = `
 	         WHERE t.session_id = s.id AND t.role = 'user'
 	           AND t.text IS NOT NULL AND TRIM(t.text) != ''
 	         ORDER BY t.seq LIMIT 1),
-	       ho.path, ho.created_at, ho.context_tokens` + sessionPlanGroupCols + sessionTerminalCols + sessionModelCols
+	       ho.path, ho.created_at, ho.context_tokens` + sessionPlanGroupCols + sessionTerminalCols + sessionModelCols + sessionLinkCols + sessionCacheColdCols
 
 // sessionFrom is the FROM/JOIN tail shared by sessionSelect and the page CTE
 // built in listSessions, so both resolve rows — and the ?planTask predicate's
@@ -688,7 +788,7 @@ func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request) {
 		SELECT ` + sessionCols + sessionFrom + ` WHERE s.id IN (SELECT sid FROM page)` + orderBy
 	args = append(args, limit+1)
 
-	rows, err := h.DB.Query(query, args...)
+	rows, err := h.rdb().Query(query, args...)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -728,14 +828,14 @@ func (h *Handler) getSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var d sessionDetailDTO
-	err := scanSession(h.DB.QueryRow(sessionSelect+` WHERE `+where, idArg).Scan, &d.sessionDTO)
+	err := scanSession(h.rdb().QueryRow(sessionSelect+` WHERE `+where, idArg).Scan, &d.sessionDTO)
 	if errors.Is(err, sql.ErrNoRows) {
 		// A uuid the daemon minted for a run whose transcript is not ingested yet
 		// is a session that has not started writing — 202 with the run's context
 		// (session_pending.go), not a 404 indistinguishable from a pruned session.
 		// Only uuids: an integer id can only come from an ingested row.
 		if where != `s.id = ?` {
-			if p, ok, perr := pendingSession(h.DB, idArg); perr != nil {
+			if p, ok, perr := pendingSession(h.rdb(), idArg); perr != nil {
 				writeErr(w, perr)
 				return
 			} else if ok {
@@ -757,10 +857,10 @@ func (h *Handler) getSession(w http.ResponseWriter, r *http.Request) {
 	// (agent_name set, no prose — phase 2) exist for aggregate analytics and
 	// the session's total cost, but would render as empty rows here. Subagent
 	// activity is surfaced via the subagent_start/stop events in the timeline.
-	rows, err := h.DB.Query(`
+	rows, err := h.rdb().Query(`
 		SELECT id, seq, role, message_id, model, started_at, ended_at,
 		       tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, cost_usd, text,
-		       stop_reason
+		       stop_reason, cold_restart
 		FROM turns WHERE session_id = ? AND agent_name IS NULL ORDER BY seq`, d.ID)
 	if err != nil {
 		writeErr(w, err)
@@ -770,7 +870,7 @@ func (h *Handler) getSession(w http.ResponseWriter, r *http.Request) {
 		var t turnDTO
 		if err := rows.Scan(&t.ID, &t.Seq, &t.Role, &t.MessageID, &t.Model, &t.StartedAt, &t.EndedAt,
 			&t.TokensIn, &t.TokensOut, &t.TokensCacheRead, &t.TokensCacheWrite, &t.CostUSD, &t.Text,
-			&t.StopReason); err != nil {
+			&t.StopReason, &t.ColdRestart); err != nil {
 			rows.Close()
 			writeErr(w, err)
 			return
@@ -784,7 +884,7 @@ func (h *Handler) getSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	d.Events = []eventDTO{}
-	rows, err = h.DB.Query(`
+	rows, err = h.rdb().Query(`
 		SELECT id, turn_id, ts, type, tool_name, parent_event_id, status, duration_ms, payload
 		FROM events WHERE session_id = ? ORDER BY ts, id`, d.ID)
 	if err != nil {
@@ -812,7 +912,7 @@ func (h *Handler) getSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	d.FileChanges = []fileChangeDTO{}
-	rows, err = h.DB.Query(`
+	rows, err = h.rdb().Query(`
 		SELECT id, event_id, file_path, change_type, additions, deletions, diff, out_of_scope
 		FROM file_changes WHERE session_id = ? ORDER BY id`, d.ID)
 	if err != nil {
@@ -840,7 +940,7 @@ func (h *Handler) getSession(w http.ResponseWriter, r *http.Request) {
 	// recovered: tool errors this session later cleared with a same-tool
 	// success (the "auto-recovered" header stat). A best-effort heuristic —
 	// each errored tool that has any later ok call on the same tool counts once.
-	if err := h.DB.QueryRow(`
+	if err := h.rdb().QueryRow(`
 		SELECT COUNT(*) FROM events e
 		WHERE e.session_id = ? AND e.status = 'error' AND e.tool_name IS NOT NULL
 		  AND EXISTS (
@@ -852,6 +952,27 @@ func (h *Handler) getSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// coldRestarts rides the partial index idx_turns_cold_restart.
+	if err := h.rdb().QueryRow(
+		`SELECT COUNT(*) FROM turns WHERE session_id = ? AND cold_restart = 1`, d.ID).Scan(&d.ColdRestarts); err != nil {
+		writeErr(w, err)
+		return
+	}
+
+	// runtime: LEFT JOIN so a session without a session_runtime row reads NULLs
+	// (no row at all is impossible here — the session row was just read).
+	var nodePath, nodeVersion, pathSource sql.NullString
+	if err := h.rdb().QueryRow(`
+		SELECT r.node_path, r.node_version, r.path_source
+		FROM sessions s LEFT JOIN session_runtime r ON r.session_uuid = s.session_uuid
+		WHERE s.id = ?`, d.ID).Scan(&nodePath, &nodeVersion, &pathSource); err != nil {
+		writeErr(w, err)
+		return
+	}
+	if pathSource.Valid {
+		d.Runtime = &sessionRuntimeDTO{NodePath: nodePath.String, NodeVersion: nodeVersion.String, PathSource: pathSource.String}
+	}
+
 	writeJSON(w, d, nil)
 }
 
@@ -859,15 +980,17 @@ func scanSession(scan func(...any) error, s *sessionDTO) error {
 	var whyRaw sql.NullString
 	var hoPath, hoCreatedAt sql.NullString
 	var hoContextTokens sql.NullInt64
-	// Plan-group and terminal-identity tails (sessionPlanGroupCols,
-	// sessionTerminalCols), each scanned as one unit so the column order lives
+	// Plan-group, terminal-identity, model and link tails (sessionPlanGroupCols,
+	// sessionTerminalCols, sessionModelCols, sessionLinkCols, sessionCacheColdCols), each scanned as one unit so the column order lives
 	// next to the projection that produced it.
 	var group sessionPlanGroupScan
 	var term sessionTerminalScan
 	var models sessionModelScan
+	var link sessionLinkScan
+	var cold sessionCacheColdScan
 	dest := append([]any{&s.ID, &s.ProjectID, &s.ProjectSlug, &s.ProjectName, &s.SessionUUID, &s.Model,
 		&s.GitBranch, &s.CWD, &s.Status, &s.StartedAt, &s.EndedAt, &s.Title, &s.Source,
-		&s.Account,
+		&s.Account, &s.LaunchAccount,
 		&s.Tokens, &s.CostUSD, &s.ContextTokens,
 		&s.TaskID, &s.TaskExternalID, &s.TaskLinkSource, &s.TaskConfidence,
 		&s.ProcState, &s.ProcPID, &s.Outcome,
@@ -875,11 +998,16 @@ func scanSession(scan func(...any) error, s *sessionDTO) error {
 		&hoPath, &hoCreatedAt, &hoContextTokens}, group.dest()...)
 	dest = append(dest, term.dest()...)
 	dest = append(dest, models.dest()...)
+	dest = append(dest, link.dest()...)
+	dest = append(dest, cold.dest()...)
 	if err := scan(dest...); err != nil {
 		return err
 	}
 	s.PlanGroup = group.dto()
 	s.Terminal = term.dto()
+	s.Link = link.dto(time.Now(), s.SessionUUID)
+	s.CacheCold = cold.dto()
+	s.ProcTree = sessionProcTree(s.SessionUUID, s.Status)
 	models.apply(s)
 	if whyRaw.Valid {
 		if w := summarizeWhy(whyRaw.String); w != "" {

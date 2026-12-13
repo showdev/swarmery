@@ -92,7 +92,7 @@ func (h *Handler) windowAggregates(start, end, projFilter string, projArgs []any
 	// Sessions started inside the window. Archived projects are excluded from
 	// every aggregate here (p.archived = 0) so archiving a project drops it out
 	// of stats/today, the overview totals, and the 14-day series at once.
-	err := h.DB.QueryRow(`
+	err := h.rdb().QueryRow(`
 		SELECT COUNT(*) FROM sessions s JOIN projects p ON p.id = s.project_id
 		WHERE s.started_at >= ? AND s.started_at < ? AND p.archived = 0`+projFilter, args...).Scan(&a.Sessions)
 	if err != nil {
@@ -101,7 +101,7 @@ func (h *Handler) windowAggregates(start, end, projFilter string, projArgs []any
 
 	// Token and cost aggregates over the window's turns.
 	var costSum sql.NullFloat64
-	err = h.DB.QueryRow(`
+	err = h.rdb().QueryRow(`
 		SELECT COALESCE(SUM(t.tokens_in), 0),
 		       COALESCE(SUM(t.tokens_out), 0),
 		       SUM(t.cost_usd),
@@ -117,20 +117,10 @@ func (h *Handler) windowAggregates(start, end, projFilter string, projArgs []any
 	if err != nil {
 		return a, err
 	}
-	// SUM rule: NULL only if ALL usage-bearing turns are unpriced; otherwise
-	// sum the priced ones (a partial sum beats lying with zero).
-	if a.UsageTurns > 0 && a.PricedTurns == 0 {
-		a.CostUSD = nil
-	} else {
-		v := 0.0
-		if costSum.Valid {
-			v = costSum.Float64
-		}
-		a.CostUSD = &v
-	}
+	a.CostUSD = windowCost(costSum, a.PricedTurns, a.UsageTurns)
 
 	// Errors: api_error events and failed tool calls both carry status='error'.
-	err = h.DB.QueryRow(`
+	err = h.rdb().QueryRow(`
 		SELECT COUNT(*) FROM events e
 		JOIN sessions s ON s.id = e.session_id
 		JOIN projects p ON p.id = s.project_id
@@ -141,7 +131,7 @@ func (h *Handler) windowAggregates(start, end, projFilter string, projArgs []any
 
 	// Test runs: sum passed/failed/skipped from test_run event payloads (emitted
 	// at ingest for recognised test-runner Bash calls). TestRuns==0 → no signal.
-	err = h.DB.QueryRow(`
+	err = h.rdb().QueryRow(`
 		SELECT COUNT(*),
 		       COALESCE(SUM(json_extract(e.payload, '$.passed')), 0),
 		       COALESCE(SUM(json_extract(e.payload, '$.failed')), 0),
@@ -154,11 +144,26 @@ func (h *Handler) windowAggregates(start, end, projFilter string, projArgs []any
 	return a, err
 }
 
+// windowCost applies the cost SUM rule to one window's turn aggregates: NULL
+// only if ALL usage-bearing turns are unpriced; otherwise the sum of the priced
+// ones (a partial sum beats lying with zero). Shared by windowAggregates and
+// the overview's grouped series so both apply the same rule.
+func windowCost(costSum sql.NullFloat64, pricedTurns, usageTurns int64) *float64 {
+	if usageTurns > 0 && pricedTurns == 0 {
+		return nil
+	}
+	v := 0.0
+	if costSum.Valid {
+		v = costSum.Float64
+	}
+	return &v
+}
+
 // activeSessions counts currently-active sessions (not day-scoped: a session
 // started yesterday that is still running counts here).
 func (h *Handler) activeSessions(projFilter string, projArgs []any) (int64, error) {
 	var n int64
-	err := h.DB.QueryRow(`
+	err := h.rdb().QueryRow(`
 		SELECT COUNT(*) FROM sessions s JOIN projects p ON p.id = s.project_id
 		WHERE s.status = 'active' AND p.archived = 0`+projFilter, projArgs...).Scan(&n)
 	return n, err

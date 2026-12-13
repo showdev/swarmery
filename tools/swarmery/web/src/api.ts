@@ -21,10 +21,19 @@ import type {
   DetachResponse,
   DiscardTaskResponse,
   DispatchStatus,
+  DockTermSession,
   LandTaskResponse,
+  PhaseLandErrorCode,
+  PhaseLandRequest,
+  PhaseLandResponse,
+  OrphanLandResponse,
+  PhaseReview,
+  VcsInfo,
+  VcsProviderAnswer,
   TaskDiff,
   AutonomyResp,
   DocDetail,
+  DocLang,
   DocMeta,
   DurationsResp,
   Epic,
@@ -34,11 +43,14 @@ import type {
   FileSessionsResponse,
   FunnelResp,
   HealthResponse,
+  ReviewHandovers,
   MatrixResp,
   DuplicatePlaybookResponse,
   MemoryConsolidateResp,
   MemoryFileContent,
+  MemoryLintReport,
   MemoryListResp,
+  NeedsYouResponse,
   OnboardConfig,
   PlaybookRollup,
   ProductivityResp,
@@ -57,12 +69,16 @@ import type {
   PermissionRequestStatus,
   PlanDoc,
   PlanRevision,
+  TerminalSession,
   PlanRunMode,
+  PlanningCost,
+  PlanningQuestion,
   PlanningStart,
   PlanningStatus,
   RevisionConflict,
   RevisionFile,
   ProjectDetail,
+  FirstRequest,
   RunConflictCode,
   ProjectMeta,
   ProjectMetaPatch,
@@ -75,6 +91,9 @@ import type {
   ProjectPluginToggleResponse,
   ProjectsHealthResponse,
   ProjectsResponse,
+  ProbeJob,
+  ProbeSource,
+  ProposalProbesResp,
   ProposalsResp,
   ProvisionResponse,
   Recommendation,
@@ -98,6 +117,7 @@ import type {
   ContextHogsReport,
   PendingSession,
   SessionDetailResponse,
+  SessionHandoffRequest,
   SessionHandoffResponse,
   SessionOutcome,
   SessionsResponse,
@@ -109,14 +129,23 @@ import type {
   TimeseriesResp,
   ToolsResp,
   ToolsResponse,
+  LinkBulkPromptResult,
+  LinkCommandQueued,
+  LinkMessageQueued,
+  SwarmClaims,
+  SwarmMessage,
+  WorktreeCleanupApplyResult,
 } from './api/types';
+import { t } from '@lingui/core/macro';
+import { currentLocale } from './i18n/locale';
+import { apiFetch } from './lib/dashboardSession';
 import { mockApi } from './mock/data';
 
 /** Offline mock mode — fixture data + fake WS (VITE_MOCK=1). */
 export const MOCK: boolean = import.meta.env.VITE_MOCK === '1';
 
 async function get<T>(path: string): Promise<T> {
-  const res = await fetch(path);
+  const res = await apiFetch(path);
   if (!res.ok) {
     throw new Error(`GET ${path}: ${res.status}`);
   }
@@ -147,6 +176,11 @@ export function fetchProject(id: number | string): Promise<ProjectDetail> {
   return get(`/api/projects/${encodeURIComponent(id)}`);
 }
 
+/** GET /api/projects/{id}/first-request — measured first-request size + its estimated split. */
+export function fetchProjectFirstRequest(id: number | string): Promise<FirstRequest> {
+  return get(`/api/projects/${encodeURIComponent(id)}/first-request`);
+}
+
 /** GET /api/projects/{id}/overview — Canvas v2 editorial aggregate (rightNow / thisWeek / attention). */
 export function fetchProjectOverview(id: number | string): Promise<ProjectOverviewResp> {
   return get(`/api/projects/${encodeURIComponent(id)}/overview`);
@@ -155,20 +189,20 @@ export function fetchProjectOverview(id: number | string): Promise<ProjectOvervi
 /** DELETE /api/projects/{id} — soft-archive (remove from the default list). */
 export async function archiveProject(id: number): Promise<void> {
   if (MOCK) return; // no-op in mock mode
-  const res = await fetch(`/api/projects/${String(id)}`, { method: 'DELETE' });
+  const res = await apiFetch(`/api/projects/${String(id)}`, { method: 'DELETE' });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `archive failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`archive failed: ${{ status: res.status }}`);
   }
 }
 
 /** POST /api/projects/{id}/restore — un-archive. */
 export async function restoreProject(id: number): Promise<void> {
   if (MOCK) return; // no-op in mock mode
-  const res = await fetch(`/api/projects/${String(id)}/restore`, { method: 'POST' });
+  const res = await apiFetch(`/api/projects/${String(id)}/restore`, { method: 'POST' });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `restore failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`restore failed: ${{ status: res.status }}`);
   }
 }
 
@@ -177,10 +211,10 @@ export async function restoreProject(id: number): Promise<void> {
  * in-flight job when one is already running). */
 export async function rebuildArchitectureMap(id: number): Promise<void> {
   if (MOCK) return; // no-op in mock mode
-  const res = await fetch(`/api/projects/${String(id)}/architecture/rebuild`, { method: 'POST' });
+  const res = await apiFetch(`/api/projects/${String(id)}/architecture/rebuild`, { method: 'POST' });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `rebuild failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`rebuild failed: ${{ status: res.status }}`);
   }
 }
 
@@ -193,14 +227,14 @@ export function fetchProjectsHealth(): Promise<ProjectsHealthResponse> {
 /** PATCH /api/projects/{id} — update pinned / tags (dashboard-only meta). */
 export async function patchProject(id: number, patch: ProjectMetaPatch): Promise<ProjectMeta> {
   if (MOCK) return { pinned: patch.pinned ?? false, tags: patch.tags ?? [] };
-  const res = await fetch(`/api/projects/${String(id)}`, {
+  const res = await apiFetch(`/api/projects/${String(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `update failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`update failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as ProjectMeta;
 }
@@ -230,12 +264,12 @@ export async function detachProject(
   if (dryRun) params.set('dryRun', '1');
   if (full) params.set('full', '1');
   const qs = params.size > 0 ? `?${params.toString()}` : '';
-  const res = await fetch(`/api/projects/${String(id)}/detach${qs}`, {
+  const res = await apiFetch(`/api/projects/${String(id)}/detach${qs}`, {
     method: 'POST',
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `detach failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`detach failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as DetachResponse;
 }
@@ -252,17 +286,18 @@ export async function attachProject(id: number, dryRun: boolean): Promise<Attach
     return {
       attached: true,
       dryRun,
+      // i18n-ignore — mock-only fixture steps
       steps: ['+ enabledPlugins.core@swarmery', '+ .claude/project.json restored from project.json.bak'],
       ...(dryRun ? {} : { backup: '.claude/settings.json.bak' }),
     };
   }
   const qs = dryRun ? '?dryRun=1' : '';
-  const res = await fetch(`/api/projects/${String(id)}/attach${qs}`, {
+  const res = await apiFetch(`/api/projects/${String(id)}/attach${qs}`, {
     method: 'POST',
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `attach failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`attach failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as AttachResponse;
 }
@@ -285,14 +320,14 @@ export async function toggleProjectPlugin(
   enabled: boolean,
 ): Promise<ProjectPluginToggleResponse> {
   if (MOCK) return { name, enabled, changed: true, backup: '.claude/settings.json.bak' };
-  const res = await fetch(`/api/projects/${String(id)}/plugins/${encodeURIComponent(name)}`, {
+  const res = await apiFetch(`/api/projects/${String(id)}/plugins/${encodeURIComponent(name)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ enabled }),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `toggle failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`toggle failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as ProjectPluginToggleResponse;
 }
@@ -322,13 +357,13 @@ export async function repairProjectPlugin(
       status: 'ok',
       restart: true,
     };
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/projects/${String(id)}/plugins/${encodeURIComponent(pluginId)}/repair`,
     { method: 'POST' },
   );
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string; output?: string };
-    throw new Error(data.error ?? data.output ?? `repair failed: ${String(res.status)}`);
+    throw new Error(data.error ?? data.output ?? t`repair failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as PluginRepairResponse;
 }
@@ -369,7 +404,7 @@ export async function putProjectConfig(
   value: unknown,
 ): Promise<ProjectConfigWriteResponse> {
   if (MOCK) return { key, written: true, backup: '.claude/project.json.bak', changed: true };
-  const res = await fetch(`/api/projects/${String(id)}/config/${encodeURIComponent(key)}`, {
+  const res = await apiFetch(`/api/projects/${String(id)}/config/${encodeURIComponent(key)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ value }),
@@ -378,11 +413,11 @@ export async function putProjectConfig(
     const data = (await res.json().catch(() => ({}))) as Partial<ProjectConfigInvalid>;
     if (res.status === 422 && data.problems !== undefined) {
       throw new ConfigValidationError({
-        error: data.error ?? 'invalid config',
+        error: data.error ?? t`invalid config`,
         problems: data.problems,
       });
     }
-    throw new Error(data.error ?? `config write failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`config write failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as ProjectConfigWriteResponse;
 }
@@ -409,8 +444,9 @@ export async function probeProjectConfig(
   value: unknown,
   signal?: AbortSignal,
 ): Promise<ProjectConfigProbeResponse> {
+  // i18n-ignore — mock-only path
   if (MOCK) return { suggestions: {}, reason: 'probe is unavailable in mock mode' };
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/projects/${String(id)}/config/${encodeURIComponent(key)}/probe`,
     {
       method: 'POST',
@@ -425,11 +461,11 @@ export async function probeProjectConfig(
     const data = (await res.json().catch(() => ({}))) as Partial<ProjectConfigInvalid>;
     if (res.status === 400 && data.problems !== undefined) {
       throw new ConfigValidationError({
-        error: data.error ?? 'the probe needs more fields filled in first',
+        error: data.error ?? t`the probe needs more fields filled in first`,
         problems: data.problems,
       });
     }
-    throw new Error(data.error ?? `probe failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`probe failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as ProjectConfigProbeResponse;
 }
@@ -454,14 +490,14 @@ export async function onboardProject(
 ): Promise<OnboardResponse> {
   const body: OnboardRequest = { slug, path, packs };
   if (workspaceRoot !== undefined && workspaceRoot !== '') body.workspaceRoot = workspaceRoot;
-  const res = await fetch('/api/projects/onboard', {
+  const res = await apiFetch('/api/projects/onboard', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `onboard failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`onboard failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as OnboardResponse;
 }
@@ -503,6 +539,19 @@ export function fetchSessionHandoff(id: number | string): Promise<SessionHandoff
   return get(`/api/sessions/${encodeURIComponent(id)}/handoff`);
 }
 
+/**
+ * POST /api/sessions/{id}/handoff — «continue from handoff» on a cache-cold
+ * session. Resolves `ready` with the existing brief, or `generating` when the
+ * daemon started one (a session_updated frame announces it). Rejects with the
+ * server's sentence on 409 (not a handoff candidate) and 503 (generation off).
+ */
+export async function requestSessionHandoff(id: number): Promise<SessionHandoffRequest> {
+  if (MOCK) return mockApi.requestSessionHandoff(id);
+  const res = await apiFetch(`/api/sessions/${String(id)}/handoff`, { method: 'POST' });
+  if (!res.ok) throw new Error(await errText(res));
+  return (await res.json()) as SessionHandoffRequest;
+}
+
 export function fetchSessionContextHogs(id: number | string): Promise<ContextHogsReport> {
   if (MOCK) return mockApi.sessionContextHogs(id);
   return get(`/api/sessions/${encodeURIComponent(id)}/context-hogs`);
@@ -524,6 +573,20 @@ export function fetchStatsOverview(day: string, project?: string): Promise<Stats
 export function fetchHealth(): Promise<HealthResponse> {
   if (MOCK) return mockApi.health();
   return get('/api/health');
+}
+
+/**
+ * GET /api/reviews/handovers[?project=<slug>] — review hand-overs counted by
+ * cause (spec | executor | incomplete | test-writer): overall, per project and
+ * per plan. Every cause is present in every count, zero included.
+ */
+export function fetchReviewHandovers(project?: string): Promise<ReviewHandovers> {
+  if (MOCK) {
+    const zero = { spec: 0, executor: 0, incomplete: 0, 'test-writer': 0 };
+    return Promise.resolve({ handoversByCause: zero, byProject: [], byPlan: [] });
+  }
+  const q = project !== undefined && project !== '' ? `?project=${encodeURIComponent(project)}` : '';
+  return get(`/api/reviews/handovers${q}`);
 }
 
 // --- analytics ----------------------------------------------------------------
@@ -639,11 +702,11 @@ export function fetchUsage(fresh = false): Promise<UsageResp> {
  * the PKCE verifier and CSRF state stay in the daemon.
  */
 export async function startUsageLogin(account: string): Promise<UsageLoginStart> {
-  if (MOCK) throw new Error('connecting an account is not available in mock mode');
-  const res = await fetch(`/api/usage/accounts/${encodeURIComponent(account)}/login/start`, {
+  if (MOCK) throw new Error('connecting an account is not available in mock mode'); // i18n-ignore — mock-only path
+  const res = await apiFetch(`/api/usage/accounts/${encodeURIComponent(account)}/login/start`, {
     method: 'POST',
   });
-  if (!res.ok) throw new Error(await errBody(res, 'could not start the connection'));
+  if (!res.ok) throw new Error(await errBody(res, t`could not start the connection`));
   return (await res.json()) as UsageLoginStart;
 }
 
@@ -655,13 +718,13 @@ export async function startUsageLogin(account: string): Promise<UsageLoginStart>
  * ever crosses back).
  */
 export async function completeUsageLogin(account: string, code: string): Promise<UsageLoginComplete> {
-  if (MOCK) throw new Error('connecting an account is not available in mock mode');
-  const res = await fetch(`/api/usage/accounts/${encodeURIComponent(account)}/login/complete`, {
+  if (MOCK) throw new Error('connecting an account is not available in mock mode'); // i18n-ignore — mock-only path
+  const res = await apiFetch(`/api/usage/accounts/${encodeURIComponent(account)}/login/complete`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ code }),
   });
-  if (!res.ok) throw new Error(await errBody(res, 'could not complete the connection'));
+  if (!res.ok) throw new Error(await errBody(res, t`could not complete the connection`));
   return (await res.json()) as UsageLoginComplete;
 }
 
@@ -671,12 +734,12 @@ export async function completeUsageLogin(account: string, code: string): Promise
  * interactive terminal login, keeping the stored verdict's provenance legible.
  */
 export async function probeAccount(key: string, source?: 'pty-login'): Promise<AccountProbeResponse> {
-  if (MOCK) throw new Error('probing an account is not available in mock mode');
+  if (MOCK) throw new Error('probing an account is not available in mock mode'); // i18n-ignore — mock-only path
   const qs = source !== undefined ? `?source=${source}` : '';
-  const res = await fetch(`/api/accounts/${encodeURIComponent(key)}/probe${qs}`, {
+  const res = await apiFetch(`/api/accounts/${encodeURIComponent(key)}/probe${qs}`, {
     method: 'POST',
   });
-  if (!res.ok) throw new Error(await errBody(res, 'could not re-check the account'));
+  if (!res.ok) throw new Error(await errBody(res, t`could not re-check the account`));
   return (await res.json()) as AccountProbeResponse;
 }
 
@@ -689,11 +752,11 @@ export async function probeAccount(key: string, source?: 'pty-login'): Promise<A
  * already disconnected answers 200 too.
  */
 export async function disconnectUsageAccount(account: string): Promise<void> {
-  if (MOCK) throw new Error('disconnecting an account is not available in mock mode');
-  const res = await fetch(`/api/usage/accounts/${encodeURIComponent(account)}/login`, {
+  if (MOCK) throw new Error('disconnecting an account is not available in mock mode'); // i18n-ignore — mock-only path
+  const res = await apiFetch(`/api/usage/accounts/${encodeURIComponent(account)}/login`, {
     method: 'DELETE',
   });
-  if (!res.ok) throw new Error(await errBody(res, 'could not disconnect the account'));
+  if (!res.ok) throw new Error(await errBody(res, t`could not disconnect the account`));
 }
 
 // --- retro loop (per-agent scorecards + friction board) -----------------------
@@ -708,6 +771,22 @@ export function fetchRetroAgents(range: AnalyticsRange = {}): Promise<RetroAgent
 export function fetchRetroFriction(range: AnalyticsRange = {}): Promise<RetroFrictionResp> {
   if (MOCK) return mockApi.retroFriction();
   return get(`/api/retro/friction?${rangeQuery(range, {})}`);
+}
+
+/**
+ * DELETE /api/retro/friction/mute?key= — the operator's "this is not noise".
+ * A 404 (the mute already expired or was lifted elsewhere) resolves: the group
+ * is not muted, which is what was asked for, and the caller refetches.
+ */
+export async function unmuteFrictionGroup(key: string): Promise<void> {
+  if (MOCK) return;
+  const res = await apiFetch(`/api/retro/friction/mute?key=${encodeURIComponent(key)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok && res.status !== 404) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error ?? t`unmute failed: ${{ status: res.status }}`);
+  }
 }
 
 /** Lessons-learned feed parsed from 09-retrospective.md docs (retro phase 2). */
@@ -750,7 +829,7 @@ export function fetchRetroReport(range: AnalyticsRange = {}): Promise<RetroRepor
  */
 async function errText(res: Response): Promise<string> {
   const data = (await res.json().catch(() => ({}))) as { error?: string };
-  return data.error ?? `request failed: ${String(res.status)}`;
+  return data.error ?? t`request failed: ${{ status: res.status }}`;
 }
 
 /**
@@ -758,7 +837,7 @@ async function errText(res: Response): Promise<string> {
  * 202 with a `running` row; 409 when one is already in flight.
  */
 export async function startRetroAnalysis(range: AnalyticsRange = {}): Promise<RetroAnalysis> {
-  const res = await fetch(`/api/retro/analysis?${rangeQuery(range, {})}`, {
+  const res = await apiFetch(`/api/retro/analysis?${rangeQuery(range, {})}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: '{}',
@@ -779,7 +858,7 @@ export async function decideRetroAnalysis(
   id: number,
   status: 'accepted' | 'dismissed',
 ): Promise<RetroAnalysis> {
-  const res = await fetch(`/api/retro/analysis/${String(id)}`, {
+  const res = await apiFetch(`/api/retro/analysis/${String(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ status }),
@@ -797,7 +876,7 @@ export async function planFromRetroAnalysis(
   id: number,
   projectId: number,
 ): Promise<RetroPlanStarted> {
-  const res = await fetch(`/api/retro/analysis/${String(id)}/plan`, {
+  const res = await apiFetch(`/api/retro/analysis/${String(id)}/plan`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ projectId }),
@@ -805,7 +884,7 @@ export async function planFromRetroAnalysis(
   if (res.status === 409) {
     const body = (await res.json().catch(() => ({}))) as Partial<RetroPlanConflict>;
     throw new RetroPlanConflictError(
-      body.error ?? 'a planning run is already active for this project',
+      body.error ?? t`a planning run is already active for this project`,
       body.sessionUuid ?? '',
       body.projectSlug ?? '',
     );
@@ -845,14 +924,14 @@ export async function patchRecommendation(
   status: Extract<RecommendationStatus, 'accepted' | 'dismissed'>,
 ): Promise<Recommendation> {
   if (MOCK) return mockApi.patchRecommendation(id, status);
-  const res = await fetch(`/api/retro/recommendations/${String(id)}`, {
+  const res = await apiFetch(`/api/retro/recommendations/${String(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ status }),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `patch recommendation failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`patch recommendation failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as Recommendation;
 }
@@ -860,8 +939,8 @@ export async function patchRecommendation(
 /** POST /api/retro/advise — run the advisor rule engine now ("Analyze now"). */
 export async function runAdvise(): Promise<AdviseStats> {
   if (MOCK) return mockApi.advise();
-  const res = await fetch('/api/retro/advise', { method: 'POST' });
-  if (!res.ok) throw new Error(`advise failed: ${String(res.status)}`);
+  const res = await apiFetch('/api/retro/advise', { method: 'POST' });
+  if (!res.ok) throw new Error(t`advise failed: ${{ status: res.status }}`);
   return (await res.json()) as AdviseStats;
 }
 
@@ -889,8 +968,8 @@ export function fetchProjectRecommendations(
 export async function runProjectAdvise(project: string | number): Promise<AdviseStats> {
   if (MOCK) return mockApi.advise();
   const qs = new URLSearchParams({ projectId: String(project) });
-  const res = await fetch(`/api/retro/advise?${qs.toString()}`, { method: 'POST' });
-  if (!res.ok) throw new Error(`advise failed: ${String(res.status)}`);
+  const res = await apiFetch(`/api/retro/advise?${qs.toString()}`, { method: 'POST' });
+  if (!res.ok) throw new Error(t`advise failed: ${{ status: res.status }}`);
   return (await res.json()) as AdviseStats;
 }
 
@@ -923,7 +1002,7 @@ export async function putMemoryFile(
 ): Promise<MemoryFileContent> {
   if (MOCK) return mockApi.putMemoryFile(project, path, content);
   const qs = new URLSearchParams({ path });
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/projects/${encodeURIComponent(String(project))}/memory/file?${qs.toString()}`,
     {
       method: 'PUT',
@@ -933,7 +1012,7 @@ export async function putMemoryFile(
   );
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `save failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`save failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as MemoryFileContent;
 }
@@ -951,10 +1030,10 @@ export async function consolidateMemory(
 ): Promise<MemoryConsolidateResp> {
   if (MOCK) return mockApi.consolidateMemory(dir, dryRun);
   const qs = new URLSearchParams({ path: dir, dry_run: dryRun ? '1' : '0' });
-  const res = await fetch(`/api/memory/consolidate?${qs.toString()}`, { method: 'POST' });
+  const res = await apiFetch(`/api/memory/consolidate?${qs.toString()}`, { method: 'POST' });
   const data = (await res.json().catch(() => ({}))) as Partial<MemoryConsolidateResp>;
   if (!res.ok) {
-    const error = data.error ?? `consolidate failed: ${String(res.status)}`;
+    const error = data.error ?? t`consolidate failed: ${{ status: res.status }}`;
     // A failed APPLY is answered with the plan and the partial result — the
     // backup id and the files already moved are the operator's only recovery
     // handles — so that body is handed back with its error set, not thrown
@@ -965,6 +1044,16 @@ export async function consolidateMemory(
     throw new Error(error);
   }
   return data as MemoryConsolidateResp;
+}
+
+/**
+ * GET /api/projects/{id}/memory/lint — the stale-fact report for the project's
+ * auto-memory: lines that still call a PR open after history says it merged.
+ * A project with no memory directory answers an empty report, not an error.
+ */
+export function fetchMemoryLint(project: string | number): Promise<MemoryLintReport> {
+  if (MOCK) return mockApi.memoryLint(project);
+  return get(`/api/projects/${encodeURIComponent(String(project))}/memory/lint`);
 }
 
 // --- self-improvement phase 4 — agent change proposals -----------------------
@@ -996,10 +1085,10 @@ export function fetchAgentEvidence(agent: string): Promise<AgentEvidence> {
  * 202 while the model runs; 404 unknown agent; 409 an open proposal exists.
  */
 export async function improveAgent(agent: string): Promise<void> {
-  const res = await fetch(`/api/retro/agents/${encodeURIComponent(agent)}/improve`, {
+  const res = await apiFetch(`/api/retro/agents/${encodeURIComponent(agent)}/improve`, {
     method: 'POST',
   });
-  if (!res.ok) throw new Error(await errBody(res, 'improve agent failed'));
+  if (!res.ok) throw new Error(await errBody(res, t`improve agent failed`));
 }
 
 /**
@@ -1010,34 +1099,60 @@ export async function patchProposal(
   id: number,
   status: 'approved' | 'rejected',
 ): Promise<void> {
-  const res = await fetch(`/api/retro/proposals/${String(id)}`, {
+  const res = await apiFetch(`/api/retro/proposals/${String(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ status }),
   });
-  if (!res.ok) throw new Error(await errBody(res, 'decide proposal failed'));
+  if (!res.ok) throw new Error(await errBody(res, t`decide proposal failed`));
 }
 
 /** POST /api/retro/proposals/{id}/retry — re-run generation for a failed row. */
 export async function retryProposal(id: number): Promise<void> {
-  const res = await fetch(`/api/retro/proposals/${String(id)}/retry`, { method: 'POST' });
-  if (!res.ok) throw new Error(await errBody(res, 'retry proposal failed'));
+  const res = await apiFetch(`/api/retro/proposals/${String(id)}/retry`, { method: 'POST' });
+  if (!res.ok) throw new Error(await errBody(res, t`retry proposal failed`));
+}
+
+/** GET /api/improve/proposals/{id}/probes — stored probe rows + this daemon's jobs. */
+export function fetchProposalProbes(id: number): Promise<ProposalProbesResp> {
+  return get(`/api/improve/proposals/${String(id)}/probes`);
+}
+
+/**
+ * POST /api/improve/proposals/{id}/probe — run the agent's promptfoo suite
+ * (source 'promptfoo') or the frozen bench (source 'bench', its own cap) on
+ * base vs proposal as a background job (202). Advisory: never changes the
+ * proposal. 422 unless proposed/approved; 409 a probe is already running.
+ */
+export async function startProposalProbe(id: number, source: ProbeSource = 'promptfoo'): Promise<ProbeJob> {
+  const query = source === 'promptfoo' ? '' : `?source=${source}`;
+  const res = await apiFetch(`/api/improve/proposals/${String(id)}/probe${query}`, { method: 'POST' });
+  if (!res.ok) throw new Error(await errBody(res, t`probe proposal failed`));
+  const body = (await res.json()) as { job: ProbeJob };
+  return body.job;
 }
 
 /** POST /api/retro/proposals/{id}/apply — manual re-run of a stuck approved row. */
 export async function applyProposal(id: number): Promise<void> {
-  const res = await fetch(`/api/retro/proposals/${String(id)}/apply`, { method: 'POST' });
-  if (!res.ok) throw new Error(await errBody(res, 'apply proposal failed'));
+  const res = await apiFetch(`/api/retro/proposals/${String(id)}/apply`, { method: 'POST' });
+  if (!res.ok) throw new Error(await errBody(res, t`apply proposal failed`));
+}
+
+/** The `?lang=` the docs endpoints serve the active UI language in: the
+ * Ukrainian twin of a doc when the interface is Ukrainian, English otherwise.
+ * The daemon falls back to English per doc and says so in `lang`. */
+function docsLang(): DocLang {
+  return currentLocale() === 'uk-UA' ? 'uk' : 'en';
 }
 
 export function fetchDocs(): Promise<DocMeta[]> {
   if (MOCK) return mockApi.docs();
-  return get('/api/docs');
+  return get(`/api/docs?lang=${docsLang()}`);
 }
 
 export function fetchDoc(slug: string): Promise<DocDetail> {
   if (MOCK) return mockApi.doc(slug);
-  return get(`/api/docs/${encodeURIComponent(slug)}`);
+  return get(`/api/docs/${encodeURIComponent(slug)}?lang=${docsLang()}`);
 }
 
 // --- phase 3.5: workspaces ----------------------------------------------------
@@ -1094,14 +1209,14 @@ export interface CreateBoardTaskInput {
  */
 export async function createBoardTask(input: CreateBoardTaskInput): Promise<BoardTask> {
   if (MOCK) return mockApi.createBoardTask(input);
-  const res = await fetch('/api/board/tasks', {
+  const res = await apiFetch('/api/board/tasks', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `create task failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`create task failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as BoardTask;
 }
@@ -1130,14 +1245,14 @@ export interface PatchBoardTaskInput {
 /** PATCH /api/board/tasks/{id} → updated BoardTask (id = numeric row id). */
 export async function patchBoardTask(id: number, patch: PatchBoardTaskInput): Promise<BoardTask> {
   if (MOCK) return mockApi.patchBoardTask(id, patch);
-  const res = await fetch(`/api/board/tasks/${String(id)}`, {
+  const res = await apiFetch(`/api/board/tasks/${String(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `patch task failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`patch task failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as BoardTask;
 }
@@ -1149,10 +1264,10 @@ export async function patchBoardTask(id: number, patch: PatchBoardTaskInput): Pr
  */
 export async function deleteBoardTask(id: number): Promise<void> {
   if (MOCK) return mockApi.deleteBoardTask(id);
-  const res = await fetch(`/api/board/tasks/${String(id)}`, { method: 'DELETE' });
+  const res = await apiFetch(`/api/board/tasks/${String(id)}`, { method: 'DELETE' });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `delete task failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`delete task failed: ${{ status: res.status }}`);
   }
 }
 
@@ -1185,8 +1300,8 @@ async function reviewActionError(res: Response, fallback: string): Promise<Error
  * base; 404 when the branch was deleted out of band.
  */
 export async function getBoardTaskDiff(id: number): Promise<TaskDiff> {
-  const res = await fetch(`/api/board/tasks/${String(id)}/diff`);
-  if (!res.ok) throw await reviewActionError(res, 'diff failed');
+  const res = await apiFetch(`/api/board/tasks/${String(id)}/diff`);
+  if (!res.ok) throw await reviewActionError(res, t`diff failed`);
   return (await res.json()) as TaskDiff;
 }
 
@@ -1199,8 +1314,8 @@ export async function getBoardTaskDiff(id: number): Promise<TaskDiff> {
  * 202 means "started" — the verdict lands later on a task_updated frame.
  */
 export async function verifyBoardTask(id: number): Promise<void> {
-  const res = await fetch(`/api/tasks/${String(id)}/verify`, { method: 'POST' });
-  if (!res.ok) throw await reviewActionError(res, 'verify failed');
+  const res = await apiFetch(`/api/tasks/${String(id)}/verify`, { method: 'POST' });
+  if (!res.ok) throw await reviewActionError(res, t`verify failed`);
 }
 
 /**
@@ -1208,12 +1323,12 @@ export async function verifyBoardTask(id: number): Promise<void> {
  * card's prompt and send it back to todo. 409 outside in_review/done.
  */
 export async function rerunBoardTask(id: number, feedback: string): Promise<BoardTask> {
-  const res = await fetch(`/api/board/tasks/${String(id)}/rerun`, {
+  const res = await apiFetch(`/api/board/tasks/${String(id)}/rerun`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ feedback }),
   });
-  if (!res.ok) throw await reviewActionError(res, 'rerun failed');
+  if (!res.ok) throw await reviewActionError(res, t`rerun failed`);
   return (await res.json()) as BoardTask;
 }
 
@@ -1223,8 +1338,8 @@ export async function rerunBoardTask(id: number, feedback: string): Promise<Boar
  * still succeeds with `deleted: false`. 409 while the card is running.
  */
 export async function discardBoardTask(id: number): Promise<DiscardTaskResponse> {
-  const res = await fetch(`/api/board/tasks/${String(id)}/discard`, { method: 'POST' });
-  if (!res.ok) throw await reviewActionError(res, 'discard failed');
+  const res = await apiFetch(`/api/board/tasks/${String(id)}/discard`, { method: 'POST' });
+  if (!res.ok) throw await reviewActionError(res, t`discard failed`);
   return (await res.json()) as DiscardTaskResponse;
 }
 
@@ -1234,13 +1349,176 @@ export async function discardBoardTask(id: number): Promise<DiscardTaskResponse>
  * when the repo has no origin or `gh` is not installed.
  */
 export async function landBoardTask(id: number, draft = false): Promise<LandTaskResponse> {
-  const res = await fetch(`/api/board/tasks/${String(id)}/land`, {
+  const res = await apiFetch(`/api/board/tasks/${String(id)}/land`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ draft }),
   });
-  if (!res.ok) throw await reviewActionError(res, 'land failed');
+  if (!res.ok) throw await reviewActionError(res, t`land failed`);
   return (await res.json()) as LandTaskResponse;
+}
+
+/** Why a card closes with no change: the three reasons the server accepts. */
+export type CloseNoChangeReason = 'already_fixed' | 'not_a_defect' | 'duplicate';
+
+export interface CloseNoChangeInput {
+  reason: CloseNoChangeReason;
+  /** What shows no change is needed. Required — the server answers 400 when blank. */
+  evidence: string;
+}
+
+/**
+ * POST /api/board/tasks/{id}/close-no-change — close a card that needs no work
+ * (already fixed, not a defect, a duplicate) and move it to done. 400 for blank
+ * evidence or an unknown reason, 409 while the card is running, 404 when the id
+ * is not a board card.
+ */
+export async function closeBoardTaskNoChange(id: number, input: CloseNoChangeInput): Promise<BoardTask> {
+  const res = await apiFetch(`/api/board/tasks/${String(id)}/close-no-change`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason: input.reason, evidence: input.evidence }),
+  });
+  if (!res.ok) throw await reviewActionError(res, t`close failed`);
+  return (await res.json()) as BoardTask;
+}
+
+// --- phase landing (Phase 5): review, land, project VCS ----------------------
+
+/**
+ * A refused phase review/land, with the server's structured fields kept apart
+ * instead of flattened into one sentence: the Review tab maps a 409 `code` to
+ * its own inline sentence and renders a 422's `error` + `hint` (the exact manual
+ * commands) in a <pre>, exactly as the board card's Land does.
+ *
+ * `message` is the server's `error` sentence (or a status fallback). `code` is
+ * undefined only for a body the daemon did not shape (a 400, a 5xx).
+ */
+export class LandError extends Error {
+  readonly status: number;
+  readonly code: PhaseLandErrorCode | undefined;
+  /** 422: the manual commands that finish the job by hand; '' otherwise. */
+  readonly hint: string;
+  /** 422: the tool's own output, already redacted server-side; '' otherwise. */
+  readonly detail: string;
+  /** 409 `push-to-base-refused`: the run branch and the base it equals. */
+  readonly branch: string | undefined;
+  readonly base: string | undefined;
+  /** 409 `run-branch-gone`: the phase was settled as merged (the body carried
+   *  its new `landing`). */
+  readonly settled: boolean;
+
+  constructor(
+    status: number,
+    body: {
+      error?: string;
+      code?: PhaseLandErrorCode;
+      hint?: string;
+      detail?: string;
+      branch?: string;
+      base?: string;
+      landing?: unknown;
+    },
+    fallback: string,
+  ) {
+    super(body.error ?? `${fallback}: ${String(status)}`);
+    this.name = 'LandError';
+    this.status = status;
+    this.code = body.code;
+    this.hint = body.hint ?? '';
+    this.detail = body.detail ?? '';
+    this.branch = body.branch;
+    this.base = body.base;
+    this.settled = body.landing !== undefined && body.landing !== null;
+  }
+}
+
+async function landError(res: Response, fallback: string): Promise<LandError> {
+  const body = (await res.json().catch(() => ({}))) as ConstructorParameters<typeof LandError>[1];
+  return new LandError(res.status, body, fallback);
+}
+
+/**
+ * GET /api/epics/{taskId}/phases/{phaseId}/review — the run branch's commits,
+ * files and patch, the verify verdict, the landing lifecycle and the provider
+ * vocabulary. Throws LandError: 404 unknown phase, 409 `no-run-branch`.
+ */
+export async function getPhaseReview(taskId: number, phaseId: number): Promise<PhaseReview> {
+  if (MOCK) return mockApi.phaseReview(taskId, phaseId);
+  const res = await apiFetch(`/api/epics/${String(taskId)}/phases/${String(phaseId)}/review`);
+  if (!res.ok) throw await landError(res, t`review failed`);
+  return (await res.json()) as PhaseReview;
+}
+
+/**
+ * POST /api/epics/{taskId}/phases/{phaseId}/land — push the run branch
+ * (`push`), push and open a change request (`pr`, optionally draft), or send
+ * the phase back to its agent (`return`, a later phase's endpoint). Throws
+ * LandError: 409 (`phase-running`, `no-run-branch`, `push-to-base-refused`,
+ * `fork-workflow-unsupported`) and 422 with a manual-command `hint`.
+ */
+export async function landPhase(taskId: number, phaseId: number, body: PhaseLandRequest): Promise<PhaseLandResponse> {
+  if (MOCK) return mockApi.landPhase(taskId, phaseId, body);
+  const res = await apiFetch(`/api/epics/${String(taskId)}/phases/${String(phaseId)}/land`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await landError(res, t`land failed`);
+  return (await res.json()) as PhaseLandResponse;
+}
+
+/**
+ * POST /api/epics/{taskId}/orphan-branch/land?branch= — push an orphan
+ * swarm/phase-<id> branch (its id matches no phase row) and open a change
+ * request for it: the keep-the-work twin of deleteOrphanBranch, behind the same
+ * server-side gate. Throws LandError: 409 (`branch-refused`, `branch-live-phase`,
+ * `no-project-path`, `push-to-base-refused`, `fork-workflow-unsupported`) and 422
+ * with a manual-command `hint`.
+ */
+export async function landOrphanBranch(
+  taskId: number,
+  branch: string,
+  body: { draft?: boolean } = {},
+): Promise<OrphanLandResponse> {
+  if (MOCK) return mockApi.landOrphanBranch(taskId, branch);
+  const res = await apiFetch(
+    `/api/epics/${String(taskId)}/orphan-branch/land?branch=${encodeURIComponent(branch)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+  );
+  if (!res.ok) throw await landError(res, t`land failed`);
+  return (await res.json()) as OrphanLandResponse;
+}
+
+/**
+ * GET /api/projects/{id}/vcs — the project's code host, its vocabulary
+ * (`terms`) and whether the daemon is signed in to it. Cached 60s server-side,
+ * so callers may fetch it on every page open. `fresh` bypasses that cache (the
+ * banner's "Re-check" right after a terminal sign-in).
+ */
+export function getProjectVcs(projectId: number, fresh = false): Promise<VcsInfo> {
+  if (MOCK) return mockApi.projectVcs(projectId);
+  return get(`/api/projects/${String(projectId)}/vcs${fresh ? '?fresh=1' : ''}`);
+}
+
+/**
+ * PUT /api/projects/{id}/vcs/provider — the operator's one-time answer for an
+ * origin whose host the daemon could not classify (`VcsInfo.askProvider`).
+ * Stored in the project's .claude/settings.local.json; the daemon drops its
+ * cached vcs answer, so the next getProjectVcs reflects it. 204 on success.
+ */
+export async function putProjectVcsProvider(projectId: number, provider: VcsProviderAnswer): Promise<void> {
+  if (MOCK) return;
+  const res = await apiFetch(`/api/projects/${String(projectId)}/vcs/provider`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider }),
+  });
+  if (!res.ok) throw new Error(await errText(res));
 }
 
 /**
@@ -1280,14 +1558,14 @@ export interface BulkArchiveResult {
  */
 export async function bulkArchiveBoardTasks(input: BulkArchiveInput): Promise<BulkArchiveResult> {
   if (MOCK) return { matched: 0, archived: 0 }; // no-op in mock mode
-  const res = await fetch('/api/board/tasks/bulk-archive', {
+  const res = await apiFetch('/api/board/tasks/bulk-archive', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `bulk archive failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`bulk archive failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as BulkArchiveResult;
 }
@@ -1322,13 +1600,13 @@ export async function duplicatePlaybook(
   name: string,
 ): Promise<DuplicatePlaybookResponse> {
   if (MOCK) return mockApi.duplicatePlaybook(projectId, name);
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/projects/${String(projectId)}/playbooks/${encodeURIComponent(name)}/duplicate`,
     { method: 'POST' },
   );
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `duplicate playbook failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`duplicate playbook failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as DuplicatePlaybookResponse;
 }
@@ -1369,14 +1647,14 @@ export async function startPlanning(
   const body: { idea: string; model?: string; effort?: string } = { idea };
   if (model !== undefined && model !== '') body.model = model;
   if (effort !== undefined && effort !== '') body.effort = effort;
-  const res = await fetch(`/api/projects/${String(projectId)}/planning`, {
+  const res = await apiFetch(`/api/projects/${String(projectId)}/planning`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `start planning failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`start planning failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as PlanningStart;
 }
@@ -1384,10 +1662,10 @@ export async function startPlanning(
 /** POST /api/projects/{id}/planning/cancel — abort the in-flight planner run. */
 export async function cancelPlanning(projectId: number): Promise<void> {
   if (MOCK) return; // no-op in mock mode
-  const res = await fetch(`/api/projects/${String(projectId)}/planning/cancel`, { method: 'POST' });
+  const res = await apiFetch(`/api/projects/${String(projectId)}/planning/cancel`, { method: 'POST' });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `cancel planning failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`cancel planning failed: ${{ status: res.status }}`);
   }
 }
 
@@ -1404,14 +1682,14 @@ export async function answerPlanning(
   body: { questionId: string; selectedOptionIds: string[]; otherText?: string },
 ): Promise<{ status: string }> {
   if (MOCK) return mockApi.answerPlanning(projectId, body);
-  const res = await fetch(`/api/projects/${String(projectId)}/planning/answer`, {
+  const res = await apiFetch(`/api/projects/${String(projectId)}/planning/answer`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `answer planning failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`answer planning failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as { status: string };
 }
@@ -1426,14 +1704,14 @@ export async function refinePlanning(
   instructions: string,
 ): Promise<{ status: string }> {
   if (MOCK) return mockApi.refinePlanning(projectId, instructions);
-  const res = await fetch(`/api/projects/${String(projectId)}/planning/refine`, {
+  const res = await apiFetch(`/api/projects/${String(projectId)}/planning/refine`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ instructions }),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `refine planning failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`refine planning failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as { status: string };
 }
@@ -1444,14 +1722,38 @@ export async function refinePlanning(
  */
 export async function proceedPlanning(projectId: number): Promise<{ status: string }> {
   if (MOCK) return mockApi.proceedPlanning(projectId);
-  const res = await fetch(`/api/projects/${String(projectId)}/planning/proceed`, {
+  const res = await apiFetch(`/api/projects/${String(projectId)}/planning/proceed`, {
     method: 'POST',
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `proceed planning failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`proceed planning failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as { status: string };
+}
+
+/** PATCH /api/planning/sessions/{id}/turns/{seq}/cost — flip one interview
+ *  question's cost-to-change. Returns the updated question. */
+export async function setPlanningTurnCost(
+  planningSessionId: number,
+  seq: number,
+  cost: PlanningCost,
+  reason?: string,
+): Promise<PlanningQuestion> {
+  if (MOCK) return mockApi.setPlanningTurnCost(planningSessionId, seq, cost);
+  const res = await apiFetch(
+    `/api/planning/sessions/${String(planningSessionId)}/turns/${String(seq)}/cost`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(reason !== undefined ? { cost, reason } : { cost }),
+    },
+  );
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error ?? t`changing the cost failed: ${{ status: res.status }}`);
+  }
+  return ((await res.json()) as { question: PlanningQuestion }).question;
 }
 
 // --- plan revisions (plan-revision phase 4) -----------------------------------
@@ -1480,7 +1782,7 @@ export async function startRevision(
   phaseId?: number,
 ): Promise<PlanningStart> {
   if (MOCK) return mockApi.startRevision(taskId, reason, phaseId);
-  const res = await fetch(`/api/epics/${String(taskId)}/revisions`, {
+  const res = await apiFetch(`/api/epics/${String(taskId)}/revisions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ reason, ...(phaseId !== undefined ? { phaseId } : {}) }),
@@ -1488,7 +1790,7 @@ export async function startRevision(
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string; revisionId?: number };
     const err: RevisionStartError = new Error(
-      data.error ?? `start revision failed: ${String(res.status)}`,
+      data.error ?? t`start revision failed: ${{ status: res.status }}`,
     );
     if (typeof data.revisionId === 'number') err.revisionId = data.revisionId;
     throw err;
@@ -1504,6 +1806,19 @@ export async function fetchRevisions(taskId: number): Promise<PlanRevision[]> {
     `/api/epics/${String(taskId)}/revisions`,
   );
   return data.revisions;
+}
+
+/** GET /api/epics/{taskId}/terminal-sessions — the sessions with this plan open
+ * in a terminal, newest first. A 404 (the plan is gone) reads as "none", not an
+ * error: the badge simply does not render. */
+export async function fetchTerminalSessions(taskId: number): Promise<TerminalSession[]> {
+  if (MOCK) return [];
+  const path = `/api/epics/${String(taskId)}/terminal-sessions`;
+  const res = await apiFetch(path);
+  if (res.status === 404) return [];
+  if (!res.ok) throw new Error(`GET ${path}: ${String(res.status)}`);
+  const data: unknown = await res.json();
+  return Array.isArray(data) ? (data as TerminalSession[]) : [];
 }
 
 /** GET /api/revisions/{id} — one revision with per-file `stale` flags and
@@ -1526,7 +1841,7 @@ export async function applyRevision(
   revisionId: number,
 ): Promise<{ status: string; files: number }> {
   if (MOCK) return mockApi.applyRevision(revisionId);
-  const res = await fetch(`/api/revisions/${String(revisionId)}/apply`, { method: 'POST' });
+  const res = await apiFetch(`/api/revisions/${String(revisionId)}/apply`, { method: 'POST' });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as {
       error?: string;
@@ -1535,8 +1850,8 @@ export async function applyRevision(
     const docs = (data.conflicts ?? []).map((c) => c.docPath);
     const err: RevisionApplyError = new Error(
       docs.length > 0
-        ? `${data.error ?? 'apply conflicts'}: ${docs.join(', ')}`
-        : (data.error ?? `apply revision failed: ${String(res.status)}`),
+        ? `${data.error ?? t`apply conflicts`}: ${docs.join(', ')}`
+        : (data.error ?? t`apply revision failed: ${{ status: res.status }}`),
     );
     if (data.conflicts !== undefined) err.conflicts = data.conflicts;
     throw err;
@@ -1548,14 +1863,14 @@ export async function applyRevision(
  * plan file changes. The note lands on the revision's reason ("Rejected: …"). */
 export async function rejectRevision(revisionId: number, note?: string): Promise<void> {
   if (MOCK) return mockApi.rejectRevision(revisionId, note);
-  const res = await fetch(`/api/revisions/${String(revisionId)}/reject`, {
+  const res = await apiFetch(`/api/revisions/${String(revisionId)}/reject`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(note !== undefined && note.trim() !== '' ? { note } : {}),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `reject revision failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`reject revision failed: ${{ status: res.status }}`);
   }
 }
 
@@ -1568,14 +1883,14 @@ export async function pauseDispatch(
   if (MOCK) return; // no-op in mock mode
   const body: { scope: string; paused: boolean; projectId?: number } = { scope, paused };
   if (scope === 'project' && projectId !== undefined) body.projectId = projectId;
-  const res = await fetch('/api/dispatch/pause', {
+  const res = await apiFetch('/api/dispatch/pause', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `pause failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`pause failed: ${{ status: res.status }}`);
   }
 }
 
@@ -1611,10 +1926,65 @@ export function fetchApprovals(
 }
 
 /**
+ * GET /api/needs-you[?project=] — every blocker on the operator, oldest first.
+ * Mock mode has no fixture yet and answers an empty queue.
+ */
+export function getNeedsYou(project?: string | null): Promise<NeedsYouResponse> {
+  if (MOCK) return Promise.resolve({ items: [], generatedAt: new Date().toISOString() });
+  if (project === undefined || project === null || project === '') return get('/api/needs-you');
+  return get(`/api/needs-you?${new URLSearchParams({ project }).toString()}`);
+}
+
+/**
+ * POST /api/worktree-cleanup/{id}/apply — remove the selected worktrees of a
+ * `worktree_cleanup` card. The daemon writes a salvage branch before each
+ * removal, refuses paths without a proof, and answers an already-decided path
+ * without touching it (idempotent).
+ */
+export async function applyWorktreeCleanup(id: number, paths: string[]): Promise<WorktreeCleanupApplyResult> {
+  if (MOCK) return { id, repoRoot: '', paths: paths.map((path) => ({ path, outcome: 'removed' })) };
+  const res = await apiFetch(`/api/worktree-cleanup/${String(id)}/apply`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paths }),
+  });
+  if (!res.ok) {
+    let message = `POST /api/worktree-cleanup/${String(id)}/apply: ${String(res.status)}`;
+    try {
+      const payload = (await res.json()) as { error?: unknown };
+      if (typeof payload.error === 'string' && payload.error !== '') message = payload.error;
+    } catch {
+      // non-JSON body: keep the status line
+    }
+    throw new Error(message);
+  }
+  return (await res.json()) as WorktreeCleanupApplyResult;
+}
+
+/**
+ * Thrown by resolveApproval on a non-2xx. `status` lets a caller tell the two
+ * "nothing was decided" cases apart: 409 — the row raced to a terminal state
+ * (terminal dialog, expiry, the boot heal) and a refetch is the whole answer;
+ * 410 — the row is still pending but its hook is gone (the daemon restarted
+ * under it, or another daemon owns it — docs/hooks-protocol.md amendment 3),
+ * so the operator has to answer in the terminal. `message` is the daemon's
+ * `{error}` text when it sent one.
+ */
+export class ApprovalDecisionError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApprovalDecisionError';
+    this.status = status;
+  }
+}
+
+/**
  * POST /api/approvals/{id} → 200 with the updated PermissionRequest.
- * Non-2xx (e.g. 409 when the row raced to a terminal state via the terminal
- * dialog or expiry) throws — callers silently refetch; the WS
- * permission_resolved is the authoritative reconciliation either way.
+ * Non-2xx throws {@link ApprovalDecisionError}: 409 when the row raced to a
+ * terminal state via the terminal dialog or expiry, 410 when its hook died
+ * with a previous daemon — callers refetch; the WS permission_resolved is the
+ * authoritative reconciliation either way.
  */
 export async function resolveApproval(
   id: number,
@@ -1626,13 +1996,21 @@ export async function resolveApproval(
   const body: { action: ApprovalAction; reason?: string; answers?: ApprovalAnswers } = { action };
   if (reason !== undefined && reason !== '') body.reason = reason;
   if (answers !== undefined) body.answers = answers;
-  const res = await fetch(`/api/approvals/${String(id)}`, {
+  const res = await apiFetch(`/api/approvals/${String(id)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
   if (!res.ok) {
-    throw new Error(`POST /api/approvals/${String(id)}: ${String(res.status)}`);
+    const fallback = `POST /api/approvals/${String(id)}: ${String(res.status)}`;
+    let message = fallback;
+    try {
+      const payload = (await res.json()) as { error?: unknown };
+      if (typeof payload.error === 'string' && payload.error !== '') message = payload.error;
+    } catch {
+      // non-JSON body — keep the status line
+    }
+    throw new ApprovalDecisionError(res.status, message);
   }
   return (await res.json()) as PermissionRequest;
 }
@@ -1651,31 +2029,31 @@ export function fetchApprovalRules(): Promise<ApprovalRule[]> {
 }
 
 export async function createApprovalRule(input: ApprovalRuleInput): Promise<ApprovalRule> {
-  const res = await fetch('/api/approval-rules', {
+  const res = await apiFetch('/api/approval-rules', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `create rule failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`create rule failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as ApprovalRule;
 }
 
 export async function toggleApprovalRule(id: number, enabled: boolean): Promise<ApprovalRule> {
-  const res = await fetch(`/api/approval-rules/${String(id)}`, {
+  const res = await apiFetch(`/api/approval-rules/${String(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ enabled }),
   });
-  if (!res.ok) throw new Error(`toggle rule failed: ${String(res.status)}`);
+  if (!res.ok) throw new Error(t`toggle rule failed: ${{ status: res.status }}`);
   return (await res.json()) as ApprovalRule;
 }
 
 export async function deleteApprovalRule(id: number): Promise<void> {
-  const res = await fetch(`/api/approval-rules/${String(id)}`, { method: 'DELETE' });
-  if (!res.ok) throw new Error(`delete rule failed: ${String(res.status)}`);
+  const res = await apiFetch(`/api/approval-rules/${String(id)}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(t`delete rule failed: ${{ status: res.status }}`);
 }
 
 // --- fusion phase 11 — permission presets ------------------------------------
@@ -1709,14 +2087,14 @@ export async function putPermissionPreset(
   projectId: number | string,
   input: PermissionPresetInput,
 ): Promise<PermissionPresetView> {
-  const res = await fetch(`/api/projects/${String(projectId)}/permission-preset`, {
+  const res = await apiFetch(`/api/projects/${String(projectId)}/permission-preset`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
   });
   if (res.status === 428) {
     const payload = (await res.json().catch(() => ({
-      error: 'confirmation required',
+      error: t`confirmation required`,
       reason: '',
       escalations: [],
     }))) as PermissionEscalation;
@@ -1724,7 +2102,7 @@ export async function putPermissionPreset(
   }
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `set preset failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`set preset failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as PermissionPresetView;
 }
@@ -1745,10 +2123,10 @@ export async function putPermissionPreset(
  */
 export async function extractSessionTasks(id: number): Promise<number> {
   if (MOCK) return 0; // no-op in mock mode — never spend tokens from a demo
-  const res = await fetch(`/api/sessions/${String(id)}/extract-tasks`, { method: 'POST' });
+  const res = await apiFetch(`/api/sessions/${String(id)}/extract-tasks`, { method: 'POST' });
   const data = (await res.json().catch(() => ({}))) as { error?: string; inserted?: number };
   if (!res.ok) {
-    throw new Error(data.error ?? `extract failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`extract failed: ${{ status: res.status }}`);
   }
   return data.inserted ?? 0;
 }
@@ -1756,14 +2134,14 @@ export async function extractSessionTasks(id: number): Promise<number> {
 /** POST /api/sessions/{id}/kill — send SIGTERM (force=false) or SIGKILL (force=true). */
 export async function killSession(id: number, force = false): Promise<void> {
   if (MOCK) return; // no-op in mock mode
-  const res = await fetch(`/api/sessions/${String(id)}/kill`, {
+  const res = await apiFetch(`/api/sessions/${String(id)}/kill`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ force }),
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({})) as { error?: string };
-    throw new Error(data.error ?? `kill failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`kill failed: ${{ status: res.status }}`);
   }
 }
 
@@ -1771,10 +2149,10 @@ export async function killSession(id: number, force = false): Promise<void> {
  * as 'completed' (not 'killed'). Works even when no PID is known. */
 export async function stopSession(id: number): Promise<void> {
   if (MOCK) return; // no-op in mock mode
-  const res = await fetch(`/api/sessions/${String(id)}/stop`, { method: 'POST' });
+  const res = await apiFetch(`/api/sessions/${String(id)}/stop`, { method: 'POST' });
   if (!res.ok) {
     const data = await res.json().catch(() => ({})) as { error?: string };
-    throw new Error(data.error ?? `stop failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`stop failed: ${{ status: res.status }}`);
   }
 }
 
@@ -1789,15 +2167,140 @@ export async function stopSession(id: number): Promise<void> {
  */
 export async function sendSessionMessage(id: number, text: string): Promise<void> {
   if (MOCK) return; // no-op in mock mode
-  const res = await fetch(`/api/sessions/${String(id)}/message`, {
+  const res = await apiFetch(`/api/sessions/${String(id)}/message`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text }),
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({})) as { error?: string };
-    throw new Error(data.error ?? `send failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`send failed: ${{ status: res.status }}`);
   }
+}
+
+// --- swarmery link control channel (docs/mods-link-protocol.md "Commands") ---
+// Unlike stopSession / sendSessionMessage above (daemon-spawned processes and
+// headless resume), these queue a command for the session's OWN link mod,
+// which runs it inside the live session: stop → $.turn.abort(), prompt →
+// $.prompt.submit(). 409 when no mod polls for the session.
+
+/** Mock command ids, so the mock UI can show a queued state. */
+let mockCommandId = 0;
+
+async function linkCommand(path: string, body: unknown): Promise<LinkCommandQueued> {
+  if (MOCK) {
+    mockCommandId += 1;
+    return { commandId: mockCommandId };
+  }
+  const res = await apiFetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(await errText(res));
+  return (await res.json()) as LinkCommandQueued;
+}
+
+/** POST /api/sessions/{id}/link/stop — abort the session's running turn. */
+export function stopLinkTurn(id: number): Promise<LinkCommandQueued> {
+  return linkCommand(`/api/sessions/${String(id)}/link/stop`, {});
+}
+
+/**
+ * POST /api/sessions/{id}/link/prompt — submit a prompt into the live session.
+ * asUser=false (the default) delivers it as the mod's message; true as if the
+ * user typed it.
+ */
+export function sendLinkPrompt(id: number, text: string, asUser: boolean): Promise<LinkCommandQueued> {
+  return linkCommand(`/api/sessions/${String(id)}/link/prompt`, { text, asUser });
+}
+
+/**
+ * GET /api/term/sessions?cwdPrefix=<path> — every live dock PTY under a
+ * project's path (its own root and its task worktrees alike): the dock's
+ * "background terminals" list. requireLocalOrigin (term.go) — the daemon's
+ * own origin is enough, no dashboard session subprotocol is needed here.
+ */
+export async function listDockTermSessions(cwdPrefix: string): Promise<DockTermSession[]> {
+  if (MOCK) return [];
+  const qs = cwdPrefix === '' ? '' : `?cwdPrefix=${encodeURIComponent(cwdPrefix)}`;
+  return get(`/api/term/sessions${qs}`);
+}
+
+/**
+ * DELETE /api/term/sessions/{id} — closes the PTY outright (SIGHUP, then
+ * SIGKILL), attached or detached alike. A 404 (already gone, e.g. a race with
+ * the detach-grace reaper) is swallowed: the caller's goal — this id no
+ * longer runs — is already true.
+ */
+export async function deleteDockTermSession(id: string): Promise<void> {
+  if (MOCK) return;
+  const res = await apiFetch(`/api/term/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok && res.status !== 404) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error ?? t`close terminal failed: ${{ status: res.status }}`);
+  }
+}
+
+/**
+ * GET /api/swarm/messages — the swarm's messages, newest first. projectId 0 /
+ * absent is every project.
+ */
+export async function fetchSwarmMessages(projectId?: number, limit = 100): Promise<SwarmMessage[]> {
+  if (MOCK) return mockApi.swarmMessages(projectId);
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (projectId !== undefined) qs.set('projectId', String(projectId));
+  return get(`/api/swarm/messages?${qs.toString()}`);
+}
+
+/** GET /api/swarm/claims — live file claims plus the paths held twice. */
+export async function fetchSwarmClaims(projectId?: number): Promise<SwarmClaims> {
+  if (MOCK) return mockApi.swarmClaims(projectId);
+  const qs = projectId === undefined ? '' : `?projectId=${String(projectId)}`;
+  return get(`/api/swarm/claims${qs}`);
+}
+
+/**
+ * POST /api/sessions/{id}/link/message — {id} is the SENDING session; its mod
+ * relays text to `to` (a recipient sessions.id or Claude session uuid).
+ */
+export async function sendSwarmMessage(
+  senderId: number,
+  to: number | string,
+  text: string,
+): Promise<LinkMessageQueued> {
+  if (MOCK) {
+    mockCommandId += 1;
+    return { commandId: mockCommandId, messageId: 1000 + mockCommandId };
+  }
+  const res = await apiFetch(`/api/sessions/${String(senderId)}/link/message`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ to, text }),
+  });
+  if (!res.ok) throw new Error(await errText(res));
+  return (await res.json()) as LinkMessageQueued;
+}
+
+/**
+ * POST /api/sessions/link/bulk-prompt — one prompt (as the mod's message) for
+ * every selected session with a polling mod; the rest come back skipped.
+ */
+export async function bulkLinkPrompt(sessionIds: number[], text: string): Promise<LinkBulkPromptResult> {
+  if (MOCK) {
+    return {
+      queued: sessionIds.slice(0, 1).map((id) => ({ id, commandId: 1 })),
+      // i18n-ignore: the server's skip reason (protocol), mocked
+      skipped: sessionIds.slice(1).map((id) => ({ id, reason: 'session has no link' })),
+    };
+  }
+  const res = await apiFetch('/api/sessions/link/bulk-prompt', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionIds, text }),
+  });
+  if (!res.ok) throw new Error(await errText(res));
+  return (await res.json()) as LinkBulkPromptResult;
 }
 
 /**
@@ -1806,10 +2309,10 @@ export async function sendSessionMessage(id: number, text: string): Promise<void
  */
 export async function cancelSessionMessage(id: number): Promise<void> {
   if (MOCK) return; // no-op in mock mode
-  const res = await fetch(`/api/sessions/${String(id)}/message/cancel`, { method: 'POST' });
+  const res = await apiFetch(`/api/sessions/${String(id)}/message/cancel`, { method: 'POST' });
   if (!res.ok) {
     const data = await res.json().catch(() => ({})) as { error?: string };
-    throw new Error(data.error ?? `cancel failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`cancel failed: ${{ status: res.status }}`);
   }
 }
 
@@ -1821,14 +2324,14 @@ export async function patchSessionOutcome(
   outcome: SessionOutcome | null,
 ): Promise<void> {
   if (MOCK) return; // no-op in mock mode
-  const res = await fetch(`/api/sessions/${String(id)}`, {
+  const res = await apiFetch(`/api/sessions/${String(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ outcome }),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `outcome failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`outcome failed: ${{ status: res.status }}`);
   }
 }
 
@@ -1838,14 +2341,14 @@ export async function patchSessionOutcome(
  */
 export async function renameSession(id: number, title: string | null): Promise<void> {
   if (MOCK) return; // no-op in mock mode
-  const res = await fetch(`/api/sessions/${String(id)}`, {
+  const res = await apiFetch(`/api/sessions/${String(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ title }),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `rename failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`rename failed: ${{ status: res.status }}`);
   }
 }
 
@@ -1886,20 +2389,20 @@ export function fetchExploration(project?: string): Promise<ExplorationResp> {
  */
 export async function serenaStart(id: number): Promise<void> {
   if (MOCK) return; // no-op in mock mode
-  const res = await fetch(`/api/projects/${String(id)}/serena/start`, { method: 'POST' });
+  const res = await apiFetch(`/api/projects/${String(id)}/serena/start`, { method: 'POST' });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `serena start failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`serena start failed: ${{ status: res.status }}`);
   }
 }
 
 /** POST /api/projects/{id}/serena/stop — stop the dashboard process. */
 export async function serenaStop(id: number): Promise<void> {
   if (MOCK) return; // no-op in mock mode
-  const res = await fetch(`/api/projects/${String(id)}/serena/stop`, { method: 'POST' });
+  const res = await apiFetch(`/api/projects/${String(id)}/serena/stop`, { method: 'POST' });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `serena stop failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`serena stop failed: ${{ status: res.status }}`);
   }
 }
 
@@ -1929,10 +2432,10 @@ export class ConnectorsUnavailableError extends Error {
  */
 export async function fetchConnectors(): Promise<ConnectorsResponse> {
   if (MOCK) return mockApi.connectors();
-  const res = await fetch('/api/connectors');
+  const res = await apiFetch('/api/connectors');
   if (res.status === 503) {
     const data = (await res.json().catch(() => ({}))) as { error?: string; hint?: string };
-    throw new ConnectorsUnavailableError(data.error ?? 'connectors unavailable', data.hint ?? null);
+    throw new ConnectorsUnavailableError(data.error ?? t`connectors unavailable`, data.hint ?? null);
   }
   if (!res.ok) {
     throw new Error(`GET /api/connectors: ${String(res.status)}`);
@@ -1943,14 +2446,14 @@ export async function fetchConnectors(): Promise<ConnectorsResponse> {
 /** Add a stdio/http/sse MCP server; the daemon returns the refreshed list. */
 export async function addConnector(input: AddConnectorInput): Promise<Connector[]> {
   if (MOCK) return (await mockApi.connectors()).connectors;
-  const res = await fetch('/api/connectors', {
+  const res = await apiFetch('/api/connectors', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `add connector failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`add connector failed: ${{ status: res.status }}`);
   }
   const body = (await res.json()) as ConnectorsResponse;
   return body.connectors;
@@ -1960,10 +2463,10 @@ export async function addConnector(input: AddConnectorInput): Promise<Connector[
 export async function removeConnector(name: string, scope?: string): Promise<Connector[]> {
   if (MOCK) return (await mockApi.connectors()).connectors;
   const qs = scope !== undefined && scope !== '' ? `?scope=${encodeURIComponent(scope)}` : '';
-  const res = await fetch(`/api/connectors/${encodeURIComponent(name)}${qs}`, { method: 'DELETE' });
+  const res = await apiFetch(`/api/connectors/${encodeURIComponent(name)}${qs}`, { method: 'DELETE' });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `remove connector failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`remove connector failed: ${{ status: res.status }}`);
   }
   const body = (await res.json()) as ConnectorsResponse;
   return body.connectors;
@@ -1978,24 +2481,24 @@ export function fetchAccounts(): Promise<AccountsResponse> {
 
 export async function createAccount(key: string): Promise<ProvisionResponse> {
   if (MOCK) return mockApi.createAccount(key);
-  const res = await fetch('/api/accounts', {
+  const res = await apiFetch('/api/accounts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ key }),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `create account failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`create account failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as ProvisionResponse;
 }
 
 export async function deleteAccount(key: string): Promise<RemoveAccountResponse> {
   if (MOCK) return mockApi.deleteAccount(key);
-  const res = await fetch(`/api/accounts/${encodeURIComponent(key)}`, { method: 'DELETE' });
+  const res = await apiFetch(`/api/accounts/${encodeURIComponent(key)}`, { method: 'DELETE' });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `delete account failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`delete account failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as RemoveAccountResponse;
 }
@@ -2010,14 +2513,14 @@ export async function putProjectAccount(
   account: string,
 ): Promise<AccountBinding> {
   if (MOCK) return mockApi.putProjectAccount(id, account);
-  const res = await fetch(`/api/projects/${encodeURIComponent(id)}/account`, {
+  const res = await apiFetch(`/api/projects/${encodeURIComponent(id)}/account`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ account }),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `set account failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`set account failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as AccountBinding;
 }
@@ -2079,14 +2582,14 @@ export function fetchRoutineRuns(id: string): Promise<RoutineRun[]> {
  * webhook:true was requested). */
 export async function createRoutine(input: RoutineInput): Promise<Routine> {
   if (MOCK) return mockApi.createRoutine(input);
-  const res = await fetch('/api/routines', {
+  const res = await apiFetch('/api/routines', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `create routine failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`create routine failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as Routine;
 }
@@ -2094,14 +2597,14 @@ export async function createRoutine(input: RoutineInput): Promise<Routine> {
 /** PATCH /api/routines/{id} — partial update. */
 export async function patchRoutine(id: string, input: Partial<RoutineInput>): Promise<Routine> {
   if (MOCK) return mockApi.patchRoutine(id, input);
-  const res = await fetch(`/api/routines/${encodeURIComponent(id)}`, {
+  const res = await apiFetch(`/api/routines/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `update routine failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`update routine failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as Routine;
 }
@@ -2109,10 +2612,10 @@ export async function patchRoutine(id: string, input: Partial<RoutineInput>): Pr
 /** DELETE /api/routines/{id}. */
 export async function deleteRoutine(id: string): Promise<void> {
   if (MOCK) return;
-  const res = await fetch(`/api/routines/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  const res = await apiFetch(`/api/routines/${encodeURIComponent(id)}`, { method: 'DELETE' });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `delete routine failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`delete routine failed: ${{ status: res.status }}`);
   }
 }
 
@@ -2120,21 +2623,30 @@ export async function deleteRoutine(id: string): Promise<void> {
  * (false when the routine is already running / the global cap is full). */
 export async function runRoutine(id: string): Promise<{ status: string }> {
   if (MOCK) return { status: 'started' };
-  const res = await fetch(`/api/routines/${encodeURIComponent(id)}/run`, { method: 'POST' });
+  const res = await apiFetch(`/api/routines/${encodeURIComponent(id)}/run`, { method: 'POST' });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `run routine failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`run routine failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as { status: string };
 }
 
 // ── Epics (fusion phase 10) ─────────────────────────────────────────────────
 
-/** GET /api/epics?projectId= — epics (workspace plans) with phases + rollups. */
-export function fetchEpics(projectId?: number): Promise<Epic[]> {
+/**
+ * GET /api/epics?projectId=&reportsFor= — epics (workspace plans) with phases + rollups.
+ *
+ * `reportsFor` trims the phase completion reports (most of the payload) to the
+ * plans it names, by externalId or task id; `[]` keeps none. Omitted keeps
+ * every report. A trimmed plan comes back with `reportsOmitted: true`.
+ */
+export function fetchEpics(projectId?: number, opts: { reportsFor?: readonly string[] } = {}): Promise<Epic[]> {
   if (MOCK) return mockApi.epics(projectId);
-  const qs = projectId !== undefined ? `?projectId=${String(projectId)}` : '';
-  return get(`/api/epics${qs}`);
+  const q = new URLSearchParams();
+  if (projectId !== undefined) q.set('projectId', String(projectId));
+  if (opts.reportsFor !== undefined) q.set('reportsFor', opts.reportsFor.join(','));
+  const qs = q.toString();
+  return get(`/api/epics${qs === '' ? '' : `?${qs}`}`);
 }
 
 export type EpicLifecycleAction = 'pause' | 'resume' | 'archive' | 'restore';
@@ -2157,14 +2669,14 @@ export async function epicLifecycle(
     };
     return { status: next[action] };
   }
-  const res = await fetch(`/api/epics/${String(taskId)}/lifecycle`, {
+  const res = await apiFetch(`/api/epics/${String(taskId)}/lifecycle`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ action }),
   });
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(body.error ?? `lifecycle ${action} failed (${String(res.status)})`);
+    throw new Error(body.error ?? t`lifecycle ${action} failed (${{ status: res.status }})`);
   }
   return (await res.json()) as { status: Epic['status'] };
 }
@@ -2193,6 +2705,28 @@ export type PhaseRunBranchError = Error & {
   branch?: string | undefined;
   commitsAhead?: number | undefined;
   base?: string | undefined;
+  /** `deps-unmerged` only: the diverged, unmerged run branches the phase
+   *  depends on — the UI offers to open a change request for each. */
+  branches?: string[] | undefined;
+  /** `manual-only` / `not-yet-earliest`: what the operator does next — already
+   *  appended to `message`, kept apart for a caller that lays it out itself. */
+  hint?: string | undefined;
+};
+
+/**
+ * The next-step sentence for the two doc-gate refusals, used when the daemon's
+ * body carries none (an older daemon). The daemon's own `hint` always wins.
+ */
+export const RUN_CONFLICT_HINTS: Partial<Record<RunConflictCode, string>> = {
+  get 'manual-only'() {
+    return t`Only a human can close the open criteria of this phase. Do the [MANUAL] checks and tick them in the Criteria tab — the phase is listed in Needs you.`;
+  },
+  get 'not-yet-earliest'() {
+    return t`This phase is date-gated by its doc's Earliest: line. Run it on or after that date, or edit the line if the gate no longer applies.`;
+  },
+  get 'decision-undecided'() {
+    return t`This phase builds on a decision that is still open and expensive to change. Answer it in the plan's Decisions, or mark it cheap to change in the planning session, then run the phase.`;
+  },
 };
 
 /**
@@ -2207,18 +2741,43 @@ export type PhaseRunBranchError = Error & {
 function runConflictError(
   body: {
     error?: string;
+    /**
+     * Present on the two ACCOUNT refusals (`low_quota`, `account-breaker`),
+     * whose `error` field carries the discriminator rather than a sentence: the
+     * sentence is here, and it is what the toast must show — "account-breaker"
+     * tells an operator nothing, "account work is paused (auth): …" does.
+     *
+     * The two phase-run refusals `deps-unmerged` and `blocked-unchanged` have the
+     * same shape for the same reason: their sentence names the branches to merge,
+     * or why the phase blocked and when the refusal lapses, and that is what the
+     * run strip shows — exactly where a `deps-unmet` sentence appears.
+     */
+    message?: string;
     code?: RunConflictCode;
     branch?: string;
     commitsAhead?: number;
     base?: string;
+    branches?: string[];
+    /** `manual-only` / `not-yet-earliest`: the next step, in the operator's words. */
+    hint?: string;
   },
   fallback: string,
 ): PhaseRunBranchError {
-  const err: PhaseRunBranchError = new Error(body.error ?? fallback);
+  const hint =
+    body.code === 'manual-only' || body.code === 'not-yet-earliest' || body.code === 'decision-undecided'
+      ? (body.hint ?? RUN_CONFLICT_HINTS[body.code])
+      : undefined;
+  const text = body.message ?? body.error ?? fallback;
+  const err: PhaseRunBranchError = new Error(hint !== undefined ? `${text} — ${hint}` : text);
   if (body.code !== undefined) err.code = body.code;
+  if (hint !== undefined) err.hint = hint;
   if (body.code === 'branch-dirty') {
     err.branch = body.branch;
     err.commitsAhead = body.commitsAhead;
+    err.base = body.base;
+  }
+  if (body.code === 'deps-unmerged') {
+    err.branches = Array.isArray(body.branches) ? body.branches : [];
     err.base = body.base;
   }
   return err;
@@ -2244,21 +2803,27 @@ function runConflictError(
  * below that, SWARMERY_PHASERUN_EFFORT and the engine default. Omitting it is
  * NOT "cheap": the daemon pins a default precisely because a `claude -p` with no
  * --effort runs at the CLI's xhigh, the deepest setting there is.
+ *
+ * `force` is the operator's "run it anyway" for ONE refusal, the
+ * `blocked-unchanged` 409; it is sent only when true, so every ordinary run
+ * keeps its exact wire shape.
  */
 export async function runEpicPhase(
   taskId: number,
   phaseId: number,
   model?: string,
   effort?: string,
+  force?: boolean,
 ): Promise<{ status: string; sessionUuid: string }> {
   if (MOCK) return { status: 'running', sessionUuid: 'mock-run-uuid' };
   // Built field by field so an unchosen one is ABSENT rather than empty. The API
   // treats absent and empty alike, but only absent says "I did not choose" in a
   // network log — and the two rungs below each key (the doc's header, then the
   // daemon's knob) are exactly what an absent key hands the decision to.
-  const payload: { model?: string; effort?: string } = {};
+  const payload: { model?: string; effort?: string; force?: true } = {};
   if (model !== undefined && model !== '') payload.model = model;
   if (effort !== undefined && effort !== '') payload.effort = effort;
+  if (force === true) payload.force = true;
   const init: RequestInit =
     Object.keys(payload).length === 0
       ? { method: 'POST' }
@@ -2267,21 +2832,22 @@ export async function runEpicPhase(
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         };
-  const res = await fetch(`/api/epics/${String(taskId)}/phases/${String(phaseId)}/run`, init);
+  const res = await apiFetch(`/api/epics/${String(taskId)}/phases/${String(phaseId)}/run`, init);
   if (!res.ok) {
     // Every 409 carries a `code`; the branch-holds-commits one additionally
     // carries structured escape-hatch data (`branch`, `commitsAhead`, `base`) the
     // caller turns into a "delete the branch" affordance. Both ride along on the
     // Error rather than being flattened into the message, which would force the
-    // UI to parse prose.
+    // UI to parse prose. `deps-unmerged` names its diverged `branches` the same way.
     const body = (await res.json().catch(() => ({}))) as {
       error?: string;
       code?: RunConflictCode;
       branch?: string;
       commitsAhead?: number;
       base?: string;
+      branches?: string[];
     };
-    throw runConflictError(body, `phase run failed (${String(res.status)})`);
+    throw runConflictError(body, t`phase run failed (${{ status: res.status }})`);
   }
   return (await res.json()) as { status: string; sessionUuid: string };
 }
@@ -2307,7 +2873,7 @@ export async function deletePhaseRunBranch(
   phaseId: number,
 ): Promise<{ deleted: boolean; branch: string }> {
   if (MOCK) return { deleted: true, branch: 'swarm/phase-mock' };
-  const res = await fetch(`/api/epics/${String(taskId)}/phases/${String(phaseId)}/branch`, {
+  const res = await apiFetch(`/api/epics/${String(taskId)}/phases/${String(phaseId)}/branch`, {
     method: 'DELETE',
   });
   if (!res.ok) {
@@ -2318,7 +2884,7 @@ export async function deletePhaseRunBranch(
       error?: string;
       code?: RunConflictCode;
     };
-    throw runConflictError(body, `branch delete failed (${String(res.status)})`);
+    throw runConflictError(body, t`branch delete failed (${{ status: res.status }})`);
   }
   return (await res.json()) as { deleted: boolean; branch: string };
 }
@@ -2338,7 +2904,7 @@ export async function deleteOrphanBranch(
   branch: string,
 ): Promise<{ deleted: boolean; branch: string }> {
   if (MOCK) return { deleted: true, branch };
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/epics/${String(taskId)}/orphan-branch?branch=${encodeURIComponent(branch)}`,
     { method: 'DELETE' },
   );
@@ -2347,7 +2913,7 @@ export async function deleteOrphanBranch(
       error?: string;
       code?: RunConflictCode;
     };
-    throw runConflictError(body, `orphan branch delete failed (${String(res.status)})`);
+    throw runConflictError(body, t`orphan branch delete failed (${{ status: res.status }})`);
   }
   return (await res.json()) as { deleted: boolean; branch: string };
 }
@@ -2358,12 +2924,12 @@ export async function cancelEpicPhaseRun(
   phaseId: number,
 ): Promise<{ status: string }> {
   if (MOCK) return { status: 'cancelling' };
-  const res = await fetch(`/api/epics/${String(taskId)}/phases/${String(phaseId)}/run/cancel`, {
+  const res = await apiFetch(`/api/epics/${String(taskId)}/phases/${String(phaseId)}/run/cancel`, {
     method: 'POST',
   });
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(body.error ?? `phase run cancel failed (${String(res.status)})`);
+    throw new Error(body.error ?? t`phase run cancel failed (${{ status: res.status }})`);
   }
   return (await res.json()) as { status: string };
 }
@@ -2391,7 +2957,7 @@ export async function runEpicPlan(
       agent: opts.agent ?? 'tech-lead',
       mode: opts.mode ?? 'auto',
     };
-  const res = await fetch(`/api/epics/${String(taskId)}/run`, {
+  const res = await apiFetch(`/api/epics/${String(taskId)}/run`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ agent: opts.agent ?? '', mode: opts.mode ?? 'auto' }),
@@ -2404,7 +2970,7 @@ export async function runEpicPlan(
       commitsAhead?: number;
       base?: string;
     };
-    throw runConflictError(body, `plan run failed (${String(res.status)})`);
+    throw runConflictError(body, t`plan run failed (${{ status: res.status }})`);
   }
   return (await res.json()) as {
     status: string;
@@ -2426,7 +2992,7 @@ export async function deletePlanRunBranch(
   taskId: number,
 ): Promise<{ deleted: boolean; branch: string }> {
   if (MOCK) return { deleted: true, branch: 'swarm/plan-mock' };
-  const res = await fetch(`/api/epics/${String(taskId)}/branch`, { method: 'DELETE' });
+  const res = await apiFetch(`/api/epics/${String(taskId)}/branch`, { method: 'DELETE' });
   if (!res.ok) {
     // Same enriched error the phase-scoped delete throws — the plan and phase
     // surfaces answer the same condition with the same `code` (runconflict.go),
@@ -2435,7 +3001,7 @@ export async function deletePlanRunBranch(
       error?: string;
       code?: RunConflictCode;
     };
-    throw runConflictError(body, `branch delete failed (${String(res.status)})`);
+    throw runConflictError(body, t`branch delete failed (${{ status: res.status }})`);
   }
   return (await res.json()) as { deleted: boolean; branch: string };
 }
@@ -2443,10 +3009,10 @@ export async function deletePlanRunBranch(
 /** POST /api/epics/{taskId}/run/cancel — 202 / 409 when idle. */
 export async function cancelEpicPlanRun(taskId: number): Promise<{ status: string }> {
   if (MOCK) return { status: 'cancelling' };
-  const res = await fetch(`/api/epics/${String(taskId)}/run/cancel`, { method: 'POST' });
+  const res = await apiFetch(`/api/epics/${String(taskId)}/run/cancel`, { method: 'POST' });
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(body.error ?? `plan run cancel failed (${String(res.status)})`);
+    throw new Error(body.error ?? t`plan run cancel failed (${{ status: res.status }})`);
   }
   return (await res.json()) as { status: string };
 }
@@ -2457,17 +3023,67 @@ export function fetchPlanDoc(taskId: number, path: string): Promise<PlanDoc> {
   return get(`/api/epics/${String(taskId)}/docs?path=${encodeURIComponent(path)}`);
 }
 
+/** What a plain-language retelling covers: one phase doc, its Completion
+ * Report, the plan README (+ spec), or the finished plan's reports. */
+export type PlainKind = 'phase' | 'phase-report' | 'plan' | 'plan-report';
+
+/** A retelling: `ready` with text, `missing` (not generated yet) or `empty`
+ * (the source has nothing to retell). */
+export interface PlainSummary {
+  status: 'ready' | 'missing' | 'empty';
+  text?: string;
+}
+
+function plainUrl(taskId: number, kind: PlainKind, path: string | null, lang: string): string {
+  const q = new URLSearchParams({ kind, lang });
+  if (path !== null) q.set('path', path);
+  return `/api/epics/${String(taskId)}/plain?${q.toString()}`;
+}
+
+/** GET /api/epics/{taskId}/plain — the cached retelling; never starts a run. */
+export function fetchPlainSummary(
+  taskId: number,
+  kind: PlainKind,
+  path: string | null,
+  lang: string,
+): Promise<PlainSummary> {
+  if (MOCK) return Promise.resolve({ status: 'missing' });
+  return get(plainUrl(taskId, kind, path, lang));
+}
+
+/** POST /api/epics/{taskId}/plain — the retelling, generated first when it is
+ * not cached (resolves once the headless run finishes). */
+export async function generatePlainSummary(
+  taskId: number,
+  kind: PlainKind,
+  path: string | null,
+  lang: string,
+): Promise<PlainSummary> {
+  if (MOCK) {
+    return {
+      status: 'ready',
+      text: t`This is a mock plain-language explanation. In the real dashboard Claude writes it from the plan doc.`,
+    };
+  }
+  const res = await apiFetch(plainUrl(taskId, kind, path, lang), { method: 'POST' });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error ?? t`plain-language summary failed: ${{ status: res.status }}`);
+  }
+  return (await res.json()) as PlainSummary;
+}
+
 /** PUT /api/epics/{taskId}/docs?path= {content} — overwrite a plan doc (backup). */
 export async function savePlanDoc(taskId: number, path: string, content: string): Promise<PlanDoc> {
   if (MOCK) return { path, content, backup: '.backups/mock/doc.md' };
-  const res = await fetch(`/api/epics/${String(taskId)}/docs?path=${encodeURIComponent(path)}`, {
+  const res = await apiFetch(`/api/epics/${String(taskId)}/docs?path=${encodeURIComponent(path)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ content }),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `save doc failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`save doc failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as PlanDoc;
 }
@@ -2483,14 +3099,50 @@ export async function togglePlanCheckbox(
   done: boolean,
 ): Promise<PlanDoc> {
   if (MOCK) return mockApi.togglePlanCheckbox(taskId, path, line, done);
-  const res = await fetch(`/api/epics/${String(taskId)}/docs?path=${encodeURIComponent(path)}`, {
+  const res = await apiFetch(`/api/epics/${String(taskId)}/docs?path=${encodeURIComponent(path)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ line, done }),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `toggle checkbox failed: ${String(res.status)}`);
+    throw new Error(data.error ?? t`toggle checkbox failed: ${{ status: res.status }}`);
+  }
+  return (await res.json()) as PlanDoc;
+}
+
+/** A criterion class marker (phase-run outcomes plan, D3): `[LAND]` is closed by
+ * landing the work (the daemon ticks it on merge), `[MANUAL]` only by a human. */
+export type CriterionClass = 'LAND' | 'MANUAL';
+
+/**
+ * PATCH /api/epics/{taskId}/docs?path= {line, class} — mark the criterion on that
+ * 0-based line `[LAND]` or `[MANUAL]` (`- [ ] push` → `- [ ] [LAND] push`); an
+ * existing marker is replaced. 422 when the line is not a criterion outside a
+ * code fence. Resolves to the fresh doc.
+ */
+export async function markPlanCriterion(
+  taskId: number,
+  path: string,
+  line: number,
+  cls: CriterionClass,
+): Promise<PlanDoc> {
+  if (MOCK) {
+    const doc = await mockApi.planDoc(taskId, path);
+    const lines = doc.content.split('\n');
+    const cur = lines[line];
+    if (cur !== undefined)
+      lines[line] = cur.replace(/^(\s*[-*]\s+\[[ xX]\]\s+)(?:\[(?:LAND|MANUAL)\]\s+)?/, `$1[${cls}] `);
+    return { ...doc, content: lines.join('\n') };
+  }
+  const res = await apiFetch(`/api/epics/${String(taskId)}/docs?path=${encodeURIComponent(path)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ line, class: cls }),
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error ?? t`mark criterion failed: ${{ status: res.status }}`);
   }
   return (await res.json()) as PlanDoc;
 }
@@ -2530,4 +3182,114 @@ export interface TrajectoryJudgment {
  * Returns [] when no judgments have been recorded yet. */
 export function fetchTrajectoryJudgments(sessionId: number): Promise<TrajectoryJudgment[]> {
   return get(`/api/analytics/trajectory-judgments?session=${String(sessionId)}`);
+}
+
+// --- vcs sign-in (phase 8) ---
+// The block keeps its own type import so it merges beside other phases'
+// additions to the import list at the top of this file.
+
+import type { VcsLoginErrorCode, VcsLoginPoll, VcsLoginStart, VcsTokenResult } from './api/types';
+
+/**
+ * A refused sign-in request, with the server's `code` and `hint` kept apart:
+ * the sign-in dialog shows a 409 `device-flow-unconfigured` hint (which env var
+ * to set) and a 422 `not-authenticated` as its own sentence. `code` is
+ * undefined for a body the daemon did not shape (a 400, a 5xx).
+ */
+export class VcsLoginError extends Error {
+  readonly status: number;
+  readonly code: VcsLoginErrorCode | undefined;
+  /** What the operator can do about it; '' when the server sent none. */
+  readonly hint: string;
+
+  constructor(status: number, body: { error?: string; code?: VcsLoginErrorCode; hint?: string }, fallback: string) {
+    super(body.error ?? `${fallback}: ${String(status)}`);
+    this.name = 'VcsLoginError';
+    this.status = status;
+    this.code = body.code;
+    this.hint = body.hint ?? '';
+  }
+}
+
+async function vcsLoginError(res: Response, fallback: string): Promise<VcsLoginError> {
+  const body = (await res.json().catch(() => ({}))) as ConstructorParameters<typeof VcsLoginError>[1];
+  return new VcsLoginError(res.status, body, fallback);
+}
+
+/**
+ * POST /api/projects/{id}/vcs/login {"method":"device"} → 202: open an OAuth
+ * device flow for the project's code host. Throws VcsLoginError: 409
+ * `device-flow-unconfigured` (no client id — `hint` names the env var) or
+ * `device-flow-disabled`, 422 `no-remote` / `provider-unknown`, 429
+ * `too-many-pending-logins`, 502 `device-flow-failed`.
+ */
+export async function startVcsLogin(projectId: number): Promise<VcsLoginStart> {
+  if (MOCK) return mockApi.startVcsLogin();
+  const res = await apiFetch(`/api/projects/${String(projectId)}/vcs/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ method: 'device' }),
+  });
+  if (!res.ok) throw await vcsLoginError(res, t`sign-in failed`);
+  return (await res.json()) as VcsLoginStart;
+}
+
+/**
+ * GET /api/projects/{id}/vcs/login/{loginId} → ONE poll step. Call it every
+ * `interval` seconds (the answer's own interval wins: the host may ask to slow
+ * down) until the status is not `pending`. On `ok` the daemon has stored the
+ * token. Throws VcsLoginError: 404 `login-not-found`, 502 `device-flow-failed`.
+ */
+export async function pollVcsLogin(projectId: number, loginId: string): Promise<VcsLoginPoll> {
+  if (MOCK) return mockApi.pollVcsLogin();
+  const res = await apiFetch(`/api/projects/${String(projectId)}/vcs/login/${encodeURIComponent(loginId)}`);
+  if (!res.ok) throw await vcsLoginError(res, t`sign-in poll failed`);
+  return (await res.json()) as VcsLoginPoll;
+}
+
+/**
+ * POST /api/projects/{id}/vcs/login {"method":"token","token":"…"} → 200: the
+ * daemon validates the token with the host first and stores it only when it is
+ * accepted. Throws VcsLoginError: 422 `not-authenticated` (rejected — nothing
+ * stored), 502 `token-unverified` (could not check — nothing stored).
+ */
+export async function submitVcsToken(projectId: number, token: string): Promise<VcsTokenResult> {
+  if (MOCK) return mockApi.submitVcsToken();
+  const res = await apiFetch(`/api/projects/${String(projectId)}/vcs/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ method: 'token', token }),
+  });
+  if (!res.ok) throw await vcsLoginError(res, t`token sign-in failed`);
+  return (await res.json()) as VcsTokenResult;
+}
+
+/**
+ * DELETE /api/projects/{id}/vcs/token → 204: the daemon forgets the token it
+ * holds for the project's host (its CLI falls back to the operator's own login).
+ */
+export async function deleteVcsToken(projectId: number): Promise<void> {
+  if (MOCK) return;
+  const res = await apiFetch(`/api/projects/${String(projectId)}/vcs/token`, { method: 'DELETE' });
+  if (!res.ok) throw await vcsLoginError(res, t`sign-out failed`);
+}
+
+// --- landing status (phase 7) ---
+
+/**
+ * POST /api/epics/{taskId}/phases/{phaseId}/landing/refresh — read the phase's
+ * PR/MR status now (the manual twin of the daemon's status poller) and return
+ * the phase's landing after the read: the stored `prStatus`, and `merged` +
+ * `landedAt` when the change request landed. Throws LandError: 404 unknown
+ * phase, 409 `no-change-request` (nothing opened yet), 422 with a manual
+ * `hint` when the code host could not be asked (`code` is
+ * PhaseLandingRefreshErrorCode).
+ */
+export async function refreshPhaseLanding(taskId: number, phaseId: number): Promise<PhaseLandResponse['landing']> {
+  if (MOCK) return mockApi.refreshPhaseLanding(taskId, phaseId);
+  const res = await apiFetch(`/api/epics/${String(taskId)}/phases/${String(phaseId)}/landing/refresh`, {
+    method: 'POST',
+  });
+  if (!res.ok) throw await landError(res, t`refresh failed`);
+  return (await res.json()) as PhaseLandResponse['landing'];
 }

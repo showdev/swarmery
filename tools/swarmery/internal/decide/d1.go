@@ -53,6 +53,11 @@ type D1Outcome struct {
 	Detail     string
 	DecisionID int64
 	Answer     string
+	// Asked: the classifier read the run, with confidence, as asking the
+	// operator a question (NotifyOperator for D1Question). An unsure
+	// NotifyOperator leaves it false — only an explicit question is one the
+	// operator can answer.
+	Asked bool
 }
 
 // Ambiguous is the only branch D1 is ever asked about: the run exited cleanly,
@@ -107,6 +112,7 @@ func (e *Engine) D1(ctx context.Context, in D1Input) D1Outcome {
 			a.Value, a.Confidence, thr, calibration(a), in.Done, in.Total)
 	case a.Value == D1Question:
 		out.Action = NotifyOperator
+		out.Asked = true
 		out.Detail = fmt.Sprintf("the run asked the operator a question (classifier %.2f): %d of %d criteria ticked — needs operator", a.Confidence, in.Done, in.Total)
 	case a.Value == D1Blocked:
 		out.Action = StampBlocked
@@ -174,7 +180,7 @@ func (t *D1Tracker) Observe(end string, done int) {
 		return
 	}
 	truth := D1TruthAfterContinuation(end, t.doneBefore, done)
-	if err := RecordGroundTruth(t.e.DB, t.pendingID, truth, t.e.now()); err != nil {
+	if err := RecordGroundTruth(t.e.DB, t.pendingID, truth, TruthObserved, t.e.now()); err != nil {
 		log.Printf("warning: decide: ground truth for decision %d: %v", t.pendingID, err)
 	}
 	t.pendingID = 0

@@ -122,6 +122,35 @@ because of you. Then:
 
 The [Retro reference](retro.md) explains every metric and advisor rule.
 
+### The auto mode permission check
+
+In auto mode, Claude Code clears every tool call with a permission check that runs
+on Claude's servers. When that check fails to answer, the call is refused with
+*"The server-side auto mode classifier gave no verdict"*, and after ten such
+answers in a row the turn stops by itself. The cause is outside swarmery and nothing
+here retries or resumes a session — the dashboard only makes the outage visible
+while it is happening:
+
+- **Overview** carries one line, *Auto mode permission check*: how many checks went
+  without a verdict in the last hour, in how many sessions, and when the last one
+  was. It reads *answering* when there were none.
+- Three or more within ten minutes raise **one alert in the Inbox** (*alerts* tab)
+  for the whole burst. It has no button: it closes on its own after thirty minutes
+  without a failed check. `SWARMERY_AUTOMODE_ALERT_MIN` changes the threshold
+  (default `3`; read when the daemon evaluates, once a minute).
+
+`GET /api/health` reports the same facts in `autoModeClassifier`:
+
+| Field | Meaning |
+|---|---|
+| `noVerdictLastHour` | Tool calls refused for want of a verdict in the last hour |
+| `sessionsLastHour` | Distinct sessions those calls belong to |
+| `lastAt` | Timestamp of the newest such call; `null` when there is none |
+| `alerting` | `true` while the `auto_mode_no_verdict` alert is open |
+
+The numbers are recomputed at most every 30 seconds, and a read that fails reports
+zeroes rather than failing the health endpoint.
+
 ## Learning
 
 | Tab | What it shows |
@@ -152,6 +181,25 @@ skills, commands and templates catalog), **Plugins** (a project's pack toggles),
 connectors), **Accounts** (your Claude accounts), **Notifications** (background
 toasts) and **Projects** (the project list). A project's own settings — pack toggles,
 archive, detach — are at `/p/<slug>/settings`.
+
+**Settings → Resources** is the shared resource pool every daemon-started run draws
+from: what is reserved and used right now, who holds it, the sessions the pool does
+not govern, recent refusals, and the settings themselves — the session cap, the
+test-worker and memory pools, each kind's share, the recommended preset and the
+change log. How the pool behaves is in the [resource pool guide](guide-resource-pool.md).
+
+**Settings → This machine → Daemon settings** lists every `SWARMERY_*` key the
+daemon reads, grouped by area. Each row shows its effective value, where that value
+comes from (**stored** by the dashboard, which overrides **env**, the daemon's
+environment, which overrides the built-in **default**) and when a change takes
+effect: **live** keys on their next read, **restart** keys only after a daemon
+restart (a banner then gives the restart command; there is no restart button).
+Editable keys get an inline editor that checks the value's type before saving, and
+**Reset** drops a stored value. Binaries, paths, trust settings and credentials
+(`CLAUDE_BIN`, for example) are locked — *set via environment only* — and a secret
+shows only set / unset. Pool-owned keys link to **Resources**, where they are
+edited. The change log sits below the list. Every key, its default and its reload
+mode is in the generated [settings catalogue](../settings.md).
 
 ## Search from anywhere
 

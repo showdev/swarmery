@@ -28,14 +28,14 @@ MARKETPLACE_REPO="atretyak1985/swarmery"
 WS_ROOT="${SWARMERY_WORKSPACE_ROOT:-$HOME/swarmery-workspace}"
 
 if [ -z "$SLUG" ]; then
-  echo "usage: init.sh <project-slug> [pack ...]        packs: uav-pack | iot-pack | web-pack | infra-pack | lsp-pack | claude-eng-pack | graft-pack | graphify-pack | architecture-pack | jira-pack | accounts-pack | design-pack"
+  echo "usage: init.sh <project-slug> [pack ...]        packs: uav-pack | iot-pack | web-pack | infra-pack | lsp-pack | claude-eng-pack | graft-pack | graphify-pack | architecture-pack | jira-pack | accounts-pack | design-pack | review-pack | swarmery-link | guard-pack"
   exit 1
 fi
 case "$SLUG" in
   *[!a-z0-9-]*) echo "✗ slug must be kebab-case ([a-z0-9-]): $SLUG"; exit 1;;
 esac
 for p in "${PACKS[@]:-}"; do
-  case "$p" in uav-pack|iot-pack|web-pack|lsp-pack|infra-pack|claude-eng-pack|graft-pack|graphify-pack|architecture-pack|jira-pack|accounts-pack|design-pack|"") ;; *) echo "✗ unknown pack: $p"; exit 1;; esac
+  case "$p" in uav-pack|iot-pack|web-pack|lsp-pack|infra-pack|claude-eng-pack|graft-pack|graphify-pack|architecture-pack|jira-pack|accounts-pack|design-pack|review-pack|swarmery-link|guard-pack|"") ;; *) echo "✗ unknown pack: $p"; exit 1;; esac
 done
 
 # ── delegate to the control-plane binary when present ──────────────
@@ -106,7 +106,8 @@ else
   "domainTerms": { "product": "TODO: one line about the product" },
   "stack": {},
   "commitScopes": [],
-  "enabledPacks": [${packs_json}]
+  "enabledPacks": [${packs_json}],
+  "quality": { "level": "auto" }
 }
 EOF
   echo "✓ .claude/project.json — FILL IN the TODO fields (agents read this at runtime)"

@@ -31,13 +31,30 @@ func TestCheck(t *testing.T) {
 			// THE case this package exists for: the doc asked to be graded, the grade
 			// never landed, and the phase used to read as done anyway.
 			name:      "criteria met, verification asked for, no verdict",
-			in:        Input{CriteriaDone: 5, CriteriaTotal: 5, VerifyMode: "normal"},
+			in:        Input{CriteriaDone: 5, CriteriaTotal: 5, VerifyMode: "normal", Dispatched: true},
 			want:      StateUnverified,
 			wantWords: "no verdict",
 		},
 		{
+			// Mid-run: the executor ticked the last criterion, the verifier has not
+			// graded yet and run_ended_at is unset. Dispatched, not Ran, is what
+			// holds it — the phase must not unblock its dependents here.
+			name:      "dispatched, not yet ended, no verdict",
+			in:        Input{CriteriaDone: 5, CriteriaTotal: 5, VerifyMode: "strict", Dispatched: true, Ran: false},
+			want:      StateUnverified,
+			wantWords: "no verdict",
+		},
+		{
+			// Worked through by hand, an interactive session or a plan run: no
+			// verifier can ever grade it and Verify again has no run branch, so a
+			// missing verdict is not a debt the operator could pay.
+			name: "never dispatched, verification asked for, no verdict",
+			in:   Input{CriteriaDone: 5, CriteriaTotal: 5, VerifyMode: "strict"},
+			want: StateComplete,
+		},
+		{
 			name:      "criteria met, verification could not conclude",
-			in:        Input{CriteriaDone: 5, CriteriaTotal: 5, VerifyMode: "strict", VerifyVerdict: VerdictInconclusive},
+			in:        Input{CriteriaDone: 5, CriteriaTotal: 5, VerifyMode: "strict", VerifyVerdict: VerdictInconclusive, Dispatched: true},
 			want:      StateUnverified,
 			wantWords: "could not conclude",
 		},
@@ -100,8 +117,8 @@ func TestCheck(t *testing.T) {
 // and an infra hiccup reads as a real test failure, which is the distinction
 // verify.ParseVerdict's bias-to-reject exists to protect.
 func TestUnverifiedIsDistinctFromCompleteAndIncomplete(t *testing.T) {
-	unverified := Check(Input{CriteriaDone: 3, CriteriaTotal: 3, VerifyMode: "normal"})
-	complete := Check(Input{CriteriaDone: 3, CriteriaTotal: 3, VerifyMode: "normal", VerifyVerdict: VerdictPass})
+	unverified := Check(Input{CriteriaDone: 3, CriteriaTotal: 3, VerifyMode: "normal", Dispatched: true})
+	complete := Check(Input{CriteriaDone: 3, CriteriaTotal: 3, VerifyMode: "normal", VerifyVerdict: VerdictPass, Dispatched: true})
 	incomplete := Check(Input{CriteriaDone: 1, CriteriaTotal: 3, VerifyMode: "normal"})
 
 	if unverified.State == complete.State {
@@ -121,6 +138,13 @@ func TestVerificationRequired(t *testing.T) {
 	for mode, want := range map[string]bool{"": false, "off": false, "normal": true, "strict": true} {
 		if got := (Input{VerifyMode: mode}).VerificationRequired(); got != want {
 			t.Errorf("VerificationRequired(%q) = %v, want %v", mode, got, want)
+		}
+		// Asking is not owing: only a dispatched phase can be graded.
+		if (Input{VerifyMode: mode}).VerificationOwed() {
+			t.Errorf("VerificationOwed(%q) without Dispatched = true", mode)
+		}
+		if got := (Input{VerifyMode: mode, Dispatched: true}).VerificationOwed(); got != want {
+			t.Errorf("VerificationOwed(%q, dispatched) = %v, want %v", mode, got, want)
 		}
 	}
 }
@@ -224,6 +248,7 @@ func TestCheck_OneGateManyReasons(t *testing.T) {
 		VerifyMode:       "strict", // asked to be graded, never was
 		CompletionReport: "",       // and, having run, never reported
 		Ran:              true,
+		Dispatched:       true,
 		ClosureRequired:  true,
 	})
 	if got.Complete() {
@@ -243,7 +268,7 @@ func TestCheck_OneGateManyReasons(t *testing.T) {
 func TestUnreportedIsDistinctFromUnverified(t *testing.T) {
 	report := "Shipped the retry budget in internal/dispatch/service.go; make test green."
 	unverified := Check(Input{CriteriaDone: 1, CriteriaTotal: 1, VerifyMode: "normal",
-		CompletionReport: report, Ran: true, ClosureRequired: true})
+		CompletionReport: report, Ran: true, Dispatched: true, ClosureRequired: true})
 	unreported := Check(Input{CriteriaDone: 1, CriteriaTotal: 1, VerifyMode: "off",
 		CompletionReport: "", Ran: true, ClosureRequired: true})
 	if unverified.State == unreported.State {
@@ -251,5 +276,167 @@ func TestUnreportedIsDistinctFromUnverified(t *testing.T) {
 	}
 	if unverified.State != StateUnverified || unreported.State != StateUnreported {
 		t.Errorf("states are swapped: %q / %q", unverified.State, unreported.State)
+	}
+}
+
+// D20: the latest review round incomplete ⇒ unverified with the review-incomplete
+// reason, whoever ran the phase; accepted as is, or a D21 legacy phase ⇒ no hold.
+func TestReviewIncompleteHold(t *testing.T) {
+	base := Input{CriteriaDone: 3, CriteriaTotal: 3, ReviewHold: "round 2: review-incomplete: reviewer-timed-out"}
+	r := Check(base)
+	if r.State != StateUnverified || len(r.Reasons) != 1 || !strings.HasPrefix(r.Reasons[0], "review-incomplete: ") ||
+		!strings.Contains(r.Reasons[0], "reviewer-timed-out") {
+		t.Fatalf("incomplete review = %+v, want unverified with the review-incomplete reason", r)
+	}
+	if !r.HoldsPlanBack(base) {
+		t.Error("an incomplete review does not hold the plan back")
+	}
+
+	accepted := base
+	accepted.ReviewAccepted = true
+	if r := Check(accepted); !r.Complete() {
+		t.Errorf("accepted as is = %+v, want complete", r)
+	}
+	legacy := base
+	legacy.LegacyReview = true
+	if r := Check(legacy); !r.Complete() {
+		t.Errorf("legacy review = %+v, want complete", r)
+	}
+	none := base
+	none.ReviewHold = "  "
+	if r := Check(none); !r.Complete() {
+		t.Errorf("no hold = %+v, want complete", r)
+	}
+	// Criteria still open: incomplete wins, the review reason is not reached.
+	open := base
+	open.CriteriaDone = 1
+	if r := Check(open); r.State != StateIncomplete {
+		t.Errorf("open criteria = %+v, want incomplete", r)
+	}
+}
+
+// An open review decision holds a phase even when its latest round is complete
+// (a FAIL at round 2 waits on the operator); legacy is exempt; the SQL value
+// decodes into the two fields.
+func TestReviewDecisionOpenHolds(t *testing.T) {
+	in := Input{CriteriaDone: 1, CriteriaTotal: 1, ReviewDecisionOpen: "D-4"}
+	r := Check(in)
+	if r.State != StateUnverified || len(r.Reasons) != 1 || !strings.Contains(r.Reasons[0], "review decision D-4 is open") {
+		t.Fatalf("open decision = %+v", r)
+	}
+	in.LegacyReview = true
+	if !Check(in).Complete() {
+		t.Error("a legacy phase is held by a review decision")
+	}
+	held := Input{CriteriaDone: 1, CriteriaTotal: 1, ReviewHold: "round 1: x", ReviewDecisionOpen: "D-4"}
+	if r := Check(held); len(r.Reasons) != 1 || !strings.Contains(r.Reasons[0], "(decision D-4 is open)") {
+		t.Errorf("hold + open decision = %+v, want one reason naming the decision", r)
+	}
+	for v, want := range map[string]struct {
+		open     string
+		accepted bool
+	}{
+		"open:D-4": {"D-4", false}, "accepted:D-4": {"", true}, "answered:D-4": {"", false}, "": {"", false},
+	} {
+		if open, accepted := ParseReviewDecision(v); open != want.open || accepted != want.accepted {
+			t.Errorf("ParseReviewDecision(%q) = (%q, %v), want (%q, %v)", v, open, accepted, want.open, want.accepted)
+		}
+	}
+}
+
+// D-3: the dependency gate counts only what a run can close. Open [MANUAL] hand
+// checks do not hold a dependent back; an open [LAND] (the merge) does; and the
+// verification and review conditions are Check's own, unchanged.
+func TestDependencySatisfied(t *testing.T) {
+	ticked := func(mut func(*Input)) Input {
+		in := Input{CriteriaDone: 3, CriteriaTotal: 3}
+		if mut != nil {
+			mut(&in)
+		}
+		return in
+	}
+	cases := []struct {
+		name string
+		in   Input
+		want bool
+	}{
+		{"all ticked", ticked(nil), true},
+		{"only [MANUAL] open", ticked(func(in *Input) { in.CriteriaDone, in.ManualOpen = 1, 2 }), true},
+		// The doc carries 1 [LAND] + 1 [MANUAL] open: the LAND is not counted.
+		{"[LAND] open beside [MANUAL]", ticked(func(in *Input) { in.CriteriaDone, in.ManualOpen = 1, 1 }), false},
+		// [LAND] and executable criteria are both "not [MANUAL]" here.
+		{"[LAND] or executable open", ticked(func(in *Input) { in.CriteriaDone = 2 }), false},
+		{"no criteria", Input{}, false},
+		{"no criteria, manual count garbage", Input{ManualOpen: 3}, false},
+		{"legacy board task", Input{LegacyDone: true}, true},
+		// The verification half is Check's: owed and absent or inconclusive ⇒ no.
+		{"verify owed, no verdict", ticked(func(in *Input) {
+			in.CriteriaDone, in.ManualOpen = 2, 1
+			in.VerifyMode, in.Dispatched = "normal", true
+		}), false},
+		{"verify owed, inconclusive", ticked(func(in *Input) {
+			in.CriteriaDone, in.ManualOpen = 2, 1
+			in.VerifyMode, in.VerifyVerdict, in.Dispatched = "strict", VerdictInconclusive, true
+		}), false},
+		{"verify owed, pass", ticked(func(in *Input) {
+			in.CriteriaDone, in.ManualOpen = 2, 1
+			in.VerifyMode, in.VerifyVerdict, in.Dispatched = "normal", VerdictPass, true
+		}), true},
+		// D5: a graded FAIL is completed work with a blocker beside it.
+		{"verify owed, graded fail", ticked(func(in *Input) {
+			in.CriteriaDone, in.ManualOpen = 2, 1
+			in.VerifyMode, in.VerifyVerdict, in.Dispatched = "normal", VerdictFail, true
+		}), true},
+		{"verify asked, never dispatched", ticked(func(in *Input) {
+			in.CriteriaDone, in.ManualOpen = 2, 1
+			in.VerifyMode = "normal"
+		}), true},
+		{"review held", ticked(func(in *Input) {
+			in.ManualOpen, in.CriteriaDone = 1, 2
+			in.ReviewHold = "round 1: complete: false"
+		}), false},
+		{"review decision open", ticked(func(in *Input) { in.ReviewDecisionOpen = "D-4" }), false},
+		// The closure conditions never apply to the START question.
+		{"report empty, closure on, ran", ticked(func(in *Input) {
+			in.ClosureRequired, in.Ran, in.CompletionReport = true, true, ""
+		}), true},
+		// D-5 `release`: a skipped phase whose dependents were released satisfies
+		// them whatever its criteria, verdict or review say.
+		{"skipped, dependents released", Input{CriteriaDone: 0, CriteriaTotal: 4, SkipReleased: true}, true},
+		{"skipped, released, verify owed and absent", Input{
+			CriteriaTotal: 2, SkipReleased: true, VerifyMode: "normal", Dispatched: true,
+		}, true},
+		{"skipped without release is the plain rule", Input{CriteriaDone: 1, CriteriaTotal: 4}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := DependencySatisfied(c.in); got != c.want {
+				t.Errorf("DependencySatisfied(%+v) = %v, want %v", c.in, got, c.want)
+			}
+		})
+	}
+
+	// Check never reads SkipReleased: a skipped phase is not complete.
+	if Check(Input{CriteriaTotal: 4, SkipReleased: true}).Complete() {
+		t.Error("Check called a skipped phase complete")
+	}
+
+	// Check itself is untouched by ManualOpen: a hand check open is not complete.
+	if Check(Input{CriteriaDone: 2, CriteriaTotal: 3, ManualOpen: 1}).Complete() {
+		t.Error("Check called a phase with an open [MANUAL] criterion complete")
+	}
+}
+
+func TestDependencyCriteriaMet(t *testing.T) {
+	for _, c := range []struct {
+		done, manual, total int
+		want                bool
+	}{
+		{3, 0, 3, true}, {1, 2, 3, true}, {2, 0, 3, false}, {1, 1, 3, false},
+		{0, 0, 0, false}, {0, 2, 0, false}, {3, -1, 3, true}, {2, -1, 3, false},
+	} {
+		if got := DependencyCriteriaMet(c.done, c.manual, c.total); got != c.want {
+			t.Errorf("DependencyCriteriaMet(%d, %d, %d) = %v, want %v", c.done, c.manual, c.total, got, c.want)
+		}
 	}
 }

@@ -82,21 +82,20 @@ func TestTermAccountQueryGates(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		c, _, err := websocket.Dial(ctx, termAccountWSURL(srv, "nabu-org"), &websocket.DialOptions{
-			HTTPHeader: localOrigin(srv),
+			HTTPHeader:   localOrigin(srv),
+			Subprotocols: termSessionProtocols(),
 		})
 		if err != nil {
 			t.Fatalf("dial should have upgraded for a known account: %v", err)
 		}
 		defer c.Close(websocket.StatusNormalClosure, "")
+		readTermHello(t, ctx, c)
 		if err := c.Write(ctx, websocket.MessageBinary, []byte("ping\n")); err != nil {
 			t.Fatalf("write: %v", err)
 		}
-		typ, data, err := c.Read(ctx)
-		if err != nil {
-			t.Fatalf("read echo: %v", err)
-		}
-		if typ != websocket.MessageBinary || !strings.Contains(string(data), "ping") {
-			t.Errorf("echo = (%v, %q), want a binary 'ping'", typ, data)
+		data := readTermBinary(t, ctx, c)
+		if !strings.Contains(string(data), "ping") {
+			t.Errorf("echo = %q, want a binary 'ping'", data)
 		}
 	})
 
@@ -113,7 +112,8 @@ func TestTermAccountQueryGates(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			c, _, err := websocket.Dial(ctx, tc.url, &websocket.DialOptions{
-				HTTPHeader: localOrigin(srv),
+				HTTPHeader:   localOrigin(srv),
+				Subprotocols: termSessionProtocols(),
 			})
 			if err == nil {
 				c.Close(websocket.StatusNormalClosure, "")

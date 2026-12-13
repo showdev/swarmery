@@ -12,16 +12,12 @@
 // is gone (the source line replaced it), and the fence moved with it: every
 // origin must still render.
 //
-// The web app ships no committed test runner (CI is `npm run build` only, and
-// the Go coverage gate excludes web/), so this suite is dev-only. Run it with
-//   npx vitest run --environment jsdom src/workspace/TaskCard.test.tsx
-// after fetching the runner on demand:
-//   npm i --no-save vitest jsdom @testing-library/react @testing-library/dom
-// (none of them are committed dependencies). web/tsconfig.json EXCLUDES
-// *.test.tsx, so `npm run build` does NOT type-check this file — check it
-// explicitly with `npx tsc --noEmit --project tsconfig.json <file>` if in doubt.
+// Runs with the rest of the web suite: `npm test` (vitest, also a swarmery-ci
+// step). On its own: `npx vitest run src/workspace/TaskCard.test.tsx`.
+// web/tsconfig.json EXCLUDES *.test.tsx, and vitest transpiles without type
+// checking, so NOTHING type-checks this file — treat its types as documentation.
 
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '../test/render';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BoardTask, TaskOrigin } from '../api/types';
@@ -98,10 +94,10 @@ describe('TaskCard source line', () => {
     expect(link.getAttribute('data-tip')).toBe('add waypoint editing');
   });
 
-  it('links a plan card to its project plan list', () => {
+  it('links a plan card to that one plan (canonical /p/<slug>/plans/<externalId>)', () => {
     renderCard({ planExternalId: '2026-07-18-plan-doc-lifecycle', projectSlug: 'swarmery' });
     const link = screen.getByText('plan 2026-07-18-plan-doc-lifecycle');
-    expect(link.getAttribute('href')).toBe('/p/swarmery/plans');
+    expect(link.getAttribute('href')).toBe('/p/swarmery/plans/2026-07-18-plan-doc-lifecycle');
   });
 
   it('renders a verify-fix card without throwing, and names what it repairs', () => {
@@ -118,7 +114,7 @@ describe('TaskCard source line', () => {
   // Enumerated explicitly: adding a member to TaskOrigin must not be able to
   // crash the renderer, which is exactly what the Record this replaced did.
   it('renders every origin in the union without throwing', () => {
-    const origins: TaskOrigin[] = ['manual', 'session', 'llm', 'verify-fix'];
+    const origins: TaskOrigin[] = ['manual', 'session', 'llm', 'verify-fix', 'github'];
     for (const origin of origins) {
       expect(() => renderCard({ origin, originSessionId: origin === 'manual' ? null : 5 })).not.toThrow();
       cleanup();
@@ -128,6 +124,50 @@ describe('TaskCard source line', () => {
   it('shows the card age next to its source', () => {
     renderCard({ createdAt: new Date(Date.now() - 12 * 86_400_000).toISOString() });
     expect(screen.getByText('· 12d')).toBeDefined();
+  });
+});
+
+// The GitHub inbox (internal/ghinbox) mints one card per issue / PR, labelled
+// github:<owner>/<repo>#<n>, and returns it to the inbox marked new-comment when
+// someone comments again.
+describe('TaskCard GitHub inbox card', () => {
+  const ghCard: Partial<BoardTask> = {
+    origin: 'github',
+    boardColumn: 'triage',
+    title: 'Issue octo/widgets#12: crash',
+    labels: ['github:octo/widgets#12', 'new-comment'],
+  };
+
+  it('links the github: label chip to the item, in a new tab, without opening the card', () => {
+    const onOpen = vi.fn();
+    renderCard(ghCard, { onOpen });
+    const chip = screen.getByText('github:octo/widgets#12');
+    expect(chip.tagName).toBe('A');
+    expect(chip.getAttribute('href')).toBe('https://github.com/octo/widgets/issues/12');
+    expect(chip.getAttribute('target')).toBe('_blank');
+    expect(chip.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(chip.getAttribute('aria-label')).toBe('open octo/widgets#12 on GitHub');
+    chip.addEventListener('click', (e) => e.preventDefault()); // jsdom: no navigation
+    chip.click();
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it('shows the new-comment marker in the inbox instead of a plain new-comment chip', () => {
+    renderCard(ghCard);
+    expect(screen.getByText('● new comment')).toBeDefined();
+    expect(screen.queryByText('new-comment')).toBeNull();
+    expect(screen.getByText('from GitHub')).toBeDefined();
+  });
+
+  it('drops the marker once the card has left the inbox', () => {
+    renderCard({ ...ghCard, boardColumn: 'todo' });
+    expect(screen.queryByText('● new comment')).toBeNull();
+    expect(screen.queryByText('new-comment')).toBeNull();
+  });
+
+  it('leaves an ordinary label a plain chip', () => {
+    renderCard({ labels: ['jira-ticket'] });
+    expect(screen.getByText('jira-ticket').tagName).toBe('SPAN');
   });
 });
 
@@ -223,6 +263,72 @@ describe('TaskCard stale', () => {
     renderCard({ origin: 'session', staleAfter: inDays(11) });
     expect(screen.queryByText(/^archived/)).toBeNull();
     expect(cardRoot().className).not.toContain('opacity-60');
+  });
+});
+
+describe('TaskCard id chip', () => {
+  // The chip reads navigator.clipboard and document.execCommand; both are swapped
+  // per test, so put the originals back or they leak into every later test.
+  const realClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  const realExecCommand = document.execCommand;
+  afterEach(() => {
+    if (realClipboard) Object.defineProperty(navigator, 'clipboard', realClipboard);
+    else Reflect.deleteProperty(navigator, 'clipboard');
+    document.execCommand = realExecCommand;
+  });
+
+  it('copies the id and does not open the card', () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    const onOpen = vi.fn();
+    renderCard({ externalId: 'T-a1b2c3' }, { onOpen });
+
+    screen.getByRole('button', { name: 'copy id: T-a1b2c3' }).click();
+
+    expect(writeText).toHaveBeenCalledWith('T-a1b2c3');
+    expect(onOpen).not.toHaveBeenCalled();
+    // The id is the readout, not just a control label — it must stay visible
+    // through the confirmation, not swap out for "copied".
+    expect(screen.getByText('T-a1b2c3')).toBeDefined();
+  });
+
+  // Both paths failing used to be a silent no-op — the dead button the chip
+  // exists to replace. It must say so, visibly and to a screen reader.
+  it('shows and announces a failed copy', async () => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: vi.fn().mockRejectedValue(new Error('denied')) },
+      configurable: true,
+    });
+    document.execCommand = vi.fn().mockReturnValue(false);
+    renderCard({ externalId: 'T-a1b2c3' });
+
+    screen.getByRole('button', { name: 'copy id: T-a1b2c3' }).click();
+
+    await waitFor(() => expect(screen.getByText('copy failed')).toBeDefined());
+    expect(screen.getByText('✕')).toBeDefined();
+  });
+
+  // The legacy fallback focuses an off-screen textarea; removing it must hand
+  // focus back to the chip, not drop it to <body>.
+  it('keeps focus on the chip through the fallback copy', async () => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    document.execCommand = vi.fn().mockReturnValue(true);
+    // jsdom's select() leaves focus alone; a browser's moves it into the textarea,
+    // which is what strands focus on <body> once the textarea is removed.
+    const select = vi
+      .spyOn(HTMLTextAreaElement.prototype, 'select')
+      .mockImplementation(function (this: HTMLTextAreaElement) {
+        this.focus();
+      });
+    renderCard({ externalId: 'T-a1b2c3' });
+    const chip = screen.getByRole('button', { name: 'copy id: T-a1b2c3' });
+    chip.focus();
+
+    chip.click();
+
+    await waitFor(() => expect(screen.getByText('copied')).toBeDefined());
+    expect(document.activeElement).toBe(chip);
+    select.mockRestore();
   });
 });
 

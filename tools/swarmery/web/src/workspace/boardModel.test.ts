@@ -3,18 +3,16 @@
 // phase 1: source line, attention signal, stale), and the inbox amnesty.
 // Pure logic, no DOM.
 //
-// The web app ships no committed test runner (CI is `npm run build` only, and
-// the Go coverage gate excludes web/), so this suite is dev-only: run it with
-//   npx vitest run src/workspace/boardModel.test.ts
-// (vitest is fetched on demand; it is intentionally NOT a committed dependency).
-// web/tsconfig.json EXCLUDES *.test.ts, so `npm run build` does NOT type-check
-// this file — check it explicitly with
-//   npx tsc --noEmit --project tsconfig.json src/workspace/boardModel.test.ts
-// or trust the runner, which type-errors as runtime failures.
+// Runs with the rest of the web suite: `npm test` (vitest, also a swarmery-ci
+// step). On its own: `npx vitest run src/workspace/boardModel.test.ts`.
+// web/tsconfig.json EXCLUDES *.test.ts, and vitest transpiles without type
+// checking, so NOTHING type-checks this file — treat its types as documentation.
 
 import { describe, expect, it } from 'vitest';
 import type { BoardColumn, BoardTask, BoardTaskSource } from '../api/types';
 import {
+  ACCOUNT_PAUSE_PREFIX,
+  accountPauseKind,
   ageLabel,
   amnestyBefore,
   amnestyCandidates,
@@ -25,8 +23,11 @@ import {
   compareDispatchOrder,
   DEP_BLOCK_PREFIX,
   filterTasks,
+  githubItem,
+  hasNewComment,
   idleSince,
   inboxTtlMs,
+  isAccountPause,
   isExpired,
   isQuotaWait,
   isStale,
@@ -252,12 +253,12 @@ describe('sourceLine', () => {
     expect(line.tip).toBe('spawned by verification to repair T-12');
   });
 
-  it('links a plan card to its project plan list', () => {
+  it('links a plan card to that one plan by its external id', () => {
     const line = sourceLine(
       makeTask({ origin: 'manual', planExternalId: '2026-07-18-plan-doc-lifecycle', projectSlug: 'swarmery' }),
     );
     expect(line.text).toBe('plan 2026-07-18-plan-doc-lifecycle');
-    expect(line.target).toEqual({ kind: 'plans', slug: 'swarmery' });
+    expect(line.target).toEqual({ kind: 'plans', slug: 'swarmery', externalId: '2026-07-18-plan-doc-lifecycle' });
   });
 
   it('drops the plan link, not the prose, when the card has no project slug', () => {
@@ -391,6 +392,49 @@ describe('attentionSignal', () => {
     const long = makeTask({ dispatchError: `${QUOTA_WAIT_PREFIX}${'x'.repeat(200)}` });
     expect(attentionSignal(long)?.text.endsWith('…')).toBe(true);
     expect(isQuotaWait(makeTask({ dispatchError: 'worktree missing' }))).toBe(false);
+  });
+
+  it('reads an account pause as a wait, not a failure — both kinds', () => {
+    // The text after the prefix is runcore.AccountBreakerError.Error().
+    const auth =
+      "account work is paused (auth): Claude refused this account's access, since 2026-09-30T12:00:00Z";
+    const quota =
+      'account work is paused (quota): this account has hit a Claude usage limit, since 2026-09-30T12:00:00Z, resets 2026-09-30T17:00:00Z';
+    for (const [why, kind] of [
+      [auth, 'auth'],
+      [quota, 'quota'],
+    ] as const) {
+      const paused = makeTask({ boardColumn: 'todo', dispatchError: `${ACCOUNT_PAUSE_PREFIX}${why}` });
+      expect(isAccountPause(paused)).toBe(true);
+      expect(accountPauseKind(paused)).toBe(kind);
+      // An account pause is not a quota wait: the two prefixes stay apart.
+      expect(isQuotaWait(paused)).toBe(false);
+      const signal = attentionSignal(paused);
+      expect(signal?.tone).toBe('warn');
+      expect(signal?.text.startsWith('account paused: ')).toBe(true);
+      expect(signal?.text.startsWith('dispatch error')).toBe(false);
+      // Both messages run past the clip; the full text stays in the tip.
+      expect(signal?.text.endsWith('…')).toBe(true);
+      expect(signal?.tip).toBe(`${ACCOUNT_PAUSE_PREFIX}${why}`);
+    }
+    // A pause short enough to fit is shown whole.
+    const short = makeTask({ dispatchError: `${ACCOUNT_PAUSE_PREFIX}account work is paused (auth)` });
+    expect(attentionSignal(short)).toEqual({
+      text: 'account paused: account work is paused (auth)',
+      tone: 'warn',
+      tip: `${ACCOUNT_PAUSE_PREFIX}account work is paused (auth)`,
+    });
+    // Not a pause at all, and a pause whose message this model does not know.
+    expect(isAccountPause(makeTask({ dispatchError: 'worktree missing' }))).toBe(false);
+    expect(accountPauseKind(makeTask({ dispatchError: 'worktree missing' }))).toBeNull();
+    const reworded = makeTask({ dispatchError: `${ACCOUNT_PAUSE_PREFIX}work is on hold` });
+    expect(accountPauseKind(reworded)).toBeNull();
+    expect(attentionSignal(reworded)?.tone).toBe('warn');
+    // The kind is read from the head of the message only, never from its tail.
+    const tail = makeTask({
+      dispatchError: `${ACCOUNT_PAUSE_PREFIX}account work is paused (quota): see account x is paused (auth)`,
+    });
+    expect(accountPauseKind(tail)).toBe('quota');
   });
 
   it('reads a passing verdict as no signal at all', () => {
@@ -871,6 +915,34 @@ describe('needsMe', () => {
     expect(needsMe({ ...waiting, boardColumn: 'in_review' })).toBe(true);
   });
 
+  it('does not match a quota-kind account pause — the breaker closes at the reset time', () => {
+    const paused = makeTask({
+      boardColumn: 'todo',
+      dispatchError: `${ACCOUNT_PAUSE_PREFIX}account work is paused (quota): this account has hit a Claude usage limit, since 2026-09-30T12:00:00Z, resets 2026-09-30T17:00:00Z`,
+    });
+    expect(needsMe(paused)).toBe(false);
+    expect(attentionSignal(paused)?.tone).toBe('warn');
+    // A paused card that ALSO wants review still needs me.
+    expect(needsMe({ ...paused, boardColumn: 'in_review' })).toBe(true);
+  });
+
+  it('matches an auth-kind account pause — only a login or a probe reopens the account', () => {
+    const paused = makeTask({
+      boardColumn: 'todo',
+      dispatchError: `${ACCOUNT_PAUSE_PREFIX}account work is paused (auth): Claude login required for this account, since 2026-09-30T12:00:00Z`,
+    });
+    expect(needsMe(paused)).toBe(true);
+    // Needing the operator does not make it a failure: the card itself is fine.
+    expect(attentionSignal(paused)?.tone).toBe('warn');
+  });
+
+  it('reads an account pause of an unknown kind as a wait', () => {
+    // A reworded Go message must not flood "needs me" with every card of the
+    // account; the Inbox alert for the open breaker still asks for the operator.
+    const paused = makeTask({ boardColumn: 'todo', dispatchError: `${ACCOUNT_PAUSE_PREFIX}work is on hold` });
+    expect(needsMe(paused)).toBe(false);
+  });
+
   it('ignores a done or archived card that once failed', () => {
     // laneOf is null for the history columns, but the verdict arm does not read
     // the lane — a landed card keeps its FAIL verdict on the row, so this is the
@@ -1015,5 +1087,36 @@ describe('isExpired vs isStale', () => {
     const never = makeTask({ staleAfter: null });
     expect(isExpired(never, now)).toBe(false);
     expect(isStale(never, now)).toBe(false);
+  });
+});
+
+describe('GitHub inbox labels', () => {
+  it('parses a github:<owner>/<repo>#<n> label into its item', () => {
+    expect(githubItem('github:octo/widgets.js#12')).toEqual({
+      slug: 'octo/widgets.js',
+      number: 12,
+      url: 'https://github.com/octo/widgets.js/issues/12',
+    });
+  });
+
+  it('is null for every other label', () => {
+    const others = [
+      'jira-ticket',
+      'new-comment',
+      'github:octo#1',
+      'github:octo/w#0',
+      'github:../w#1',
+      'github:o/w#1x',
+      'github:o/w/x#1',
+    ];
+    for (const l of others) {
+      expect(githubItem(l)).toBeNull();
+    }
+  });
+
+  it('shows the new-comment marker only on an inbox card carrying it', () => {
+    expect(hasNewComment({ boardColumn: 'triage', labels: ['github:o/r#1', 'new-comment'] })).toBe(true);
+    expect(hasNewComment({ boardColumn: 'triage', labels: ['github:o/r#1'] })).toBe(false);
+    expect(hasNewComment({ boardColumn: 'in_review', labels: ['new-comment'] })).toBe(false);
   });
 });

@@ -125,9 +125,6 @@ func TestRouteActive_ResolveEffortLadder(t *testing.T) {
 			if err != nil || got != tc.want {
 				t.Errorf("resolveEffort = %q, %v; want %q", got, err, tc.want)
 			}
-			if r := effortRung(tc.choice, tc.doc, tc.routed); (r == route.RungRoute) != (tc.want == "low") {
-				t.Errorf("effortRung = %q disagrees with the ladder's %q", r, tc.want)
-			}
 		})
 	}
 }
@@ -188,8 +185,8 @@ func TestRouteActive_EffortLadderThroughStart(t *testing.T) {
 	}
 }
 
-// applied is true when the router's model OR effort ran; won_rung is the model
-// rung only. A run whose request pinned both records the decision unapplied.
+// applied is true only when the router's model ran (won_rung = route): a route
+// effort under a request-pinned model is not an applied route.
 func TestRouteActive_AppliedAndWonRung(t *testing.T) {
 	quietKnobs(t)
 	for _, tc := range []struct {
@@ -198,7 +195,7 @@ func TestRouteActive_AppliedAndWonRung(t *testing.T) {
 		rung                string
 	}{
 		{"router owns both", "", "", 1, route.RungRoute},
-		{"request model, route effort", "sonnet", "", 1, route.RungRequest},
+		{"request model, route effort", "sonnet", "", 0, route.RungRequest},
 		{"route model, request effort", "", "max", 1, route.RungRoute},
 		{"request owns both", "sonnet", "max", 0, route.RungRequest},
 	} {
@@ -275,19 +272,44 @@ func TestRouteHaiku(t *testing.T) {
 // argv — prompt included — hashed, plus the flag tail spelled out.
 func TestRouteOffGolden(t *testing.T) {
 	quietKnobs(t)
-	const golden = "ed9dcefdefcbf2ff09a46594153f04bd1ac99768e7449777e792e096eb84f65b"
+	// Re-pinned when the prompt gained the [LAND]/[MANUAL] bullet (phase-run
+	// outcomes plan, phase 3): the hash covers the prompt, the flag tail is unchanged.
+	//
+	// Re-pinned again when the prompt moved last, after `--` (daemon API
+	// hardening): golden is today's argv, captured from this test's own builder
+	// output; legacyGolden is the previous pin, which the argv put back into the
+	// old `-p <prompt> --session-id …` order must still match — proof that the
+	// move changed the prompt's position and nothing else.
+	//
+	// Both re-pinned when the prompt gained the D-n/SC-n citation bullet
+	// (verify-not-trust phase 12): the prompt text changed, the flag tail did not.
+	//
+	// And again when the prompt gained the four stop-shape bullets (finish then
+	// stop, no prose questions, paid calls, red base): prompt text only.
+	const golden = "c6084b07889d8b2c585eede706632128271fb86f52fbc301f08ed8a1e0d8e0c4"
+	const legacyGolden = "194cb3ed2718fede795ac7ef994e4beee0d4e39348abdc4c093f0dc5b325f984"
 	wantTail := []string{"--session-id", "uuid-1", "--model", "claude-opus-5-5", "--effort", "high"}
 	specs, db, _ := startOnce(t, "off", "", "")
 	if len(specs) != 1 {
 		t.Fatalf("spawned %d times, want 1", len(specs))
 	}
 	a := argvOf(specs[0])
+	n := len(a)
+	if n < 3 || a[0] != "-p" || a[n-2] != "--" {
+		t.Fatalf("off argv %q is not `-p … -- <prompt>`", a)
+	}
+	flags := a[1 : n-2]
 	sum := sha256.Sum256([]byte(strings.Join(a, "\x00")))
 	if got := hex.EncodeToString(sum[:]); got != golden {
-		t.Errorf("off argv drifted from the pre-router golden: sha %s, tail %q", got, a[2:])
+		t.Errorf("off argv drifted from the pre-router golden: sha %s, flags %q", got, flags)
 	}
-	if strings.Join(a[2:], " ") != strings.Join(wantTail, " ") {
-		t.Errorf("off flags = %q, want %q", a[2:], wantTail)
+	legacy := append([]string{"-p", a[n-1]}, flags...)
+	legacySum := sha256.Sum256([]byte(strings.Join(legacy, "\x00")))
+	if got := hex.EncodeToString(legacySum[:]); got != legacyGolden {
+		t.Errorf("off argv in the old prompt order no longer matches the previous pin: sha %s", got)
+	}
+	if strings.Join(flags, " ") != strings.Join(wantTail, " ") {
+		t.Errorf("off flags = %q, want %q", flags, wantTail)
 	}
 	if n := routeRowCount(t, db); n != 0 {
 		t.Errorf("off wrote %d route rows", n)

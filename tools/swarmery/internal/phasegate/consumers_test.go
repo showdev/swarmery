@@ -39,6 +39,23 @@ func TestConsumersMatchTheCode(t *testing.T) {
 				t.Fatalf("%s is not in %s any more — the row is stale", c.Symbol, c.Path)
 			}
 			calls := strings.Contains(body, "phasegate.Check(") || strings.Contains(body, "Check(Input{")
+			callsDep := strings.Contains(body, "phasegate.DependencySatisfied(")
+			switch c.Gate {
+			case "":
+			case GateDependency:
+				// A dependency gate goes through DependencySatisfied and nothing
+				// else: calling Check beside it would answer the START question
+				// twice, by two rules.
+				if !callsDep {
+					t.Errorf("%s is registered on %s but never calls phasegate.DependencySatisfied", c.Symbol, c.Gate)
+				}
+				if calls {
+					t.Errorf("%s is registered on %s but also calls phasegate.Check", c.Symbol, c.Gate)
+				}
+				calls = callsDep
+			default:
+				t.Errorf("%s names an unknown gate %q", c.Symbol, c.Gate)
+			}
 			switch {
 			case c.Gated && c.Via != "":
 				// A forwarding consumer: it must take the verdict through Via, and
@@ -164,4 +181,24 @@ func funcBody(src, symbol string) string {
 		}
 	}
 	return src[loc[0]:]
+}
+
+// Every gated consumer must hand the gate Dispatched. Its zero value silently
+// drops the verdict condition (Input.VerificationOwed), so a path that forgot it
+// would read a dispatched, ungraded phase as complete — and unblock its
+// dependents — with nothing to say so.
+func TestGatedConsumersFeedDispatched(t *testing.T) {
+	root := repoRoot(t)
+	for _, c := range Consumers {
+		if !c.Gated || c.Via != "" {
+			continue // forwarding consumers are covered by their producer
+		}
+		src, err := os.ReadFile(filepath.Join(root, c.Path))
+		if err != nil {
+			t.Fatalf("%s: %v", c.Path, err)
+		}
+		if !strings.Contains(funcBody(string(src), c.Symbol), "Dispatched:") {
+			t.Errorf("%s:%s calls the gate without Dispatched — a verdict it is owed would be waived", c.Path, c.Symbol)
+		}
+	}
 }

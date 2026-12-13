@@ -14,11 +14,14 @@ package runtruth
 import (
 	"database/sql"
 	"log"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/claudeacct"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/claudeprobe"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/ingest"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/runcore"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/store"
 )
 
@@ -70,16 +73,36 @@ func NewRecorder(db *sql.DB) *Recorder {
 //   - At most one write per account per debounceWindow.
 //   - Nothing from the run's output reaches this function; only the account
 //     key and the classified status are ever logged.
+//
+// A NEGATIVE verdict also opens the account's circuit breaker (runcore), so the
+// run that just died is the last one admitted onto the account: no-login opens
+// an `auth` breaker, limited a `quota` one. The runners classify a non-zero
+// exit through claudeprobe.ClassifyRun, which reads each tail's LAST line as an
+// account failure line — that is how a run refused because the organisation
+// disabled subscription access arrives here as no-login. Ready and unknown
+// never touch the breaker: a zero exit never trips it whatever the run printed,
+// and an API error is unknown. The opening is NOT debounced — it is idempotent,
+// and an operator who closed the breaker by hand must see the very next failing
+// run reopen it.
 func (rec *Recorder) Record(account string, r claudeprobe.Result) {
-	if account == "" {
+	unbound := account == ""
+	if unbound {
 		account = ingest.DefaultAccount
 	}
 	if r.Status == claudeprobe.StatusLimited {
+		for _, key := range tripKeys(account, unbound) {
+			rec.trip(key, store.BreakerKindQuota, r.Reason)
+		}
 		rec.recordLimit(account)
 		return
 	}
 	if r.Status == claudeprobe.StatusUnknown {
 		return
+	}
+	if r.Status == claudeprobe.StatusNoLogin {
+		for _, key := range tripKeys(account, unbound) {
+			rec.trip(key, store.BreakerKindAuth, r.Reason)
+		}
 	}
 
 	rec.mu.Lock()
@@ -106,6 +129,37 @@ func (rec *Recorder) Record(account string, r claudeprobe.Result) {
 		return
 	}
 	rec.lastWrite[account] = now
+}
+
+// tripKeys is every breaker key a failed run's verdict opens: the key the run
+// was admitted under, and the other key whose runs execute under the same
+// config dir. An UNBOUND run is admitted under the default key but executes
+// under the dir the daemon inherited (ingest.UnboundAccount); a project bound
+// to the account that owns that dir runs there too, under that account's key.
+// Either one's failure hits the other. The dir's key is added for an unbound
+// run only when it is a real account (claudeacct.Discover): no project can be
+// bound to anything else, and its alert could never be resumed.
+func tripKeys(account string, unbound bool) []string {
+	keys := []string{account}
+	dirKey := ingest.UnboundAccount()
+	if dirKey == ingest.DefaultAccount {
+		return keys
+	}
+	switch {
+	case unbound && slices.ContainsFunc(claudeacct.Discover(), func(a claudeacct.Account) bool { return a.Key == dirKey }):
+		keys = append(keys, dirKey)
+	case !unbound && account == dirKey:
+		keys = append(keys, ingest.DefaultAccount)
+	}
+	return keys
+}
+
+// trip opens account's breaker from a run's verdict. Best-effort, like every
+// other write here: a failure is logged and the run's own outcome is untouched.
+func (rec *Recorder) trip(account, kind, reason string) {
+	if err := runcore.OpenBreaker(rec.db, account, kind, reason, store.BreakerSourceRun, rec.now()); err != nil {
+		log.Printf("warning: runtruth: open breaker account=%s kind=%s: %v", account, kind, err)
+	}
 }
 
 // recordLimit appends one run-sourced limit hit for account, at most once per

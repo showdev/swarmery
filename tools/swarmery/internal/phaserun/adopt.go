@@ -15,6 +15,7 @@ package phaserun
 import (
 	"fmt"
 	"log"
+	"path/filepath"
 
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/procgroup"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/runcore"
@@ -67,6 +68,11 @@ func (t tracked) Adopt(c runcore.Candidate, pid int) (runcore.AdoptHooks, bool) 
 				t.s.Actuals(c.ID, c.UUID, root)
 			}
 			t.s.notify(info.WorkspaceTaskID)
+			// The watcher has already released the run's slot, so the check
+			// takes its own, the way a rerun-check answer does.
+			if !cancelled && state == "done" {
+				t.s.adoptedTDDCheck(c.ID)
+			}
 		},
 	}, true
 }
@@ -120,12 +126,15 @@ func (s *Service) settleAdopted(phaseID int64, uuid string, info phaseInfo) (sta
 		return "partial", note
 	}
 
-	switch end, reason := runcore.ClassifyRunEnd(text, stop, refusalCat, c.Done, c.Total); end {
+	switch end, reason := runcore.ClassifyRunEnd(text, stop, refusalCat, c.Done, c.Executable()); end {
 	case runcore.EndBlocked:
 		s.event(phaseID, uuid, runcore.EventBlocked, 0, reason)
 		log.Printf("phaserun: adopted phase=%d blocked: %s", phaseID, reason)
 		return "blocked", reason
 	case runcore.EndDone:
+		if d := c.classDetail(); d != "" {
+			return "done", runcore.AdoptedExitNote + "; " + d
+		}
 		return "done", runcore.AdoptedExitNote
 	default:
 		// The count is only worth printing when the doc it was counted from is the
@@ -143,6 +152,35 @@ func (s *Service) settleAdopted(phaseID int64, uuid string, info phaseInfo) (sta
 		log.Printf("phaserun: adopted phase=%d partial: %s", phaseID, note)
 		return "partial", note
 	}
+}
+
+// adoptedTDDCheck runs the test-first check for an adopted run that settled
+// `done`: the stage runAndHandle runs for a run it reaped itself, which an
+// adopted run never passed through. Without it a `**TDD:** on` phase kept the
+// verdict from before the restart (for a fix round, the very `fail` the round
+// had fixed) and its completion gate held it with no decision to answer.
+//
+// It goes through AdmitTDDRecheck: the same check, stamp and follow-up as a
+// rerun-check answer, under its own slot (the watcher released the run's slot
+// before Ended fired), and a fix round when the verdict asks for one. A
+// refusal (TDD off, no run branch, a plan run active) is only logged: the
+// phase is no worse off than before this check existed.
+func (s *Service) adoptedTDDCheck(phaseID int64) {
+	info, err := s.loadPhase(phaseID)
+	if err != nil {
+		log.Printf("warning: phaserun: adopted phase=%d: test-first check skipped, phase unloadable: %v", phaseID, err)
+		return
+	}
+	if info.TDDMode == "" || info.TDDMode == TDDOff {
+		return
+	}
+	start, _, err := s.AdmitTDDRecheck(phaseID)
+	if err != nil {
+		log.Printf("warning: phaserun: adopted phase=%d: test-first check not run: %v", phaseID, err)
+		return
+	}
+	log.Printf("phaserun: adopted phase=%d: running the test-first check the restart skipped", phaseID)
+	start()
 }
 
 // returnAdoptedDoc copies the phase doc out of the orphan's worktree and back
@@ -168,8 +206,15 @@ func (s *Service) returnAdoptedDoc(phaseID int64, info phaseInfo) bool {
 			phaseID, info.DocPath, err)
 		return false
 	}
+	// Untransformed on purpose: the frozen-criteria copy-back (criteria_freeze.go)
+	// needs the doc as it was LENT, and that snapshot (phaseInfo.LentDoc) died
+	// with the daemon that started this run. The workspace doc is no substitute —
+	// a daemon-side rewrite may have touched it since — so an adopted run's
+	// criteria come back as the executor left them.
 	worktree.ReturnPlanDocLogged(fmt.Sprintf("phaserun adopted phase=%d", phaseID),
 		wtPath, worktree.LentPlanDocRel(info.DocPath), info.DocPath)
+	worktree.ReturnPlanSummaryLogged(fmt.Sprintf("phaserun adopted phase=%d", phaseID),
+		wtPath, filepath.Dir(info.DocPath))
 	return true
 }
 

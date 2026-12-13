@@ -128,15 +128,45 @@ archived.)
 > a number matching no phase is discarded, but one that happens to match a real phase
 > is not.
 
+### Quality levels
+
+How hard the daemon checks a phase's work is its **quality level**: `off`,
+`standard` or `strict`. A project sets its default in `.claude/project.json`:
+
+```json
+{ "quality": { "level": "auto" } }
+```
+
+`auto` means `strict` for a phase forecast L or XL and `standard` for the rest.
+A project with no `quality` block runs at `off` — exactly as it did before
+quality levels existed. One phase can be raised with a `**Quality:**` header row
+(`**Quality:** strict — D-3 (migration)`); an explicit project `standard` or
+`strict` is a floor that a row cannot lower, except the operator's own
+`off — operator`.
+
+| At | What the daemon adds |
+|---|---|
+| `off` | Nothing. |
+| `standard` | The test-first check also fails *hollow* tests (no asserts, skipped or filtered tests) and weakened or deleted old tests; criteria are frozen — the executor ticks them but cannot reword, add or delete them; the planning lints `criterion_vague` and `out_of_scope_missing`; the Completion Report must list **Decisions not in the doc**; and each spec criterion gets a test state on the Spec tab — `verified`, `partial` or `none` — from test files tagged `SC-n`. |
+| `strict` | All of `standard`, and — for a phase with `**TDD:** on` — an independent test-writer commits the failing tests from the Goal and criteria before the executor starts, so the code's author never writes its own judge. |
+
+When the project has no `quality` block, the planner asks one cheap question
+about the level only when the request carries a strong risk signal (a
+migration, auth, payments or data deletion). To silence every gate at once
+without editing any project, set `SWARMERY_QUALITY_GATES=off` for the daemon.
+The full contract is in the core workspace-plans skill's
+`resources/plan-format.md` → "Header rows".
+
 ## Reading a plan
 
-Opening a plan shows its detail with up to five tabs:
+Opening a plan shows its detail with up to six tabs:
 
 | Tab | Shows |
 |---|---|
 | **Plan** | The README and the phase list, with each phase's progress and run state |
+| **In plain words** | What the plan is about and why, without jargon — the README's own `## In plain words` section. The planner writes it; for a new plan that has none (a board card's plan, one written by hand) the daemon writes it into the README once the plan has been quiet for two minutes. Only an older plan without it falls back to a retelling Claude generates on first open and caches until the README changes |
 | **Spec** | `spec.md` and its criteria — only when the plan has one |
-| **Summary** | The plan's closing summary — only once every phase is complete |
+| **Summary** | The plan's closing summary, opening with a plain-words retelling of what the plan delivered — only once every phase is complete |
 | **Revisions** | Staged proposals to change the plan; the count shows how many wait |
 | **Edit** | The raw README markdown |
 
@@ -146,13 +176,68 @@ to the neighbouring phase. The drawer has its own tabs:
 | Tab | Shows |
 |---|---|
 | **Story** | The phase at a glance, and its forecast against what actually happened — expected, happened, why, what follows |
+| **In plain words** | What the phase is for, what it changes and what it closes, without jargon — the doc's own `## In plain words` section — written by the planner, or by the daemon into a new plan's doc that has none, as for the README. Only an older doc without it falls back to a retelling generated on first open |
 | **Criteria** | The document with its live checkboxes |
 | **Runs** | Run state, the model used, the verification verdict, and the run history |
-| **Report** | The `## Completion Report` section. It always exists, even before anything has shipped — an empty note is a better answer than a missing tab |
+| **Report** | A plain-words retelling of what was done, then the `## Completion Report` section. It always exists, even before anything has shipped — an empty note is a better answer than a missing tab |
 | **Edit** | The raw phase markdown |
 
 A plan is revised the same way it is written — in markdown. A revision is a staged
 proposal: nothing changes on disk until you apply it on the **Revisions** tab.
+
+## Links and Back
+
+Everything you select on the Plans tab is in the address bar: the filter, the plan,
+the open phase and its drawer tab, the plan-details tab, one revision. So any of
+them can be bookmarked, pasted to someone else or opened in a new tab, and the
+browser's Back button retraces what you clicked.
+
+| What is open | Address |
+|---|---|
+| The plan list (Active) | `/p/<slug>/plans` — lands on the first Active plan |
+| A filter with nothing selected | `/p/<slug>/plans?status=done` · `?status=archived` |
+| One plan | `/p/<slug>/plans/<externalId>` |
+| A phase, on Story | `/p/<slug>/plans/<externalId>/phase/<seq>` |
+| A phase, on another tab | `/p/<slug>/plans/<externalId>/phase/<seq>/{plain,criteria,runs,report,edit}` |
+| A plan-details tab | `/p/<slug>/plans/<externalId>/details/{plan,spec,summary,revisions,edit}` |
+| One revision | `/p/<slug>/plans/<externalId>/details/revisions/<revId>` |
+| A plan by numeric id | `/p/<slug>/plans?task=<id>` or `?plan=<id>`, optionally `&phase=<seq>` and `&tab=revisions` |
+
+The plans in the list, the filter tabs, the phase names and every tab are real links, so
+⌘-click and middle-click open them in a new tab. Any `?scope=` already on the
+address rides along on every one of them. The four top tabs keep their own `?tab=`;
+a plan address is the **Plans** tab by definition, so it never carries one.
+
+**Every click is a Back step; automatic corrections are not.** Opening a plan, a
+phase or a tab adds one history entry, and Back undoes exactly that. When the page
+fixes the address for you — `/plans` resolving to the first Active plan, a numeric
+link turning into its canonical path, a tab the plan does not have falling back to
+the one its panel shows — it replaces the entry instead. That is why Back from a
+plan you landed on never bounces you forward again. The one thing that interrupts
+Back is an Edit tab with unsaved changes: leaving it asks first, and so does
+reloading or closing the page.
+
+**A stale link lands on the nearest level that still exists.** A plan that is gone
+(by external id or by numeric id) drops you on the plan list, at its first Active
+plan; a phase the plan no longer has drops you on the plan; a revision that is gone
+leaves you on the Revisions tab. Each says so in a one-line notice you can dismiss,
+naming what was not found — `Plan <externalId> not found — showing the plan list`,
+`Plan #<id> not found`, `Phase <seq> not found in <plan>`, `Revision #<revId> not
+found`. A mistyped tab name, or a tab the plan does not offer, is simply corrected,
+with no notice. In a project that has no plans at all there is nothing to land on, so
+the link stays as typed and the empty plan list shows instead.
+
+**`?task=` and `?plan=` are a permanent entry point.** Pages that know a plan only
+by its numeric task id — a plan run on the Sessions timeline, the Planning Mode
+banner before the plan's details have loaded, an old bookmark — link there, and the
+Plans tab swaps the address for the canonical one on arrival. Everything else links
+the canonical address directly: board cards, the task modal and the brief all point
+at `/p/<slug>/plans/<externalId>`.
+
+Prefer the canonical address when you save a link. The external id is the plan's
+own name (`yyyy-mm-dd-slug`) and a phase is addressed by its sequence number, both
+read from the plan documents — so the link survives the daemon rebuilding its
+database. The numeric id is a database row id, and a rebuild can renumber it.
 
 ## Running a plan
 
@@ -420,7 +505,28 @@ looping. Verification also refuses to start on a runaway diff: more than
 `SWARMERY_VERIFY_MAX_DIFF_FILES` files (40 by default) returns `inconclusive` with a
 note telling you to split the work or raise the bound. The bound needs the card's
 `start_point` and a readable diff to apply — when either is missing it is skipped
-rather than guessed at.
+rather than guessed at. Raising `SWARMERY_VERIFY_MAX_DIFF_FILES` applies to new
+verifications only: a phase already refused under the old bound keeps its
+`inconclusive` until you press **Verify again** on it.
+
+A plan phase whose grade is missing — `unverified`: every criterion ticked and no
+verdict, or an `inconclusive` one — or whose verdict is `fail` can be graded again
+with **Verify again**, on the phase row, in the phase panel, and on the `unverified`
+blocker of the run diagnosis. It reuses the phase's run branch and the start point
+recorded when the run began, runs the read-only verifier and no executor, and
+changes no checkbox, commit or run state — only the verdict. A `pass` is not offered
+again, and the action is refused while a run or a whole-plan run holds the phase.
+Because results are cached on the tree hash, pressing it on an unchanged `fail`
+returns the cached verdict for free; fix the branch first. Open `[LAND]` and
+`[MANUAL]` criteria do not hold the button back: the verifier grades the executor's
+work, so a phase whose only unticked criteria are the merge or a manual check is
+offered as soon as every other criterion is ticked.
+The phase reviewer and the verifier both read the phase doc without the executor's
+Completion Report, its posterior forecast and earlier review rounds — the ticked
+criteria stay, as claims to check — and are denied reading the doc's own copies.
+A phase whose plan was archived or whose doc was renamed keeps its run branch, so it
+can still be verified again. A verdict that arrives after such a move follows the
+phase to its new row.
 
 ### Review lane: three real exits
 
@@ -448,6 +554,7 @@ one of exactly three ways:
 | `plan/spec.md` | Optional acceptance criteria (`SC-n`) the phases declare they cover |
 | `plan/phase-N-<slug>.md` | One phase: design, agent prompt, criteria, Completion Report |
 | Plans → phase drawer → Report | Renders the `## Completion Report` section |
+| `/p/<slug>/plans/<externalId>[/phase/<seq>[/<tab>]]` | A plan's (or phase's) permanent address — see *Links and Back* |
 | `<project>/.claude/playbooks/` | Project playbooks; a name collision overrides the built-in |
 
 | Environment variable | Default | Effect |
@@ -466,8 +573,17 @@ one of exactly three ways:
 | `SWARMERY_MICRO_PLANS` | on | Write a one-phase plan for every dispatched card; `0` disables it |
 | `SWARMERY_AUTOVERIFY` | on | Automatic verification after a run; manual verify still works when off |
 | `SWARMERY_VERIFY_MAX_DIFF_FILES` | `40` | Diff-size bound above which verification returns inconclusive |
-| `SWARMERY_VERIFY_TIMEOUT_MIN` | `15` | Minutes before a verification run is abandoned |
-| `SWARMERY_WORKTREE_LEND` | `node_modules`, `.venv`, `vendor` | Directories lent into a fresh worktree so builds work immediately |
+| `SWARMERY_VERIFY_TIMEOUT_MIN` | `15` | Minutes before a card's verification run is abandoned; the floor of a phase verification's budget |
+| `SWARMERY_VERIFY_TIMEOUT_MAX_MIN` | `90` | Ceiling of a phase verification's budget: 1.5 × the test time its Completion Report measured + 10 min, doubled after a timed-out run |
+| `SWARMERY_VERIFY_PERMISSION_MODE` | `dontAsk` when the phase doc declares a Verify block, else `bypassPermissions` | Permission mode of the read-only verifier (falls back to `SWARMERY_PERMISSION_MODE`). With a Verify block it may run only the declared commands plus read-only git, and a denied check is graded `inconclusive`; the edit tools stay disallowed in every mode, `off` omits the flag |
+| `SWARMERY_REVIEW_PERMISSION_MODE` | `dontAsk` | Permission mode of the phase and plan reviewers; they get Read/Grep/Glob only |
+| `SWARMERY_PLANNING_PERMISSION_MODE` | `dontAsk` | Permission mode of the planner, which runs in your primary checkout: it reads anything, runs only `git log`/`git show`, and writes only under the workspace root |
+| `SWARMERY_AGENT_DENY_RULES` | on | `0` drops the deny list (no `git push`, no mutating `gh pr`/`glab mr` subcommands, no daemon API — routines keep the daemon API) that every `bypassPermissions` agent carries |
+| `SWARMERY_AGENT_SCRUB_VCS_TOKENS` | on | `0` lets agents keep the daemon's `GH_TOKEN`/`GLAB_TOKEN`-style variables; the daemon's own landing is unaffected either way |
+| `SWARMERY_WORKTREE_LEND` | `node_modules`, `.venv`, `vendor` + nested `<dir>/node_modules` | Directories lent into a fresh worktree so builds work immediately; setting it replaces the defaults and turns off nested discovery |
+| `SWARMERY_TEST_WORKERS` | `max(1, (CPUs − 2) / SWARMERY_MAX_RUNS)` — 3 on 16 CPUs | Test workers per run; the core hook adds the limit to test commands (`--maxWorkers`, `--workers`, `--concurrency=1`) and the watchdog stops a command that exceeds it; `off` disables it. See *Test worker budget* in `tools/swarmery/README.md` |
+| `SWARMERY_SESSION_MEM_MB` | `RAM × 0.75 / SWARMERY_MAX_RUNS` | Memory budget of one run's whole process tree; `off` disables it |
+| `SWARMERY_CMD_TIMEOUT` | `30m` | Wall-clock limit of one test or build command in a run; `off` disables it |
 
 > [!NOTE]
 > These are read once, when the daemon starts. Changing one means restarting the
@@ -475,7 +591,7 @@ one of exactly three ways:
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /api/epics` | List plans with their phases and rollup |
+| `GET /api/epics` | List plans with their phases and rollup; `?reportsFor=<externalId,…>` keeps completion reports only for the named plans (empty keeps none) and marks the rest `reportsOmitted` |
 | `GET`/`PUT`/`PATCH` `/api/epics/{taskId}/docs` | Read, save, or tick one checkbox in a plan document |
 | `POST /api/epics/{taskId}/run` | Run the whole plan (`{agent, mode}`) |
 | `POST /api/epics/{taskId}/phases/{phaseId}/run` | Run one phase |

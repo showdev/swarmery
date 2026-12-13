@@ -38,11 +38,13 @@ package api
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -586,6 +588,8 @@ type frictionErrGroupDTO struct {
 	LastTs  string `json:"last_ts"`
 	// Up to 3 distinct sample session uuids, newest first.
 	Sessions []string `json:"sessions"`
+	// Triage is the group's derived triage state (friction_triage.go).
+	Triage frictionTriageDTO `json:"triage"`
 }
 
 type frictionApprovalsDTO struct {
@@ -692,6 +696,14 @@ func (h *Handler) buildRetroFriction(dr dateRange, pf string, pargs []any, proje
 	if len(groups) > frictionTopN {
 		groups = groups[:frictionTopN]
 	}
+	keys := make([]string, 0, len(groups))
+	for _, g := range groups {
+		keys = append(keys, g.Key)
+	}
+	states, err := h.frictionTriageStates(keys, time.Now())
+	if err != nil {
+		return frictionDTO{}, err
+	}
 	for _, g := range groups {
 		uuids := make([]string, 0, len(g.Samples))
 		for _, s := range g.Samples {
@@ -699,7 +711,7 @@ func (h *Handler) buildRetroFriction(dr dateRange, pf string, pargs []any, proje
 		}
 		out.ErrorGroups = append(out.ErrorGroups, frictionErrGroupDTO{
 			Key: g.Key, Example: g.Example, Count: g.Count, LastTs: g.LastTs,
-			Sessions: uuids,
+			Sessions: uuids, Triage: states[g.Key],
 		})
 	}
 
@@ -1246,9 +1258,11 @@ var recStatuses = map[string]bool{
 // that project — those whose evidence session_ids resolve to one of the
 // project's sessions. Recommendations are global by identity (dedup_key =
 // rule:target, aggregated cross-project), so this is a post-filter on the
-// evidence rather than a scoped query: fleet-level rules with no session
-// attribution (R5 process / R6 config / R7 architecture) drop out of a
-// project-scoped view, which is correct — they belong to the whole fleet.
+// evidence rather than a scoped query. A rule whose TARGET is the project
+// itself (target_kind project/memory = its DB slug, e.g. R7 stale map, R10
+// memory over budget) is attributed too, evidence or not. Fleet-level rules
+// with neither (R5 process / R6 config) drop out of a project-scoped view,
+// which is correct — they belong to the whole fleet.
 func (h *Handler) retroRecommendations(w http.ResponseWriter, r *http.Request) {
 	filter := r.URL.Query().Get("status")
 	if filter == "" {
@@ -1298,8 +1312,12 @@ func (h *Handler) buildRetroRecommendations(statuses []string, projectID string)
 	q += ` ORDER BY updated_at DESC, id DESC`
 
 	// Resolve the optional project scope to its evidence-session set up front
-	// (empty set ⇒ nothing matches, an unknown project yields no recs).
+	// (empty set ⇒ nothing matches, an unknown project yields no recs), plus the
+	// project's own DB slug: rules that name a project as their TARGET (R7 stale
+	// architecture map, R10 memory index over budget) carry no session evidence,
+	// yet plainly belong to that project.
 	var projectUUIDs map[string]struct{}
+	var projectSlugs map[string]struct{}
 	scoped := false
 	if projectID != "" {
 		scoped = true
@@ -1308,6 +1326,9 @@ func (h *Handler) buildRetroRecommendations(statuses []string, projectID string)
 			return recommendationsDTO{}, err
 		}
 		projectUUIDs = set
+		if projectSlugs, err = h.projectSlugs(projectID); err != nil {
+			return recommendationsDTO{}, err
+		}
 	}
 
 	rows, err := h.DB.Query(q, args...)
@@ -1324,7 +1345,7 @@ func (h *Handler) buildRetroRecommendations(statuses []string, projectID string)
 			&d.Detail, &evidence, &base, &d.Status, &d.CreatedAt, &d.UpdatedAt); err != nil {
 			return recommendationsDTO{}, err
 		}
-		if scoped && !evidenceInProject(evidence, projectUUIDs) {
+		if scoped && !evidenceInProject(evidence, projectUUIDs) && !targetsProject(d.TargetKind, d.Target, projectSlugs) {
 			continue
 		}
 		d.Evidence = json.RawMessage(evidence)
@@ -1332,6 +1353,35 @@ func (h *Handler) buildRetroRecommendations(statuses []string, projectID string)
 		out.Recommendations = append(out.Recommendations, d)
 	}
 	return out, rows.Err()
+}
+
+// projectSlugs returns the DB slug(s) of the project a scope value resolves to
+// (slug, id or name) — the form a project-targeted recommendation stores.
+func (h *Handler) projectSlugs(project string) (map[string]struct{}, error) {
+	rows, err := h.DB.Query(`SELECT slug FROM projects WHERE `+projectMatchExpr(""), scopeArgs(project)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	set := map[string]struct{}{}
+	for rows.Next() {
+		var slug string
+		if err := rows.Scan(&slug); err != nil {
+			return nil, err
+		}
+		set[slug] = struct{}{}
+	}
+	return set, rows.Err()
+}
+
+// targetsProject reports whether a recommendation's target IS the scoped
+// project: target kinds that name a project by its DB slug.
+func targetsProject(kind, target string, slugs map[string]struct{}) bool {
+	if kind != "project" && kind != "memory" {
+		return false
+	}
+	_, ok := slugs[target]
+	return ok
 }
 
 // projectSessionUUIDs returns the set of session_uuids belonging to a project
@@ -1400,18 +1450,49 @@ func legalRecTransition(from, to string) bool {
 // as the verification baseline (advisor.BaselineFor, with accepted_at baked
 // into the JSON for the adoption detector).
 func (h *Handler) patchRecommendation(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
 	var body struct {
 		Status string `json:"status"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeClientErr(w, http.StatusBadRequest, "invalid JSON body")
+	if err := decodeJSONLimited(w, r, &body, maxJSONBody); err != nil {
+		if !isBodyTooLarge(err) {
+			writeClientErr(w, http.StatusBadRequest, "invalid JSON body")
+		}
 		return
 	}
-	if body.Status != "accepted" && body.Status != "dismissed" {
-		writeClientErr(w, http.StatusUnprocessableEntity,
-			"status must be accepted or dismissed")
-		return
+	d, code, err := h.setRecommendationStatus(pathRecID(r), body.Status)
+	switch {
+	case code == http.StatusConflict:
+		writeJSONStatus(w, code, map[string]string{"error": err.Error(), "status": d.Status})
+	case code >= http.StatusInternalServerError:
+		writeErr(w, err)
+	case err != nil:
+		writeClientErr(w, code, err.Error())
+	default:
+		writeJSON(w, d, nil)
+	}
+}
+
+// pathRecID parses the {id} path value of a recommendation route. A value that
+// is not a positive integer becomes 0, which no row carries, so it answers the
+// same 404 the raw text did when it was bound into the query.
+func pathRecID(r *http.Request) int64 {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id < 0 {
+		return 0
+	}
+	return id
+}
+
+// setRecommendationStatus is PATCH /api/retro/recommendations/{id} without the
+// HTTP layer: it validates the target status and the transition, snapshots the
+// baseline on accept (advisor.BaselineFor), runs the guarded UPDATE and
+// re-selects the row. It returns the DTO, the HTTP status the handler sends,
+// and an error whose text is the body's "error". On a 409 (a concurrent change)
+// the DTO's Status carries the row's CURRENT status so the client can resync.
+func (h *Handler) setRecommendationStatus(id int64, to string) (recommendationDTO, int, error) {
+	if to != "accepted" && to != "dismissed" {
+		return recommendationDTO{}, http.StatusUnprocessableEntity,
+			errors.New("status must be accepted or dismissed")
 	}
 
 	var rule, target, status string
@@ -1419,17 +1500,14 @@ func (h *Handler) patchRecommendation(w http.ResponseWriter, r *http.Request) {
 		`SELECT rule, target, status FROM recommendations WHERE id = ?`, id).
 		Scan(&rule, &target, &status)
 	if err == sql.ErrNoRows {
-		writeClientErr(w, http.StatusNotFound, "recommendation not found")
-		return
+		return recommendationDTO{}, http.StatusNotFound, errors.New("recommendation not found")
 	}
 	if err != nil {
-		writeErr(w, err)
-		return
+		return recommendationDTO{}, http.StatusInternalServerError, err
 	}
-	if !legalRecTransition(status, body.Status) {
-		writeClientErr(w, http.StatusUnprocessableEntity,
-			"illegal transition "+status+" -> "+body.Status)
-		return
+	if !legalRecTransition(status, to) {
+		return recommendationDTO{}, http.StatusUnprocessableEntity,
+			errors.New("illegal transition " + status + " -> " + to)
 	}
 
 	now := time.Now()
@@ -1441,11 +1519,10 @@ func (h *Handler) patchRecommendation(w http.ResponseWriter, r *http.Request) {
 	// the transition against, so a concurrent writer (advisor Run flipping to
 	// adopted/verified, another PATCH) can't be silently overwritten.
 	var res sql.Result
-	if body.Status == "accepted" {
+	if to == "accepted" {
 		base, berr := advisor.BaselineFor(h.DB, rule, target, now)
 		if berr != nil {
-			writeErr(w, berr)
-			return
+			return recommendationDTO{}, http.StatusInternalServerError, berr
 		}
 		res, err = h.DB.Exec(`UPDATE recommendations
 			SET status = 'accepted', baseline = ?, updated_at = ?
@@ -1456,25 +1533,19 @@ func (h *Handler) patchRecommendation(w http.ResponseWriter, r *http.Request) {
 			WHERE id = ? AND status = ?`, nowS, id, status)
 	}
 	if err != nil {
-		writeErr(w, err)
-		return
+		return recommendationDTO{}, http.StatusInternalServerError, err
 	}
 	if n, aerr := res.RowsAffected(); aerr != nil {
-		writeErr(w, aerr)
-		return
+		return recommendationDTO{}, http.StatusInternalServerError, aerr
 	} else if n == 0 {
 		// Lost the race — surface the CURRENT status so the client can resync.
 		var cur string
 		if rerr := h.DB.QueryRow(
 			`SELECT status FROM recommendations WHERE id = ?`, id).Scan(&cur); rerr != nil {
-			writeErr(w, rerr)
-			return
+			return recommendationDTO{}, http.StatusInternalServerError, rerr
 		}
-		writeJSONStatus(w, http.StatusConflict, map[string]string{
-			"error":  "status changed concurrently: now " + cur,
-			"status": cur,
-		})
-		return
+		return recommendationDTO{ID: id, Status: cur}, http.StatusConflict,
+			errors.New("status changed concurrently: now " + cur)
 	}
 
 	var d recommendationDTO
@@ -1486,12 +1557,11 @@ func (h *Handler) patchRecommendation(w http.ResponseWriter, r *http.Request) {
 		Scan(&d.ID, &d.Rule, &d.TargetKind, &d.Target, &d.Title, &d.Detail,
 			&evidence, &base, &d.Status, &d.CreatedAt, &d.UpdatedAt)
 	if err != nil {
-		writeErr(w, err)
-		return
+		return recommendationDTO{}, http.StatusInternalServerError, err
 	}
 	d.Evidence = json.RawMessage(evidence)
 	d.scanBaseline(base)
-	writeJSON(w, d, nil)
+	return d, http.StatusOK, nil
 }
 
 // POST /api/retro/advise — run the advisor engine now ("Analyze now") and

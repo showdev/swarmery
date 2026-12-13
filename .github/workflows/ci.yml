@@ -1,9 +1,26 @@
 name: CI
 
+# Docs-only changes are skipped (2026-10-27): every check below reads plugins/,
+# scripts/, overlays/ or tools/, never these paths.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '*.md'
+      - 'docs/**'
+      - 'articles/**'
+      - 'site/**'
   pull_request:
+    paths-ignore:
+      - '*.md'
+      - 'docs/**'
+      - 'articles/**'
+      - 'site/**'
+
+# A new push to a PR branch cancels its now-stale run; main runs always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   validate:
@@ -17,7 +34,7 @@ jobs:
         run: |
           set -e
           for f in .claude-plugin/marketplace.json plugins/*/.claude-plugin/plugin.json \
-                   plugins/*/requirements.json \
+                   plugins/*/requirements.json plugins/*/agents/roles.json \
                    plugins/*/hooks/hooks.json overlays/_schema/*.json overlays/example/*.json; do
             [ -f "$f" ] || continue
             node -e "JSON.parse(require('fs').readFileSync('$f'))" \
@@ -26,6 +43,9 @@ jobs:
 
       - name: Pack requirements in sync with the overlay schema
         run: bash scripts/check-plugin-requirements.sh
+
+      - name: Plugin versions (semver, marketplace, metadata.version = core)
+        run: bash scripts/check-plugin-versions.sh
 
       - name: Shell syntax (bash -n)
         run: |
@@ -41,8 +61,9 @@ jobs:
           # Error-severity floor: catch genuine bugs (bad redirects, unset
           # command substitutions) without failing on style. The pre-commit
           # gate runs shellcheck at default severity locally for the stricter
-          # developer signal; this is the hard CI floor.
-          find plugins scripts -name '*.sh' -print0 \
+          # developer signal; this is the hard CI floor. tools/swarmery/scripts
+          # holds the operator scripts the shell tests drive (guard-trap.sh).
+          find plugins scripts tools/swarmery/scripts -name '*.sh' -print0 \
             | xargs -0 shellcheck -S error
 
       - name: Shell tests
@@ -124,13 +145,36 @@ jobs:
           echo "$out"
           echo "$out" | grep -q '✓ clean' || { echo "FLAVOR TOKENS FOUND — core must stay vendor-neutral"; exit 1; }
 
+  mods:
+    # Plugins that ship a hooks module (function hooks): strict validate reads
+    # the manifest and the module's source the way the engine will, and
+    # `claude plugin test` runs the module's *.test.ts files against the engine.
+    # The mods are discovered (hooks/hooks.json with `modules`), not listed.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Install the Claude Code CLI
+        # Exact pin: the mods API is pinned to what a known build showed
+        # (tools/swarmery/docs/mods-format.md). Bump it on purpose, after
+        # running this job's script against the new build locally.
+        run: npm i -g @anthropic-ai/claude-code@2.1.302
+      - name: Validate (strict) and test each mod
+        env:
+          MODS_CI_REQUIRE_CLI: '1'
+        run: bash scripts/tests/mods-ci.test.sh
+
   agent-evals:
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm

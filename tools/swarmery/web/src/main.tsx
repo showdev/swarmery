@@ -1,3 +1,7 @@
+import type { MessageDescriptor } from '@lingui/core';
+import { msg } from '@lingui/core/macro';
+import { I18nProvider } from '@lingui/react';
+import { Trans, useLingui } from '@lingui/react/macro';
 import { lazy, StrictMode, Suspense, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
@@ -13,25 +17,54 @@ import {
 } from 'react-router-dom';
 import { App } from './App';
 import { TooltipLayer } from './components/Tooltip';
+import { activate, i18n } from './i18n';
+import { readLocale } from './i18n/locale';
 import { PageSearchProvider } from './lib/pageSearch';
 import { ProjectColorProvider } from './lib/projectColors';
 import { ScopeProvider, useScope } from './lib/scope';
 import { ThemeProvider } from './lib/theme';
 import { UsageDataProvider } from './lib/usageData';
 import { Loading } from './components/ui';
-import { Approvals } from './pages/Approvals';
-import { Inbox } from './pages/inbox/Inbox';
-import { Overview } from './pages/Overview';
-import { Sessions } from './pages/Sessions';
-import { SessionDetailPage } from './pages/SessionDetail';
-import { Settings } from './pages/Settings';
-import { Docs } from './pages/Docs';
-import { Architecture } from './pages/Architecture';
-import { Serena } from './pages/Serena';
-import { Graphify } from './pages/Graphify';
+import { FleetPlaceRedirect } from './workspace/FleetPlaceRedirect';
 import { ProjectDetailRedirect } from './workspace/ProjectDetailRedirect';
+import { PLANS_ROUTE_PATHS } from './pages/plans/plansUrl';
 import { Today } from './pages/today/Today';
+import {
+  consumeUnlockFragment,
+  verifyStoredSession,
+  watchUnlockFragment,
+} from './lib/dashboardSession';
 import './index.css';
+
+// An unlock ticket in the fragment (`swarmery open`, the notch menu) is read
+// and stripped HERE, before the router below snapshots the location, and the
+// first render waits for the exchange so the first write and the first socket
+// already carry the session. Once it settles, a stored session is checked once
+// (GET /api/session) so a dead one is dropped and the banner says so; the
+// render does not wait on that check. An unlock URL opened later in this same
+// tab is a hash navigation without a reload; watchUnlockFragment catches it.
+const unlocked = consumeUnlockFragment();
+void unlocked.then(() => verifyStoredSession());
+watchUnlockFragment();
+
+// Fleet pages are lazy: only the shell (App) and Today are in the entry chunk,
+// so first load stays inside the budget. Each route element is wrapped in a
+// Suspense boundary INSIDE the route (see pg), so the sidebar never unmounts.
+const Approvals = lazy(() => import('./pages/Approvals').then((m) => ({ default: m.Approvals })));
+const Inbox = lazy(() => import('./pages/inbox/Inbox').then((m) => ({ default: m.Inbox })));
+const NeedsYou = lazy(() => import('./pages/NeedsYou').then((m) => ({ default: m.NeedsYou })));
+const Overview = lazy(() => import('./pages/Overview').then((m) => ({ default: m.Overview })));
+const Sessions = lazy(() => import('./pages/Sessions').then((m) => ({ default: m.Sessions })));
+const SessionDetailPage = lazy(() =>
+  import('./pages/SessionDetail').then((m) => ({ default: m.SessionDetailPage })),
+);
+const Settings = lazy(() => import('./pages/Settings').then((m) => ({ default: m.Settings })));
+const Docs = lazy(() => import('./pages/Docs').then((m) => ({ default: m.Docs })));
+const Architecture = lazy(() =>
+  import('./pages/Architecture').then((m) => ({ default: m.Architecture })),
+);
+const Serena = lazy(() => import('./pages/Serena').then((m) => ({ default: m.Serena })));
+const Graphify = lazy(() => import('./pages/Graphify').then((m) => ({ default: m.Graphify })));
 
 // Health (Canvas v3 phase 5) absorbs /analytics and /retro as tabs. Lazy, and
 // it lazy-loads those two pages itself (Analytics pulls in Recharts), so their
@@ -103,20 +136,34 @@ function RootProviders(): JSX.Element {
   );
 }
 
-/** Suspense boundary for a lazy workspace route element. */
-function ws(node: JSX.Element): JSX.Element {
-  return <Suspense fallback={<Loading label="workspace…" />}>{node}</Suspense>;
+/** A lazy route's Suspense fallback. The router table is built at module load,
+ * before the locale's catalogs arrive, so it carries a message descriptor and
+ * this component translates it at render time. */
+function RouteLoading({ what }: { what: MessageDescriptor }): JSX.Element {
+  const { i18n } = useLingui();
+  return <Loading label={i18n._(what)} />;
 }
 
-/** /p/:slug/approvals → the project Inbox's approvals tab. Waits for the global
- * scope to settle on this project first: on a cold visit ProjectWorkspaceProvider
- * calls setScope(slug) in the same commit, and its setSearchParams (built from the
- * pre-redirect query) would otherwise overwrite ?tab=approvals with ?scope=. */
+/** Suspense boundary for a lazy fleet route element. */
+function pg(node: JSX.Element): JSX.Element {
+  return <Suspense fallback={<RouteLoading what={msg`loading…`} />}>{node}</Suspense>;
+}
+
+/** Suspense boundary for a lazy workspace route element. */
+function ws(node: JSX.Element): JSX.Element {
+  return <Suspense fallback={<RouteLoading what={msg`workspace…`} />}>{node}</Suspense>;
+}
+
+/** /p/:slug/approvals → the project's Needs you, on a permission. Waits for the
+ * global scope to settle on this project first: on a cold visit
+ * ProjectWorkspaceProvider calls setScope(slug) in the same commit, and its
+ * setSearchParams (built from the pre-redirect query) would otherwise overwrite
+ * ?tab=approvals with ?scope=. */
 function ProjectApprovalsRedirect(): JSX.Element | null {
   const { slug = '' } = useParams<{ slug: string }>();
   const { scope } = useScope();
   if (scope !== slug) return null;
-  return <Navigate to={`/p/${slug}/inbox?tab=approvals`} replace />;
+  return <Navigate to={`/p/${slug}/needs-you?tab=approvals`} replace />;
 }
 
 /** /p/:slug/{analytics,retro} → a Health tab. Same scope wait as
@@ -158,15 +205,17 @@ function RouteError(): JSX.Element {
   return (
     <div className="px-6 py-16 text-center">
       <div className="font-mono text-[11px] tracking-[0.14em] text-ink-faint uppercase">
-        {status === 404 ? 'not found' : 'something broke'}
+        {status === 404 ? <Trans>not found</Trans> : <Trans>something broke</Trans>}
       </div>
       <p className="mt-2 text-[13px] text-ink-dim">
-        {status === 404
-          ? 'That link does not point anywhere in this dashboard.'
-          : 'This view failed to render.'}
+        {status === 404 ? (
+          <Trans>That link does not point anywhere in this dashboard.</Trans>
+        ) : (
+          <Trans>This view failed to render.</Trans>
+        )}
       </p>
       <Link to="/" className="mt-4 inline-block font-mono text-[11px] text-brand hover:underline">
-        ← back to the overview
+        <Trans>← back to the overview</Trans>
       </Link>
     </div>
   );
@@ -182,14 +231,17 @@ const router = createBrowserRouter([
         element: <App />,
         children: [
           // Today (Canvas v3 phase 4): the loop map over the old command deck.
-          { index: true, element: <Today detail={<Overview />} /> },
-          // Inbox (Canvas v3 phase 3) replaces /approvals as the place; the old
-          // page keeps rules + history at approvals/manage.
-          { path: 'inbox', element: <Inbox />, handle: { fill: true } },
-          { path: 'approvals', element: <Navigate to="/inbox?tab=approvals" replace /> },
-          { path: 'approvals/manage', element: <Approvals /> },
-          { path: 'sessions', element: <Sessions /> },
-          { path: 'sessions/:id', element: <SessionDetailPage /> },
+          { index: true, element: <Today detail={pg(<Overview />)} /> },
+          // Inbox holds what does not block; approvals moved to Needs you (handoff
+          // §3), which offers always-allow. The old page keeps rules + history at
+          // approvals/manage.
+          { path: 'inbox', element: pg(<Inbox />), handle: { fill: true } },
+          { path: 'approvals', element: <Navigate to="/needs-you?tab=approvals" replace /> },
+          { path: 'approvals/manage', element: pg(<Approvals />) },
+          // Needs you: every session blocker, oldest first (GET /api/needs-you).
+          { path: 'needs-you', element: pg(<NeedsYou />) },
+          { path: 'sessions', element: pg(<Sessions />) },
+          { path: 'sessions/:id', element: pg(<SessionDetailPage />) },
           // Settings (Canvas v3 phase 8) absorbs the project list as a tab; the
           // "no last project → /projects" fallback lands there through this.
           { path: 'projects', element: <Navigate to="/settings?tab=projects" replace /> },
@@ -199,7 +251,7 @@ const router = createBrowserRouter([
           {
             path: 'health',
             element: (
-              <Suspense fallback={<Loading label="health…" />}>
+              <Suspense fallback={<RouteLoading what={msg`health…`} />}>
                 <Health />
               </Suspense>
             ),
@@ -210,7 +262,7 @@ const router = createBrowserRouter([
           {
             path: 'learning',
             element: (
-              <Suspense fallback={<Loading label="learning…" />}>
+              <Suspense fallback={<RouteLoading what={msg`learning…`} />}>
                 <Learning />
               </Suspense>
             ),
@@ -222,7 +274,7 @@ const router = createBrowserRouter([
           {
             path: 'agents',
             element: (
-              <Suspense fallback={<Loading label="agents…" />}>
+              <Suspense fallback={<RouteLoading what={msg`agents…`} />}>
                 <AgentHub />
               </Suspense>
             ),
@@ -230,7 +282,7 @@ const router = createBrowserRouter([
           {
             path: 'agents/:id',
             element: (
-              <Suspense fallback={<Loading label="agents…" />}>
+              <Suspense fallback={<RouteLoading what={msg`agents…`} />}>
                 <AgentHub />
               </Suspense>
             ),
@@ -241,7 +293,7 @@ const router = createBrowserRouter([
           {
             path: 'system-hub',
             element: (
-              <Suspense fallback={<Loading label="system…" />}>
+              <Suspense fallback={<RouteLoading what={msg`system…`} />}>
                 <SystemHub />
               </Suspense>
             ),
@@ -249,7 +301,7 @@ const router = createBrowserRouter([
           {
             path: 'system-hub/:category',
             element: (
-              <Suspense fallback={<Loading label="system…" />}>
+              <Suspense fallback={<RouteLoading what={msg`system…`} />}>
                 <SystemHub />
               </Suspense>
             ),
@@ -257,7 +309,7 @@ const router = createBrowserRouter([
           {
             path: 'system-hub/:category/:id',
             element: (
-              <Suspense fallback={<Loading label="system…" />}>
+              <Suspense fallback={<RouteLoading what={msg`system…`} />}>
                 <SystemHub />
               </Suspense>
             ),
@@ -268,7 +320,7 @@ const router = createBrowserRouter([
           {
             path: 'system/*',
             element: (
-              <Suspense fallback={<Loading label="system…" />}>
+              <Suspense fallback={<RouteLoading what={msg`system…`} />}>
                 <SystemShell />
               </Suspense>
             ),
@@ -276,25 +328,29 @@ const router = createBrowserRouter([
           {
             path: 'system',
             element: (
-              <Suspense fallback={<Loading label="system…" />}>
+              <Suspense fallback={<RouteLoading what={msg`system…`} />}>
                 <SystemShell />
               </Suspense>
             ),
           },
           { path: 'routines', element: <Navigate to="/system/routines" replace /> },
+          // Project places have no fleet page: these addresses land on the last
+          // project, or the project list (never the not-found screen).
+          { path: 'plans/*', element: <FleetPlaceRedirect /> },
+          { path: 'knowledge', element: <FleetPlaceRedirect /> },
           // The fill handle below marks embedded pages: the shell stops
           // scrolling and the page fills the leftover height, scrolling inside
           // its own pane instead of under a second scrollbar (lib/fillRoute.ts).
           // Document-shaped routes (Planning included) stay unmarked.
-          { path: 'serena', element: <Serena />, handle: { fill: true } },
-          { path: 'graphify', element: <Graphify />, handle: { fill: true } },
-          { path: 'architecture', element: <Architecture />, handle: { fill: true } },
+          { path: 'serena', element: pg(<Serena />), handle: { fill: true } },
+          { path: 'graphify', element: pg(<Graphify />), handle: { fill: true } },
+          { path: 'architecture', element: pg(<Architecture />), handle: { fill: true } },
           // Global settings (session mode): appearance + notifications +
           // auto-approve note + daemon/health. Project settings stays scoped at
           // /p/:slug/settings — do NOT add this to the project subtree.
-          { path: 'settings', element: <Settings /> },
-          { path: 'docs', element: <Docs />, handle: { fill: true } },
-          { path: 'docs/:slug', element: <Docs />, handle: { fill: true } },
+          { path: 'settings', element: pg(<Settings />) },
+          { path: 'docs', element: pg(<Docs />), handle: { fill: true } },
+          { path: 'docs/:slug', element: pg(<Docs />), handle: { fill: true } },
         ],
       },
       {
@@ -305,12 +361,18 @@ const router = createBrowserRouter([
         element: ws(<WorkspaceShell />),
         children: [
           { index: true, element: ws(<Today detail={ws(<ProjectOverview />)} />) },
-          { path: 'plans', element: ws(<PlansPlace />) },
+          // Plans deep links: /plans plus /plans/:plan[/phase/:seq[/:phaseTab] |
+          // /details/:planTab | /details/revisions/:revId] — the URL is the
+          // Plans selection (pages/plans/plansUrl.ts). Same element on every
+          // path: react-router keys nothing here, so moving between them
+          // re-renders PlansPlace instead of remounting it.
+          ...PLANS_ROUTE_PATHS.map((path) => ({ path, element: ws(<PlansPlace />) })),
           { path: 'planning', element: <ProjectTabRedirect place="plans" tab="new" /> },
           { path: 'board', element: <ProjectTabRedirect place="plans" tab="board" /> },
           { path: 'playbooks', element: <ProjectTabRedirect place="plans" tab="playbooks" /> },
-          { path: 'sessions', element: <Sessions /> },
-          { path: 'sessions/:id', element: <SessionDetailPage /> },
+          { path: 'sessions', element: pg(<Sessions />) },
+          { path: 'sessions/:id', element: pg(<SessionDetailPage />) },
+          { path: 'needs-you', element: pg(<NeedsYou />) },
           { path: 'inbox', element: ws(<Inbox />), handle: { fill: true } },
           { path: 'approvals', element: <ProjectApprovalsRedirect /> },
           { path: 'approvals/manage', element: ws(<Approvals />) },
@@ -350,12 +412,29 @@ if (!rootEl) {
   throw new Error('missing #root element');
 }
 
-createRoot(rootEl).render(
-  <StrictMode>
-    <ThemeProvider>
-      <ProjectColorProvider>
-        <RouterProvider router={router} />
-      </ProjectColorProvider>
-    </ThemeProvider>
-  </StrictMode>,
-);
+function renderApp(el: HTMLElement): void {
+  createRoot(el).render(
+    <StrictMode>
+      <I18nProvider i18n={i18n}>
+        <ThemeProvider>
+          <ProjectColorProvider>
+            <RouterProvider router={router} />
+          </ProjectColorProvider>
+        </ThemeProvider>
+      </I18nProvider>
+    </StrictMode>,
+  );
+}
+
+// The production bundle carries message ids only, so the active locale's
+// catalogs must be loaded before the first render. A failed chunk load falls
+// back to English rather than leaving the dashboard blank.
+const initialLocale = readLocale();
+const i18nReady = activate(initialLocale)
+  .catch((err: unknown) => {
+    console.warn(`i18n: failed to load the "${initialLocale}" catalogs, falling back to English`, err);
+    return activate('en');
+  })
+  .catch((err: unknown) => console.error('i18n: failed to load the English catalogs', err));
+// consumeUnlockFragment never rejects; allSettled keeps the render unconditional.
+void Promise.allSettled([i18nReady, unlocked]).then(() => renderApp(rootEl));

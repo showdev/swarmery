@@ -23,11 +23,16 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/planrev"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/poolcfg"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/quality"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/runcore"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/tddcheck"
 )
 
 // Sentinel errors mapped to HTTP statuses by the api layer.
@@ -93,6 +98,16 @@ type Service struct {
 	// the same value wsingest gets (mirrors dispatch.Service.WorkspaceRoot); ""
 	// leaves the prompt's placeholder in place.
 	WorkspaceRoot string
+	// Requests sizes a planner session from the live resource settings
+	// (poolcfg.Snapshot.Request). Planning stays OUTSIDE the resource pool (D-1,
+	// three-engines-inherit): its admission is still the per-project single
+	// flight above and nothing else, and the session is told the "planning"
+	// profile's budget through an unpooled grant. nil keeps the landed per-spawn
+	// budget (bare unit tests).
+	Requests func(kind string, override *runcore.Share) runcore.Request
+	// Slots lists a running planner under the pool's unpooled sessions
+	// (runcore.Slots.TrackUnpooled). nil lists nothing.
+	Slots *runcore.Slots
 
 	mu     sync.Mutex
 	active map[int64]run // projectID → in-flight planner
@@ -229,9 +244,45 @@ func (s *Service) Start(projectID int64, idea, model, effort string) (sessionUUI
 	log.Printf("planning: start project=%d uuid=%s cwd=%q model=%s effort=%s (%d chars idea)", projectID, uuid, path.String, modelID, effortID, len(idea))
 	s.notify(projectID) // active=true → page shows the run
 
-	spec := RunSpec{Prompt: BuildPrompt(idea, s.WorkspaceRoot), SessionUUID: uuid, Cwd: path.String, Model: modelID, Effort: effortID}
+	// The project facts the prompt adapts to: whether a `**TDD:** on` would be
+	// checked at all, and the `quality.level` the planner proposes against.
+	projectJSON := filepath.Join(path.String, ".claude", "project.json")
+	promptOpts := PromptOptions{TDDSuites: len(tddcheck.Suites(projectJSON)) > 0}
+	promptOpts.Quality, promptOpts.QualitySet = quality.ProjectLevel(projectJSON)
+	spec := RunSpec{Prompt: BuildPromptWith(idea, s.WorkspaceRoot, promptOpts), SessionUUID: uuid, Cwd: path.String, Model: modelID, Effort: effortID,
+		WritableDirs: s.planWritable()}
 	s.spawn(func() { s.runAndHandle(ctx, cancel, projectID, spec) })
 	return uuid, nil
+}
+
+// planWritable is what a PLAN-mode run may write under: the workspace root this
+// daemon scans, or nothing when none is configured (bare unit tests) — a
+// missing root must not widen the planner to the whole disk.
+func (s *Service) planWritable() []string {
+	if root := strings.TrimSpace(s.WorkspaceRoot); root != "" {
+		return []string{root}
+	}
+	return nil
+}
+
+// WritableDirs is the writable set of the wizard behind sessionUUID, for a
+// resume of it: the PROCEED turn that writes the plan (or stages the revision)
+// is a resume, so it must carry the same Edit rules as the first turn.
+// plan-mode → the workspace root; revise-mode → its scratch dir; an unknown
+// uuid → none.
+func (s *Service) WritableDirs(sessionUUID string) []string {
+	var mode string
+	err := s.DB.QueryRow(`SELECT mode FROM planning_sessions WHERE session_uuid = ?`, sessionUUID).Scan(&mode)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("error: planning: read mode uuid=%s: %v", sessionUUID, err)
+		}
+		return nil
+	}
+	if mode == ModeRevise {
+		return []string{filepath.Join(s.scratchRoot(), sessionUUID)}
+	}
+	return s.planWritable()
 }
 
 // scratchRoot resolves the staging root for revise sessions.
@@ -384,7 +435,10 @@ func (s *Service) StartRevise(taskID int64, reason string, triggerPhaseID *int64
 		taskID, projectID, uuid, planDir, scratchDir)
 	s.notify(projectID)
 
-	spec := RunSpec{Prompt: prompt, SessionUUID: uuid, Cwd: projPath.String, Model: DefaultModel, Effort: reviseEffort}
+	// The revise run stages into its scratch dir and writes nothing else — the
+	// plan dir included (Apply is a later, separate decision).
+	spec := RunSpec{Prompt: prompt, SessionUUID: uuid, Cwd: projPath.String, Model: DefaultModel, Effort: reviseEffort,
+		WritableDirs: []string{scratchDir}}
 	s.spawn(func() { s.runAndHandle(ctx, cancel, projectID, spec) })
 	return uuid, nil
 }
@@ -451,6 +505,12 @@ func readSeedDocs(planDir string) []SeedDoc {
 // (ingested independently); here we only log the outcome and re-emit the frozen
 // session_updated at the run's edges.
 func (s *Service) runAndHandle(ctx context.Context, cancel context.CancelFunc, projectID int64, spec RunSpec) {
+	// The session budget, built at the spawn (both a plan run and a revise run
+	// pass through here) and listed under the pool's unpooled sessions until the
+	// process has exited — whichever way it exits.
+	grant, untrack := s.runGrant(projectID, spec.SessionUUID)
+	spec.Grant = grant
+	defer untrack()
 	defer func() {
 		cancel()
 		s.mu.Lock()
@@ -481,6 +541,27 @@ func (s *Service) runAndHandle(ctx context.Context, cancel context.CancelFunc, p
 	default:
 		log.Printf("planning: run project=%d uuid=%s completed in %s", projectID, spec.SessionUUID, run.Duration)
 	}
+}
+
+// unpooledKey names a project's planner in the pool's unpooled list.
+func unpooledKey(projectID int64) string {
+	return "planning:" + strconv.FormatInt(projectID, 10)
+}
+
+// runGrant is a planner session's unpooled grant ("planning" profile, nothing
+// reserved) and the untrack that ends its listing. (nil, a no-op) without the
+// Requests seam: grant-less, the landed per-spawn budget, unlisted.
+func (s *Service) runGrant(projectID int64, uuid string) (*runcore.Grant, func()) {
+	if s.Requests == nil {
+		return nil, func() {}
+	}
+	req := s.Requests(poolcfg.KindPlanning, nil)
+	req.Key, req.UUID = unpooledKey(projectID), uuid
+	g := runcore.UnpooledGrant(req)
+	if s.Slots == nil {
+		return &g, func() {}
+	}
+	return &g, s.Slots.TrackUnpooled(g)
 }
 
 // Cancel aborts the project's wizard: stamps every open planning_sessions row

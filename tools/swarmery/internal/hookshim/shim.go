@@ -20,6 +20,9 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/ingest"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/linksig"
 )
 
 // Hook event names (the `swarmery hook <event>` argument = URL path suffix).
@@ -42,6 +45,16 @@ const (
 	maxStdin            = 4 << 20
 )
 
+// authRetryDelay is how long the shim waits after a 401 before it re-reads the
+// token file and retries once: just past the daemon's 1 s token re-read
+// throttle (link.Holder), so a retry after a rotation lands on a daemon that
+// has reloaded. A var so tests can shorten it.
+var authRetryDelay = 1100 * time.Millisecond
+
+// maxTokenFile caps the token file read. A token is 64 hex characters and a
+// newline; anything larger is not a token the daemon minted.
+const maxTokenFile = linksig.MaxKeyFile
+
 // Config wires the shim; zero values fall back to the frozen defaults.
 type Config struct {
 	BaseURL        string        // daemon origin, e.g. http://127.0.0.1:7777
@@ -50,6 +63,12 @@ type Config struct {
 	Stdout         io.Writer     // hook stdout (the decision channel to Claude)
 	Stderr         io.Writer     // operator notices (spinner hint)
 	LogPath        string        // one-line-per-call audit log; "" disables
+	// TokenPath is the link token file (link.TokenPath(home)), read on every
+	// call: every request is signed with it (internal/linksig) and an answer
+	// counts only when the daemon's signature on it verifies. "" or a
+	// missing/unreadable file sends no Authorization: the daemon then answers
+	// 401 and the shim fails open like on any non-200.
+	TokenPath string
 }
 
 // hookSpecificOutput is the verified decision contract (E2/E3): stdout shape
@@ -203,6 +222,12 @@ type hookDecisionBody struct {
 
 // post sends the hook stdin to the daemon. onResp (may be nil) classifies a
 // received response; transport failures return their own outcome strings.
+//
+// The link token is read from cfg.TokenPath on every call. A 401 gets one
+// retry: after authRetryDelay (only when a token was sent — the daemon's
+// re-read throttle) the file is re-read and the request sent again. With no
+// token on disk the outcome is "auth-missing"; a second 401 is "http-401".
+// Either way the shim fails open. The token never reaches an outcome string.
 func post(cfg Config, event string, body []byte, timeout time.Duration, onResp func(*http.Response) string) string {
 	client := &http.Client{
 		Timeout: timeout,
@@ -211,21 +236,89 @@ func post(cfg Config, event string, body []byte, timeout time.Duration, onResp f
 			DisableKeepAlives: true,
 		},
 	}
-	req, err := http.NewRequest(http.MethodPost, cfg.BaseURL+"/api/hooks/"+event, bytes.NewReader(body))
-	if err != nil {
-		return "request-error"
+	url := cfg.BaseURL + "/api/hooks/" + event
+	tok := readLinkToken(cfg.TokenPath)
+	resp, nonce, outcome := send(client, url, body, tok)
+	if resp == nil {
+		return outcome
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return "unreachable" // connect refused / timeout / poll deadline
+	if resp.StatusCode == http.StatusUnauthorized {
+		discard(resp)
+		if tok != "" {
+			time.Sleep(authRetryDelay)
+		}
+		if tok = readLinkToken(cfg.TokenPath); tok == "" {
+			return "auth-missing"
+		}
+		if resp, nonce, outcome = send(client, url, body, tok); resp == nil {
+			return outcome
+		}
 	}
 	defer resp.Body.Close()
+	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
 	if onResp == nil {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 		return fmt.Sprintf("http-%d", resp.StatusCode)
 	}
+	if err != nil {
+		return "read-error"
+	}
+	// Only the daemon's own answer is acted on: it signs it over this
+	// request's nonce, its status and its body. Anything else that holds the
+	// port gets the fail-open path (the native dialog), whatever it says.
+	if !linksig.VerifyResponse(tok, nonce, resp.StatusCode, answer, resp.Header.Get(linksig.ResponseHeader)) {
+		return fmt.Sprintf("unsigned-http-%d", resp.StatusCode)
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(answer))
 	return onResp(resp)
+}
+
+// maxAnswer bounds the daemon answer the shim reads (and verifies).
+const maxAnswer = 1 << 20
+
+// send POSTs one attempt, signed with tok (Swarmery-HMAC: the token itself
+// never goes on the wire), and returns the nonce the answer must be signed
+// over. With no token the request carries no Authorization. A nil response
+// comes with its transport outcome.
+func send(client *http.Client, url string, body []byte, tok string) (*http.Response, string, string) {
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, "", "request-error"
+	}
+	req.Header.Set("Content-Type", "application/json")
+	var nonce string
+	if tok != "" {
+		if nonce, err = newNonce(); err != nil {
+			return nil, "", "nonce-error"
+		}
+		req.Header.Set("Authorization", linksig.Authorization(tok, http.MethodPost, req.URL.RequestURI(), time.Now().Unix(), nonce, body))
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", "unreachable" // connect refused / timeout / poll deadline
+	}
+	return resp, nonce, ""
+}
+
+// newNonce is 16 random bytes, hex-encoded.
+func newNonce() (string, error) {
+	return linksig.NewNonce()
+}
+
+// discard drains and closes a response the shim does not classify.
+func discard(resp *http.Response) {
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+}
+
+// readLinkToken returns the trimmed token file content, or "" — no token, so
+// no header — when path is empty, the file is missing or unreadable, is a
+// symlink or any other non-regular file, or holds more than maxTokenFile
+// bytes. The file is Lstat-ed before the open and the opened file must be that
+// same file, so a swap to a symlink in between is refused too. The shim never
+// mints or chmods the file: that is the daemon's job (link.EnsureToken).
+// It is linksig.ReadKeyFile, the reader every signing client shares.
+func readLinkToken(path string) string {
+	return linksig.ReadKeyFile(path)
 }
 
 func toolNameOf(body []byte) string {
@@ -251,7 +344,21 @@ func injectSessionStartExtras(body []byte) ([]byte, error) {
 	}
 	m["pid"] = os.Getppid()
 	m["terminal"] = readTerminalIdentity()
+	m["launchAccount"] = readLaunchAccount()
 	return json.Marshal(m)
+}
+
+// readLaunchAccount is the account this session was LAUNCHED as, read from the
+// shim's own environment the way readTerminalIdentity reads its variables: an
+// unset CLAUDE_CONFIG_DIR is the default account, any other dir is keyed the
+// way ingest.AccountFor keys a transcript root (<configDir>/projects). The
+// daemon stores it beside sessions.account (where the transcript landed).
+func readLaunchAccount() string {
+	dir := os.Getenv("CLAUDE_CONFIG_DIR")
+	if dir == "" {
+		return ingest.DefaultAccount
+	}
+	return ingest.AccountFor(filepath.Join(dir, "projects"))
 }
 
 // terminalIdentity is the terminal tab that owns this session, captured once

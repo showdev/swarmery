@@ -29,7 +29,10 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/ingest"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/runcore"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/settings"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/workaround"
 )
 
 // DefaultRescanInterval is the fallback periodic rescan cadence. Workspace
@@ -59,7 +62,7 @@ func Root() string {
 	if v := os.Getenv("AGENT_WORKSPACE_ROOT"); v != "" {
 		return v
 	}
-	if v := os.Getenv("SWARMERY_WORKSPACE_ROOT"); v != "" {
+	if v := settings.Getenv("SWARMERY_WORKSPACE_ROOT"); v != "" {
 		return v
 	}
 	return DefaultWorkspaceRoot()
@@ -75,6 +78,13 @@ type Config struct {
 	// subcommand leaves it nil (no publishing). Kept as a plain callback so
 	// wsingest stays free of api/bus imports (pattern: api/dispatch.go Notify).
 	NotifyPlan func(taskID int64)
+	// HealPlan, when non-nil, is called with the tasks.id of every task whose
+	// plan/ change was committed by a scan pass, AFTER the commit — so the
+	// re-derived checkbox counts are what it reads. The serve path wires it to
+	// the phase-run service's stale-blocked heal (phaserun.HealResolvedBlocked,
+	// decision D-7); a callback for the same reason NotifyPlan is one: wsingest
+	// must not import phaserun (phaserun imports wsingest).
+	HealPlan func(taskID int64)
 }
 
 func (c Config) withDefaults() Config {
@@ -125,13 +135,19 @@ func New(db *sql.DB, cfg Config) *Scanner {
 // errors are logged, never fatal — the loop always keeps ticking (pattern:
 // internal/sysscan).
 func (s *Scanner) Run(ctx context.Context) error {
+	// The pass time is logged because the loop is serial: a doc change that lands
+	// while a pass runs waits for it to end, then for a whole new pass, so the
+	// index lags the doc by up to two of these. Without the number a slow pass
+	// looks like a missed fsnotify event.
 	scan := func() {
+		start := time.Now()
 		stats, err := s.Scan()
+		took := time.Since(start).Round(time.Millisecond)
 		if err != nil {
-			log.Printf("error: wsingest scan: %v", err)
+			log.Printf("error: wsingest scan (after %s): %v", took, err)
 			return
 		}
-		log.Printf("wsingest: %s", stats)
+		log.Printf("wsingest: %s took=%s", stats, took)
 	}
 
 	// Before the first pass, once per daemon start: fold the lesson titles that
@@ -292,6 +308,19 @@ type workspace struct {
 	codePath    string // "" when unmapped
 	displayName string
 	projectID   sql.NullInt64
+}
+
+// workspaceCodeNorms normalizes each workspace's codePath exactly once.
+// normPath resolves symlinks (a real filesystem walk), so computing it inside
+// a loop keyed by card or session rather than by workspace redoes the same
+// walk for every row that shares a workspace — see the heuristic-link loop in
+// Scan, which used to call normPath once per (session, card) pair.
+func workspaceCodeNorms(workspaces []*workspace) []string {
+	out := make([]string, len(workspaces))
+	for i, ws := range workspaces {
+		out[i] = normPath(ws.codePath)
+	}
+	return out
 }
 
 type projectRow struct {
@@ -602,7 +631,10 @@ func (s *Scanner) Scan() (Stats, error) {
 
 	// Heuristic links: cwd under the workspace code_path AND time overlap with
 	// the card's [start, archived|now] window → best card per session, with
-	// confidence = overlap fraction of the session duration.
+	// confidence = overlap fraction of the session duration. codeNorms is
+	// computed once per workspace, not once per (session, card) pair — see
+	// workspaceCodeNorms.
+	codeNorms := workspaceCodeNorms(workspaces)
 	for _, sess := range sessions {
 		if !sess.ok || sess.cwdNorm == "" || explicitSessions[sess.id] {
 			continue
@@ -611,7 +643,7 @@ func (s *Scanner) Scan() (Stats, error) {
 		var bestStart time.Time
 		best := 0.0
 		for _, tc := range cards {
-			cp := normPath(workspaces[tc.wsIdx].codePath)
+			cp := codeNorms[tc.wsIdx]
 			if cp == "" || (sess.cwdNorm != cp && !strings.HasPrefix(sess.cwdNorm, cp+"/")) {
 				continue
 			}
@@ -788,19 +820,16 @@ func (s *Scanner) taskProjectID(ws *workspace, now time.Time) (int64, error) {
 	if name == "" {
 		name = ws.slug
 	}
-	if _, err := s.db.Exec(`
-		INSERT INTO projects (path, slug, name, first_seen)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT(path) DO NOTHING`,
-		path, ws.slug, name, now.Format(time.RFC3339)); err != nil {
-		return 0, err
-	}
-	var id int64
-	if err := s.db.QueryRow(`SELECT id FROM projects WHERE path = ?`, path).Scan(&id); err != nil {
+	// Through ingest.InsertProject, never a bare INSERT: projects.slug is
+	// unique, and a workspace dir named after a slug another project already
+	// holds (a registry slug, a path-derived one) must still get its row — a
+	// failed insert here would drop every card of the workspace on every scan.
+	id, _, err := ingest.InsertProject(s.db, path, ws.slug, name, now.Format(time.RFC3339), nil)
+	if err != nil {
 		return 0, err
 	}
 	ws.projectID = sql.NullInt64{Int64: id, Valid: true}
-	_, err := s.db.Exec(`UPDATE workspaces SET project_id = ? WHERE id = ?`, id, ws.id)
+	_, err = s.db.Exec(`UPDATE workspaces SET project_id = ? WHERE id = ?`, id, ws.id)
 	return id, err
 }
 
@@ -893,6 +922,57 @@ func (s *Scanner) linkRunSessions(warn func(string, ...any)) {
 // upsertLink can never let this overwrite one.
 const planDirLinkConfidence = 0.9
 
+// linkPlanDirEditorsQuery is a half-open range seek on idx_fc_path, not a LIKE:
+// on the live table (file_changes, ~20k rows then, growing with every edit)
+// `file_path LIKE ? ESCAPE '\'` planned as a full SCAN using idx_fc_session —
+// SQLite will not turn a LIKE with a bound parameter into an index range on
+// its own — and this query runs once per workspace task card on every
+// wsingest tick (phase-1-profile-before.txt: ~25% cumulative CPU share under
+// wsingest.(*Scanner).Scan). prefixRange's [lo, hi) bounds make the planner
+// SEARCH idx_fc_path instead (see TestLinkPlanDirEditorsRangeQueryPlan).
+//
+// Two forms, chosen in Go rather than with an "upper bound is the empty string OR …" guard in one
+// query: that guard alone made SQLite give up the index range plan and fall
+// back to the same full SCAN this fix exists to avoid (checked by hand
+// against the live-sized copy). linkPlanDirEditorsQueryNoUpper is the
+// practically-never-taken path (prefixRange returns "" only for an
+// all-0xFF or empty prefix; task directories are never either).
+const linkPlanDirEditorsQuery = `
+	SELECT DISTINCT session_id FROM file_changes
+	 WHERE file_path >= ? AND file_path < ?`
+const linkPlanDirEditorsQueryNoUpper = `
+	SELECT DISTINCT session_id FROM file_changes
+	 WHERE file_path >= ?`
+
+// planPrefix is the exact prefix linkPlanDirEditors seeks: taskDir's
+// plan/ subdirectory plus a trailing separator, so a sibling directory whose
+// name merely starts with "plan" (or a slug sharing a prefix) never matches.
+func planPrefix(taskDir string) string {
+	return filepath.Join(taskDir, "plan") + string(filepath.Separator)
+}
+
+// prefixRange turns a literal path prefix into the half-open byte range
+// [lo, hi) equivalent to `col LIKE prefix || '%'` under SQLite's default
+// BINARY collation: lo is the prefix itself, hi is the prefix with its last
+// byte that is below 0xFF incremented, after trimming any trailing 0xFF bytes
+// (which already compare as the maximum and can never be incremented). hi is
+// "" when every byte is 0xFF (or the prefix is empty) — the range is then
+// open-ended above, which the caller must treat as "no upper bound".
+func prefixRange(prefix string) (lo, hi string) {
+	b := []byte(prefix)
+	i := len(b)
+	for i > 0 && b[i-1] == 0xFF {
+		i--
+	}
+	if i == 0 {
+		return prefix, ""
+	}
+	hiBytes := make([]byte, i)
+	copy(hiBytes, b[:i])
+	hiBytes[i-1]++
+	return prefix, string(hiBytes)
+}
+
 // linkPlanDirEditors links sessions that edited files under <taskDir>/plan/ to that
 // task. Both zones are covered because the caller iterates every card, working and
 // archive alike — a session may well keep editing a plan after it was archived.
@@ -900,16 +980,16 @@ func (s *Scanner) linkPlanDirEditors(taskID int64, taskDir string, warn func(str
 	if taskDir == "" {
 		return
 	}
-	// LIKE, not GLOB: the prefix is a filesystem path that may contain % or _, both
-	// of which are LIKE wildcards, so they are escaped rather than left to match
-	// anything. A slug with an underscore matching a sibling slug would be a wrong
-	// link, not a missing one, which is the worse failure.
-	prefix := escapeLike(filepath.Join(taskDir, "plan")) + string(filepath.Separator) + "%"
+	lo, hi := prefixRange(planPrefix(taskDir))
 	// Collect before writing — single connection, see linkRunSessions.
 	var sessionIDs []int64
-	rows, err := s.db.Query(`
-		SELECT DISTINCT session_id FROM file_changes
-		 WHERE file_path LIKE ? ESCAPE '\'`, prefix)
+	var rows *sql.Rows
+	var err error
+	if hi == "" {
+		rows, err = s.db.Query(linkPlanDirEditorsQueryNoUpper, lo)
+	} else {
+		rows, err = s.db.Query(linkPlanDirEditorsQuery, lo, hi)
+	}
 	if err != nil {
 		warn("plan-dir links task#%d: %v", taskID, err)
 		return
@@ -948,8 +1028,37 @@ func escapeLike(s string) string {
 // lives in internal/runcore — the run engines write explicit links through the same
 // statement, and two copies of "explicit always wins" is one copy too many for a
 // rule whose whole job is to be consistent across writers.
+//
+// A link that did not exist before also triggers one workaround-words scan of
+// the session (verify-not-trust phase 5): an interactive run-plan session is
+// tailed BEFORE this pass links it to its plan, so the ingest hook — which only
+// scans phase-linked sessions — saw nothing to do for it. Callers never hold a
+// cursor here (single connection), which the scan's own reads rely on.
 func (s *Scanner) upsertLink(taskID, sessionID int64, source string, confidence *float64) error {
-	return runcore.UpsertLink(s.db, taskID, sessionID, source, confidence)
+	var existed int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM task_sessions WHERE task_id = ? AND session_id = ?`,
+		taskID, sessionID).Scan(&existed); err != nil {
+		return err
+	}
+	if err := runcore.UpsertLink(s.db, taskID, sessionID, source, confidence); err != nil {
+		return err
+	}
+	if existed == 0 {
+		s.scanWorkaround(sessionID)
+	}
+	return nil
+}
+
+// scanWorkaround scans a newly linked session for workaround words. Best-effort:
+// the hits are a hint, so a failure is logged and the link stands.
+func (s *Scanner) scanWorkaround(sessionID int64) {
+	var uuid string
+	if err := s.db.QueryRow(`SELECT session_uuid FROM sessions WHERE id = ?`, sessionID).Scan(&uuid); err != nil {
+		return
+	}
+	if _, err := workaround.ScanSession(s.db, workaround.Default(), uuid, time.Now()); err != nil {
+		log.Printf("warn: wsingest: workaround scan of session %s: %v", uuid, err)
+	}
 }
 
 func nullStr(s string) any {

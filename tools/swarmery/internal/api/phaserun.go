@@ -31,6 +31,7 @@ import (
 
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/claudeflags"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/phasediag"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/phasegate"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/phaserun"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/planning"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/runcore"
@@ -103,11 +104,14 @@ func (h *Handler) parsePhaseRunParams(w http.ResponseWriter, r *http.Request) (p
 	return phaseID, true
 }
 
-// runPhase — POST /api/epics/{taskId}/phases/{phaseId}/run [{model?}].
+// runPhase — POST /api/epics/{taskId}/phases/{phaseId}/run [{model?, effort?, force?}].
 // requireLocalOrigin. 202 {status:"running", sessionUuid}; 400 unknown REQUEST
 // model; 404 unknown phase; 409 already running / unmet deps (body names them) /
-// unreadable doc / an unknown `**Model:**` in the phase doc (body names the doc)
-// / pathless project / any branch sentinel; 503 not attached.
+// dependencies on unmerged, diverged run branches (`deps-unmerged`, body names the
+// branches) / a blocked phase nothing has changed for (`blocked-unchanged`, body
+// carries the reason and when it lapses) / unreadable doc / an unknown
+// `**Model:**` in the phase doc (body names the doc) / pathless project / any
+// branch sentinel; 503 not attached.
 // EVERY 409 carries a `code` (see runconflict.go) alongside its pre-existing
 // fields, so the client discriminates on one stable value instead of sniffing
 // which fields happen to be present.
@@ -117,6 +121,10 @@ func (h *Handler) parsePhaseRunParams(w http.ResponseWriter, r *http.Request) (p
 // for this run, and an absent or empty body (every caller before this endpoint
 // grew one) runs exactly as it always did — falling through the doc's declaration
 // to the env knob (phaserun.resolveModel owns the four-rung ladder).
+//
+// `force` (default false) is the operator's "run it anyway" for ONE refusal: the
+// `blocked-unchanged` 409. It overrides nothing else — a forced run still answers
+// to every other gate above.
 func (h *Handler) runPhase(w http.ResponseWriter, r *http.Request) {
 	if phaserunSvc == nil {
 		writeClientErr(w, http.StatusServiceUnavailable, "phase runs not attached")
@@ -132,21 +140,101 @@ func (h *Handler) runPhase(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Model  string `json:"model"`
 		Effort string `json:"effort"`
+		Force  bool   `json:"force"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		writeClientErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
 
-	uuid, err := phaserunSvc.Start(phaseID, body.Model, body.Effort)
+	startPhaseRun(w, phaseID, phaserun.StartOptions{
+		Model:  body.Model,
+		Effort: body.Effort,
+		Force:  body.Force,
+	})
+}
+
+// startPhaseRun is THE phase-run start once the phase is resolved: the attached
+// service's StartWith, its refusal mapped by writePhaseStartRefusal, and the 202
+// {status, sessionUuid}. runPhase and the link's POST /api/link/plan/run both
+// end here, so the terminal and the Plans page get the same answer for the same
+// phase. The caller has already checked phaserunSvc is attached.
+func startPhaseRun(w http.ResponseWriter, phaseID int64, opts phaserun.StartOptions) {
+	uuid, err := phaserunSvc.StartWith(phaseID, opts)
+	if err != nil {
+		writePhaseStartRefusal(w, err)
+		return
+	}
+	writeJSONStatus(w, http.StatusAccepted, map[string]string{
+		"status":      "running",
+		"sessionUuid": uuid,
+	})
+}
+
+// Codes a refusal carries when writePhaseStartRefusal's answer names none of its
+// own (a 400/404 {error} or a 500): the HTTP status class, so a caller that only
+// reads {code, message} still tells a bad request from a daemon failure.
+const (
+	codeStartBadRequest = "bad-request"
+	codeStartNotFound   = "not-found"
+	codeStartFailed     = "start-failed"
+)
+
+// phaseStartRefusal is writePhaseStartRefusal reduced to {code, message} for a
+// surface that reports a refused start inside its own answer instead of as the
+// HTTP response (answerPhaseDecision's rerun). It renders through the very same
+// mapping into a buffer, so the two can never drift apart: code is the body's
+// `code` (or the status class when the arm wrote none), message its sentence —
+// `message` where the body has one (low_quota, account-breaker put the code in
+// `error`), else `error`.
+func phaseStartRefusal(err error) (code, message string) {
+	rec := &jsonCapture{header: http.Header{}}
+	writePhaseStartRefusal(rec, err)
+	var body struct {
+		Code    string `json:"code"`
+		Error   string `json:"error"`
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(rec.body.Bytes(), &body)
+	code, message = body.Code, body.Message
+	if message == "" {
+		message = body.Error
+	}
+	if message == "" {
+		message = err.Error()
+	}
+	if code == "" {
+		switch {
+		case rec.status == http.StatusNotFound:
+			code = codeStartNotFound
+		case rec.status >= 400 && rec.status < 500:
+			code = codeStartBadRequest
+		default:
+			code = codeStartFailed
+		}
+	}
+	return code, message
+}
+
+// writePhaseStartRefusal renders a non-nil phaserun.StartWith error — the ONE
+// mapping of a refused phase start onto its HTTP answer, shared by every surface
+// that starts a phase run (runPhase, and landPhase's action "return") so the two
+// can never drift apart. Anything it does not name is a 500.
+func writePhaseStartRefusal(w http.ResponseWriter, err error) {
 	var depsErr *phaserun.DepsUnmetError
+	var unmergedErr *phaserun.DepsUnmergedError
+	var blockedErr *phaserun.BlockedUnchangedError
 	var dirtyErr *phaserun.BranchDirtyError
 	var noSlot *runcore.NoSlotError
 	var docModelErr *phaserun.DocModelError
 	var docEffortErr *phaserun.DocEffortError
+	var docResourcesErr *phaserun.DocResourcesError
+	var manualOnlyErr *phaserun.ManualOnlyError
+	var earliestErr *phaserun.NotYetEarliestError
+	var decisionErr *phaserun.DecisionUndecidedError
 	// Start wraps the reclaim/acquire failures (fmt.Errorf("reclaim run branch:
 	// %w", …)), so errors.Is still matches through the wrap. Resolved BEFORE the
-	// switch and placed above the generic arm — an arm below `case err != nil` is
+	// switch and placed above the generic arm — an arm below `default` is
 	// unreachable, which no body assertion would ever reveal.
 	wtCode, wtMsg, isWtConflict := worktreeConflict(err)
 	switch {
@@ -173,6 +261,44 @@ func (h *Handler) runPhase(w http.ResponseWriter, r *http.Request) {
 			"doc":      docEffortErr.Doc,
 			"declared": docEffortErr.Declared,
 		})
+	// The `**Resources:**` twin: an unparseable row (field "") or a value outside
+	// the daemon's bounds. Never clamped — the author edits the line.
+	case errors.As(err, &docResourcesErr):
+		writeConflictFields(w, codeDocResourcesInvalid, docResourcesErr.Error(), map[string]any{
+			"doc":      docResourcesErr.Doc,
+			"declared": docResourcesErr.Declared,
+			"field":    docResourcesErr.Field,
+			"value":    docResourcesErr.Value,
+			"min":      docResourcesErr.Min,
+			"max":      docResourcesErr.Max,
+		})
+	// The phase doc's own gates (phase-run outcomes plan, phase 3): a date that
+	// has not come, and criteria only a human can close. Nothing was started.
+	case errors.As(err, &earliestErr):
+		writeConflictFields(w, codeNotYetEarliest, earliestErr.Error(), map[string]any{
+			"earliest": earliestErr.Earliest,
+			"hint":     hintNotYetEarliest,
+		})
+	// The decision hold (migration 0122): read-only like the doc gates above and,
+	// like them, not lifted by force — the fix is to take the decision.
+	// "holds" names each holding decision with its planning-turn link (the
+	// "decide now" target; verify-not-trust phase 10).
+	case errors.As(err, &decisionErr):
+		holds := decisionErr.Refs
+		if holds == nil {
+			holds = []phasegate.HoldRef{}
+		}
+		writeConflictFields(w, codeDecisionUndecided, decisionErr.Error(), map[string]any{
+			"decisions": decisionErr.Decisions,
+			"detail":    decisionErr.Detail,
+			"holds":     holds,
+			"hint":      hintDecisionUndecided,
+		})
+	case errors.As(err, &manualOnlyErr):
+		writeConflictFields(w, codeManualOnly, manualOnlyErr.Error(), map[string]any{
+			"manualOpen": manualOnlyErr.ManualOpen,
+			"hint":       hintManualOnly,
+		})
 	case errors.Is(err, planning.ErrUnknownEffort):
 		writeClientErr(w, http.StatusBadRequest,
 			"unknown effort: choose one of "+strings.Join(claudeflags.ValidEfforts(), ", "))
@@ -195,10 +321,38 @@ func (h *Handler) runPhase(w http.ResponseWriter, r *http.Request) {
 	// nothing was stamped — 429 with the reset time, not a 409.
 	case errors.Is(err, runcore.ErrLowQuota):
 		writeLowQuota(w, err)
+	// The run's account cannot run (its circuit breaker is open). Nothing was
+	// stamped; the body names the account, why, and when a quota opening resets.
+	case errors.Is(err, runcore.ErrAccountBreaker):
+		writeAccountBreaker(w, err)
 	case errors.As(err, &depsErr):
 		writeConflictFields(w, codeDepsUnmet, depsErr.Error(), map[string]any{
 			"unmetDeps": depsErr.Unmet,
 		})
+	// The dependencies ARE complete — their work is on run branches that diverged
+	// and were never merged, so no single commit holds all of it. Not deps-unmet:
+	// nothing is unfinished, and the fix is a merge, so the body names the branches
+	// and what they were measured against. Nothing was acquired or stamped.
+	case errors.As(err, &unmergedErr):
+		writeDepsUnmerged(w, unmergedErr.Error(), unmergedErr.Branches, unmergedErr.Base)
+	// The last run ended blocked and nothing a re-run would see has changed. The
+	// body says why it blocked, since when, and when the refusal lapses; the same
+	// request with {"force": true} runs it anyway.
+	case errors.As(err, &blockedErr):
+		writeBlockedUnchanged(w, blockedErr.Error(), blockedErr.Reason, blockedErr.Since, blockedErr.RetryAfter)
+	// Base resolution picked a dependency branch to start on, and the run could not
+	// be given a worktree that contains it: a leftover worktree of this phase
+	// predates the dependency's tip (or the manager cannot stack at all). Start
+	// wraps the acquire failure, so errors.Is matches through the wrap; the message
+	// names the worktree to finish or remove. Must stay above `case err != nil`.
+	case errors.Is(err, phaserun.ErrCannotStack):
+		writeStackRefusal(w, codeCannotStack, err.Error())
+	// The commit the run was resolved to start on stopped resolving before the
+	// worktree was cut. A retry resolves afresh.
+	case errors.Is(err, worktree.ErrStartRefUnresolved):
+		writeStackRefusal(w, codeStartRefUnresolved,
+			"the dependency commit this run was to start from no longer resolves in the repository "+
+				"(its branch was deleted or rewritten a moment ago) — run the phase again")
 	case errors.Is(err, phaserun.ErrNoDoc):
 		writeConflict(w, codeDocUnreadable, "phase doc is unreadable")
 	case errors.Is(err, phaserun.ErrNoPath):
@@ -226,13 +380,8 @@ func (h *Handler) runPhase(w http.ResponseWriter, r *http.Request) {
 		})
 	case isWtConflict:
 		writeConflict(w, wtCode, wtMsg)
-	case err != nil:
-		writeErr(w, err)
 	default:
-		writeJSONStatus(w, http.StatusAccepted, map[string]string{
-			"status":      "running",
-			"sessionUuid": uuid,
-		})
+		writeErr(w, err)
 	}
 }
 
@@ -333,6 +482,89 @@ func (h *Handler) deletePhaseRunBranch(w http.ResponseWriter, r *http.Request) {
 // no reachable branch is excluded.
 var orphanBranchPattern = regexp.MustCompile(`^swarm/phase-([1-9][0-9]*)$`)
 
+// resolveOrphanBranch is the shared gate of the two orphan-branch actions
+// (delete, land): the query's branch must be a canonical swarm/phase-<id> name
+// whose id matches NO phase row, and the repo comes from the addressed epic's
+// project, never from the client. On a refusal it has already written the
+// response and returns ok=false.
+func (h *Handler) resolveOrphanBranch(w http.ResponseWriter, r *http.Request) (int64, string, string, bool) {
+	taskID, err := strconv.ParseInt(r.PathValue("taskId"), 10, 64)
+	if err != nil {
+		writeClientErr(w, http.StatusBadRequest, "invalid task id")
+		return 0, "", "", false
+	}
+	requested := strings.TrimSpace(r.URL.Query().Get("branch"))
+	if requested == "" {
+		writeClientErr(w, http.StatusBadRequest, "branch is required")
+		return 0, "", "", false
+	}
+	m := orphanBranchPattern.FindStringSubmatch(requested)
+	if m == nil {
+		writeConflict(w, codeBranchRefused,
+			"refusing to act on a branch outside the swarm/phase-<id> namespace")
+		return 0, "", "", false
+	}
+
+	// Guard 2: the id must match no phase row AT ALL. Scoped to the whole table on
+	// purpose — ids are global across epics, so an epic-scoped check would let this
+	// route delete another plan's live run branch.
+	//
+	// The capture is converted to int64 rather than bound as the string it arrives
+	// as. SQLite's INTEGER affinity would coerce '5' to 5 and the guard would work
+	// either way, but a guard on a destructive route should not rest on an implicit
+	// conversion: bound explicitly, "does this id have a row" cannot become "no row
+	// matched because the types differed", which fails OPEN and deletes the branch.
+	branchID, convErr := strconv.ParseInt(m[1], 10, 64)
+	if convErr != nil {
+		// Unreachable through orphanBranchPattern (^swarm/phase-([1-9][0-9]*)$),
+		// EXCEPT for an id too large for int64 — which lands here rather than sliding
+		// past the guard, since ParseInt returns the clamped MaxInt64 on range errors
+		// and that id would very likely have no row.
+		writeConflict(w, codeBranchRefused, "not a swarm/phase-<id> run branch")
+		return 0, "", "", false
+	}
+	// From here on the branch name is REBUILT from the validated id instead of being
+	// forwarded from the query string: the value that reaches `git branch -D` is
+	// generated by this process, not client bytes, so no argv slot can carry
+	// anything the pattern happened not to anticipate (CodeQL go/command-injection
+	// flags the forwarded form, and the flag is a fair reading of the shape even
+	// though the pattern already excluded leading dashes). The pattern's canonical
+	// [1-9][0-9]* id makes this an identity: branch == requested, always.
+	branch := runcore.PhaseBranch(branchID)
+
+	var one int
+	switch err := h.DB.QueryRow(
+		`SELECT 1 FROM epic_phases WHERE id = ?`, branchID).Scan(&one); {
+	case err == nil:
+		writeConflict(w, codeBranchLivePhase,
+			"that branch belongs to a live phase — act on it from that phase instead")
+		return 0, "", "", false
+	case !errors.Is(err, sql.ErrNoRows):
+		writeErr(w, err)
+		return 0, "", "", false
+	}
+
+	// The repo to operate in comes from the addressed epic's project, never from
+	// the client.
+	var projectPath sql.NullString
+	err = h.DB.QueryRow(`
+		SELECT p.path FROM tasks t JOIN projects p ON p.id = t.project_id
+		 WHERE t.id = ?`, taskID).Scan(&projectPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeClientErr(w, http.StatusNotFound, "epic not found")
+		return 0, "", "", false
+	}
+	if err != nil {
+		writeErr(w, err)
+		return 0, "", "", false
+	}
+	if projectPath.String == "" {
+		writeConflict(w, codeNoProjectPath, "project has no known path")
+		return 0, "", "", false
+	}
+	return taskID, branch, projectPath.String, true
+}
+
 // deleteOrphanBranch — DELETE /api/epics/{taskId}/orphan-branch?branch=…
 // requireLocalOrigin. Deletes a swarm/phase-<id> branch whose id matches NO
 // epic_phases row: work stranded under a previous id generation, which the
@@ -362,82 +594,12 @@ func (h *Handler) deleteOrphanBranch(w http.ResponseWriter, r *http.Request) {
 		writeClientErr(w, http.StatusServiceUnavailable, "phase runs not attached")
 		return
 	}
-	taskID, err := strconv.ParseInt(r.PathValue("taskId"), 10, 64)
-	if err != nil {
-		writeClientErr(w, http.StatusBadRequest, "invalid task id")
-		return
-	}
-	requested := strings.TrimSpace(r.URL.Query().Get("branch"))
-	if requested == "" {
-		writeClientErr(w, http.StatusBadRequest, "branch is required")
-		return
-	}
-	m := orphanBranchPattern.FindStringSubmatch(requested)
-	if m == nil {
-		writeConflict(w, codeBranchRefused,
-			"refusing to delete a branch outside the swarm/phase-<id> namespace")
+	_, branch, projectPath, ok := h.resolveOrphanBranch(w, r)
+	if !ok {
 		return
 	}
 
-	// Guard 2: the id must match no phase row AT ALL. Scoped to the whole table on
-	// purpose — ids are global across epics, so an epic-scoped check would let this
-	// route delete another plan's live run branch.
-	//
-	// The capture is converted to int64 rather than bound as the string it arrives
-	// as. SQLite's INTEGER affinity would coerce '5' to 5 and the guard would work
-	// either way, but a guard on a destructive route should not rest on an implicit
-	// conversion: bound explicitly, "does this id have a row" cannot become "no row
-	// matched because the types differed", which fails OPEN and deletes the branch.
-	branchID, convErr := strconv.ParseInt(m[1], 10, 64)
-	if convErr != nil {
-		// Unreachable through orphanBranchPattern (^swarm/phase-([1-9][0-9]*)$),
-		// EXCEPT for an id too large for int64 — which lands here rather than sliding
-		// past the guard, since ParseInt returns the clamped MaxInt64 on range errors
-		// and that id would very likely have no row.
-		writeConflict(w, codeBranchRefused, "not a swarm/phase-<id> run branch")
-		return
-	}
-	// From here on the branch name is REBUILT from the validated id instead of being
-	// forwarded from the query string: the value that reaches `git branch -D` is
-	// generated by this process, not client bytes, so no argv slot can carry
-	// anything the pattern happened not to anticipate (CodeQL go/command-injection
-	// flags the forwarded form, and the flag is a fair reading of the shape even
-	// though the pattern already excluded leading dashes). The pattern's canonical
-	// [1-9][0-9]* id makes this an identity: branch == requested, always.
-	branch := runcore.PhaseBranch(branchID)
-
-	var one int
-	switch err := h.DB.QueryRow(
-		`SELECT 1 FROM epic_phases WHERE id = ?`, branchID).Scan(&one); {
-	case err == nil:
-		writeConflict(w, codeBranchLivePhase,
-			"that branch belongs to a live phase — delete it from that phase instead")
-		return
-	case !errors.Is(err, sql.ErrNoRows):
-		writeErr(w, err)
-		return
-	}
-
-	// The repo to operate in comes from the addressed epic's project, never from
-	// the client.
-	var projectPath sql.NullString
-	err = h.DB.QueryRow(`
-		SELECT p.path FROM tasks t JOIN projects p ON p.id = t.project_id
-		 WHERE t.id = ?`, taskID).Scan(&projectPath)
-	if errors.Is(err, sql.ErrNoRows) {
-		writeClientErr(w, http.StatusNotFound, "epic not found")
-		return
-	}
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	if projectPath.String == "" {
-		writeConflict(w, codeNoProjectPath, "project has no known path")
-		return
-	}
-
-	existed, err := phaserunSvc.Wt.DeleteBranch(projectPath.String, branch)
+	existed, err := phaserunSvc.Wt.DeleteBranch(projectPath, branch)
 	wtCode, wtMsg, isWtConflict := worktreeConflict(err)
 	switch {
 	case isWtConflict:

@@ -34,14 +34,18 @@ var argvMarkers = []string{"--output-format", "--session-id", "--setting-sources
 // mode: their entire contract is stdout, and the daemon — not the model — writes
 // whatever lands on disk. Key is "<path>:<func>", value is why it is safe.
 var readOnlySites = map[string]string{
-	"internal/improve/runner.go:Run":                "the model returns a unified diff on stdout; internal/improve/apply.go applies it",
-	"internal/retroanalysis/runner.go:Run":          "the model returns the analysis on stdout; internal/retroanalysis persists the row",
-	"internal/handoff/runner.go:Run":                "the model returns handoff prose on stdout; internal/handoff/handoff.go does the os.WriteFile",
-	"internal/extract/runner.go:Run":                "classification pass — stdout JSON only, the caller persists the rows",
-	"internal/trajjudge/trajjudge.go:Run":           "advisory judge — stdout verdict only, persisted by the daemon",
-	"internal/decide/claude.go:spawnClaude":         "decision classifier (phase 9) — stdout JSON answer only, internal/decide persists the decisions row",
-	"internal/lessons/runner.go:Run":                "lesson candidates (phase 14) — stdout JSON only, internal/lessons validates and persists the rows",
-	"internal/api/project_config_probe.go:runProbe": "documented non-writing probe: it returns config suggestions and nothing else",
+	"internal/improve/runner.go:Run":                    "the model returns a unified diff on stdout; internal/improve/apply.go applies it",
+	"internal/retroanalysis/runner.go:Run":              "the model returns the analysis on stdout; internal/retroanalysis persists the row",
+	"internal/handoff/runner.go:Run":                    "the model returns handoff prose on stdout; internal/handoff/handoff.go does the os.WriteFile",
+	"internal/plainsum/runner.go:Run":                   "the model returns the plain-language retelling on stdout; internal/plainsum/plainsum.go stores it in plain_summaries",
+	"internal/extract/runner.go:Run":                    "classification pass — stdout JSON only, the caller persists the rows",
+	"internal/trajjudge/trajjudge.go:Run":               "advisory judge — stdout verdict only, persisted by the daemon",
+	"internal/decide/claude.go:spawnClaude":             "decision classifier (phase 9) — stdout JSON answer only, internal/decide persists the decisions row",
+	"internal/lessons/runner.go:Run":                    "lesson candidates (phase 14) — stdout JSON only, internal/lessons validates and persists the rows",
+	"internal/triage/judge.go:spawn":                    "triage judge — stdout JSON verdict only; internal/triage applies and persists it",
+	"internal/replyextract/replyextract.go:spawnClaude": "needs-you reply card — stdout JSON only, internal/replyextract validates and persists the reply_extracts row",
+	"internal/api/project_config_probe.go:runProbe":     "documented non-writing probe: it returns config suggestions and nothing else",
+	"internal/probe/judge.go:Judge":                     "proposal-probe blind judge — stdout JSON choice only; internal/probe persists the proposal_probes row",
 }
 
 // mustDetect are sites the scanner has to keep finding. Without this a heuristic
@@ -50,7 +54,7 @@ var readOnlySites = map[string]string{
 var mustDetect = []string{
 	"internal/runcore/spawner.go:Args",
 	"internal/api/resume.go:resumeArgs",
-	"internal/routines/runner.go:Run",
+	"internal/routines/runner.go:RunGranted", // Run delegates to it (resource pool Phase 9: the grant-aware spawn)
 	"internal/provision/service.go:run",
 }
 
@@ -187,10 +191,11 @@ func scanFunc(fn *ast.FuncDecl) (lits map[string]bool, calls map[string]bool) {
 	return lits, calls
 }
 
-// decidesPermissionMode: the function asks claudeflags for its mode, in either
-// spelling (PermissionModeArgs for flat argv, Mode for a runcore.Spec value).
+// decidesPermissionMode: the function asks claudeflags for its mode, in any
+// spelling (PermissionModeArgs / ModeArgsFor for flat argv, Mode / ModeFor for a
+// runcore.Spec value).
 func decidesPermissionMode(calls map[string]bool) bool {
-	return calls["PermissionModeArgs"] || calls["Mode"]
+	return calls["PermissionModeArgs"] || calls["Mode"] || calls["ModeFor"] || calls["ModeArgsFor"]
 }
 
 // decidesEffort: the function asks claudeflags for its reasoning depth, in any

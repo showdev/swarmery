@@ -1,7 +1,8 @@
 // Package approvals implements the phase-2 remote-approval channel
 // (docs/hooks-protocol.md, FROZEN at gate 2.2): the permission_requests
 // store layer with the D6 dedup rule, the in-memory long-poll waiter
-// registry, the expiry sweeper, and the hooks heartbeat surfaced by
+// registry, the expiry sweeper, the boot-time heal of requests orphaned by
+// a daemon restart (amendment 3), and the hooks heartbeat surfaced by
 // GET /api/health.
 //
 // Concurrency model: all state transitions (Open / Resolve / Detach /
@@ -28,6 +29,7 @@ import (
 
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/ingest"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/notify"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/redact"
 )
 
 // Request statuses (permission_requests.status, frozen contract).
@@ -54,6 +56,23 @@ var (
 	// decision) and the shim fails open to the native dialog — but no
 	// session/project rows are persisted for the excluded path.
 	ErrExcludedProject = errors.New("project excluded from tracking")
+	// ErrNoWaiter: the row is still pending but no long-poll waiter is attached
+	// in THIS process, so a decision would be recorded and reach no one — the
+	// hook that asked died with a previous daemon (HealStale expires those at
+	// boot; a row minted by another daemon sharing the DB stays pending here
+	// for good). Mapped to HTTP 410: the request is gone from this daemon's
+	// point of view, answer it in the terminal.
+	ErrNoWaiter = errors.New("permission request has no live hook waiter")
+)
+
+// ViaRestart is the resolved_via of a request HealStale expired at boot: its
+// hook's long-poll died with the previous daemon process. RestartReason is
+// the reason stamped on such rows (and appended to the approval_expired
+// webhook body) so History and a notification receiver can tell a restart
+// orphan from a genuine timeout.
+const (
+	ViaRestart    = "restart"
+	RestartReason = "orphaned by daemon restart — the hook's long-poll died with the previous process; answer it in the terminal"
 )
 
 // maxPendingPerSession caps runaway hook storms: beyond it Open fails fast
@@ -95,6 +114,11 @@ type Decision struct {
 	Status       string // approved | denied | expired | resolved_elsewhere
 	Reason       string
 	UpdatedInput json.RawMessage
+	// Via is the resolved_via the decision was recorded with ('dashboard',
+	// ViaRule, 'terminal', ViaLocalOnly, ViaRestart, or empty for an expiry).
+	// The shim's long-poll ignores it; the mod channel maps a local-only
+	// hand-off and a rule auto-approve onto their own wire forms.
+	Via string
 }
 
 // Options tunes a Service; zero values fall back to defaults.
@@ -109,6 +133,11 @@ type Options struct {
 	// Notifier is the outbound webhook dispatcher (nil = disabled). Emit is
 	// nil-receiver-safe and never blocks (buffered queue, drop on overflow).
 	Notifier *notify.Notifier
+
+	// ProdGuard classifies production-deploy tool calls (prodguard.go). nil
+	// disables classification — only tests leave it unset; serve always
+	// builds one.
+	ProdGuard *ProdGuard
 }
 
 // Service owns the approvals lifecycle. Bus may be nil (no live WS updates,
@@ -120,6 +149,23 @@ type Service struct {
 
 	mu      sync.Mutex
 	waiters map[int64]map[chan Decision]struct{} // request id → attached long-poll waiters
+	// leases: request id → deadline of the mod channel's claim on the row
+	// (mod.go). A live lease counts as a waiter for Decide/Answer, because
+	// the mod asks again within ModLeaseTTL even while no GET is in flight.
+	leases map[int64]time.Time
+	// modDecided keeps the decision of a leased row for the mod's next poll
+	// (it may be between two GETs when the dashboard decides). Pruned by
+	// Sweep after 2×ModLeaseTTL.
+	modDecided map[int64]modDecision
+	// modPolls marks the waiter channels a mod GET (WaitMod) attached, so
+	// CancelMod can tell the mod's own in-flight polls from a shim's long-poll
+	// on the same row. Every WaitMod removes its own entry on return.
+	modPolls map[chan Decision]struct{}
+	// rawRequests keeps the verbatim hook stdin of every row this process
+	// created and has not resolved yet. The stored request_json is masked
+	// (storedRequestJSON); what goes back to the hook — an Answer's
+	// questions — must be what the hook sent, so it is read from here.
+	rawRequests map[int64]string
 
 	hbMu     sync.Mutex
 	lastSeen time.Time // most recent POST /api/hooks/* (in-memory heartbeat;
@@ -141,7 +187,15 @@ func New(db *sql.DB, bus *ingest.Bus, opt Options) *Service {
 	if opt.Now == nil {
 		opt.Now = time.Now
 	}
-	return &Service{db: db, bus: bus, opt: opt, waiters: map[int64]map[chan Decision]struct{}{}}
+	return &Service{
+		db: db, bus: bus, opt: opt,
+		waiters:    map[int64]map[chan Decision]struct{}{},
+		leases:     map[int64]time.Time{},
+		modDecided: map[int64]modDecision{},
+		modPolls:   map[chan Decision]struct{}{},
+
+		rawRequests: map[int64]string{},
+	}
 }
 
 // Timeout returns the configured approval_timeout.
@@ -173,13 +227,29 @@ func (s *Service) publish(n ingest.Notification) {
 // ── hook stdin parsing ───────────────────────────────────────────────────────
 
 // HookInput is the subset of the PermissionRequest hook stdin the daemon
-// acts on (E1 fixture); Raw keeps the verbatim body for request_json.
+// acts on (E1 fixture); Raw keeps the verbatim body (request_json stores it
+// masked, storedRequestJSON).
 type HookInput struct {
 	Raw         []byte
 	SessionUUID string
 	ToolName    string
 	ToolInput   json.RawMessage
 	CWD         string
+	// ToolUseID is the engine's toolu_… id of the call. Only the mod channel
+	// knows it (tool.check's e.tool_use_id); the shim's stdin has none.
+	ToolUseID string
+	// Channel is the delivering channel written to permission_requests.channel:
+	// ChannelShim (the default when empty) or ChannelMod.
+	Channel string
+}
+
+// channel returns the row's channel value (an empty Channel reads as
+// ChannelShim).
+func (in HookInput) channel() string {
+	if in.Channel == "" {
+		return ChannelShim
+	}
+	return in.Channel
 }
 
 // ParseHookStdin validates the verbatim hook stdin (E1 shape).
@@ -217,6 +287,21 @@ func DedupHash(sessionUUID, toolName string, toolInput json.RawMessage) (string,
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// storedRequestJSON is the copy of the hook stdin the store keeps — in
+// permission_requests.request_json and the permission_request event payload —
+// with every secret-shaped value masked, the same way the transcript ingest
+// masks a tool call (internal/redact: the code fields of the file-editing
+// tools get only the literal token shapes, everything else all classes). A
+// request without a secret is stored byte for byte.
+//
+// Only the stored copies are masked. The dedup hash, the prod-deploy guard,
+// the auto-approve rules and every decision sent back to the hook use the raw
+// input, so a secret in a command changes none of them.
+func storedRequestJSON(in HookInput) string {
+	doc, _ := redact.PayloadJSON(in.ToolName, string(in.Raw))
+	return doc
+}
+
 // CanonicalJSON re-serializes a JSON value with object keys sorted
 // lexicographically (byte order) at every nesting level and no insignificant
 // whitespace; arrays keep their order. Go's encoding/json already marshals
@@ -251,6 +336,14 @@ func CanonicalJSON(raw json.RawMessage) (string, error) {
 //
 // The caller MUST hand the channel back via Detach (client disconnect) or
 // receive from it (decision/expiry); Resolve drops all attached waiters.
+//
+// Shim after mod (mods-link phase 5): when no pending row matches but a
+// channel='mod' row with the same hash reached any terminal status within
+// ShimAfterModWindow, the mod has just handed this very call back to the
+// engine. Open then answers at once with that row's decision on a buffered
+// channel (shimDecisionAfterMod: a deny as the deny, an answer as the allow +
+// updatedInput, anything without a usable decision as resolved_elsewhere →
+// 204) — no new row, no events.
 func (s *Service) Open(in HookInput) (id int64, ch chan Decision, isNew bool, err error) {
 	hash, err := DedupHash(in.SessionUUID, in.ToolName, in.ToolInput)
 	if err != nil {
@@ -260,63 +353,130 @@ func (s *Service) Open(in HookInput) (id int64, ch chan Decision, isNew bool, er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Dedup: only ever against pending rows (partial index idx_pr_dedup).
-	err = s.db.QueryRow(
+	// Dedup: only ever against pending rows (partial index idx_pr_dedup) —
+	// whichever channel created them, so a shim request for a call the mod
+	// is still asking about waits on the mod's row.
+	id, found, err := s.pendingByHashLocked(hash)
+	if err != nil {
+		return 0, nil, false, err
+	}
+	if found {
+		return id, s.attachLocked(id), false, nil
+	}
+
+	modID, afterMod, handedBack, err := s.recentModDecisionLocked(hash)
+	if err != nil {
+		return 0, nil, false, err
+	}
+	if handedBack {
+		ch = make(chan Decision, 1)
+		ch <- afterMod
+		return modID, ch, false, nil
+	}
+
+	id, _, _, err = s.createLocked(in, hash, func(id int64) { ch = s.attachLocked(id) })
+	if err != nil {
+		return 0, nil, false, err
+	}
+	return id, ch, true, nil
+}
+
+// pendingByHashLocked finds the pending row with this dedup hash, if any.
+func (s *Service) pendingByHashLocked(hash string) (int64, bool, error) {
+	var id int64
+	err := s.db.QueryRow(
 		`SELECT id FROM permission_requests WHERE dedup_hash = ? AND status = 'pending'`,
 		hash).Scan(&id)
 	switch {
 	case err == nil:
-		return id, s.attachLocked(id), false, nil
-	case !errors.Is(err, sql.ErrNoRows):
-		return 0, nil, false, err
+		return id, true, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return 0, false, nil
+	default:
+		return 0, false, err
 	}
+}
 
+// createLocked is the shared "new pending row" path of both channels: the
+// session row, the per-session cap, the risk class, the INSERT (channel and
+// tool_use_id included), the permission_request event, the session's
+// waiting_approval status, the WS frames, then the prod-deploy hand-off, the
+// auto-approve rules and the approval_requested webhook.
+//
+// hold claims the new row before anything can resolve it: the shim attaches
+// its long-poll channel, the mod sets its lease. Either way resolveLocked
+// then delivers the prod-deploy / rule decision through the claim. The
+// returned Decision is that immediate decision (resolved true), or zero for
+// a row left pending.
+func (s *Service) createLocked(in HookInput, hash string, hold func(id int64)) (id int64, d Decision, resolved bool, err error) {
 	sessionID, err := s.resolveSessionLocked(in)
 	if err != nil {
-		return 0, nil, false, err
+		return 0, Decision{}, false, err
 	}
 
 	var pending int
 	if err := s.db.QueryRow(
 		`SELECT COUNT(*) FROM permission_requests WHERE session_id = ? AND status = 'pending'`,
 		sessionID).Scan(&pending); err != nil {
-		return 0, nil, false, err
+		return 0, Decision{}, false, err
 	}
 	if pending >= maxPendingPerSession {
-		return 0, nil, false, ErrTooManyPending
+		return 0, Decision{}, false, ErrTooManyPending
 	}
+
+	riskClass := s.riskClassLocked(sessionID, in)
 
 	now := s.opt.Now().UTC()
 	requestedAt := now.Format(tsFormat)
 	expiresAt := now.Add(s.opt.Timeout).Format(tsFormat)
+	stored := storedRequestJSON(in)
 	res, err := s.db.Exec(
 		`INSERT INTO permission_requests
-		   (session_id, tool_name, request_json, status, requested_at, dedup_hash, expires_at)
-		 VALUES (?, ?, ?, 'pending', ?, ?, ?)`,
-		sessionID, in.ToolName, string(in.Raw), requestedAt, hash, expiresAt)
+		   (session_id, tool_name, request_json, status, requested_at, dedup_hash, expires_at, risk_class,
+		    channel, tool_use_id)
+		 VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
+		sessionID, in.ToolName, stored, requestedAt, hash, expiresAt, riskClass,
+		in.channel(), nullStr(in.ToolUseID))
 	if err != nil {
-		return 0, nil, false, fmt.Errorf("insert permission_request: %w", err)
+		return 0, Decision{}, false, fmt.Errorf("insert permission_request: %w", err)
 	}
 	id, _ = res.LastInsertId()
+	s.rawRequests[id] = string(in.Raw)
 
-	eventID, err := s.insertEventLocked(sessionID, "permission_request", in.ToolName, "", requestedAt, string(in.Raw))
+	eventID, err := s.insertEventLocked(sessionID, "permission_request", in.ToolName, "", requestedAt, stored)
 	if err != nil {
-		return 0, nil, false, err
+		return 0, Decision{}, false, err
 	}
 	if _, err := s.db.Exec(
 		`UPDATE permission_requests SET event_id = ? WHERE id = ?`, eventID, id); err != nil {
-		return 0, nil, false, err
+		return 0, Decision{}, false, err
 	}
 
 	if _, err := s.db.Exec(
 		`UPDATE sessions SET status = 'waiting_approval' WHERE id = ?`, sessionID); err != nil {
-		return 0, nil, false, err
+		return 0, Decision{}, false, err
 	}
 
-	ch = s.attachLocked(id)
+	hold(id)
 	s.publish(ingest.Notification{Type: ingest.NoteSessionUpdated, SessionID: sessionID})
 	s.publish(ingest.Notification{Type: ingest.NoteEventAppended, SessionID: sessionID, EventID: eventID})
 	s.publish(ingest.Notification{Type: ingest.NotePermissionRequested, SessionID: sessionID, RequestID: id})
+
+	// Production deploy: hand it straight back to the session's own terminal.
+	// resolved_elsewhere wakes the waiter just attached → the long-poll answers
+	// 204 → the shim prints nothing → Claude Code shows its native dialog
+	// (internal/hookshim/shim.go). Rule evaluation is never reached, and
+	// resolveLocked refuses any later approval of the row (ErrLocalOnly). On a
+	// failed hand-off the error goes back to the hook (5xx → the shim fails
+	// open to the same native dialog) — never on to the rules below.
+	if riskClass == RiskProdDeploy {
+		if err := s.resolveLocked(id, StatusResolvedElsewhere, ViaLocalOnly, LocalOnlyReason, nil); err != nil {
+			s.releaseLocked(id) // nobody will receive the claim; the sweeper expires the row
+			return 0, Decision{}, false, fmt.Errorf("hand prod-deploy request %d to the terminal: %w", id, err)
+		}
+		s.notifyApproval(notify.EventApprovalRequested, id, sessionID, in.ToolName, in.ToolInput, LocalOnlyReason)
+		return id, Decision{Status: StatusResolvedElsewhere, Reason: LocalOnlyReason, Via: ViaLocalOnly}, true, nil
+	}
 
 	// control-plane v2 — auto-approve rules: a matching enabled rule resolves
 	// the row immediately (resolved_via='rule'). The pending row above is
@@ -327,15 +487,42 @@ func (s *Service) Open(in HookInput) (id int64, ch chan Decision, isNew bool, er
 	// approval_requested webhook is intentionally skipped for auto-approvals.
 	if ruleID := s.matchRuleLocked(sessionID, in); ruleID != 0 {
 		reason := fmt.Sprintf("auto-approved by rule #%d", ruleID)
-		if err := s.resolveLocked(id, StatusApproved, "rule", reason, nil); err != nil {
+		if err := s.resolveLocked(id, StatusApproved, ViaRule, reason, nil); err != nil {
 			log.Printf("warn: approvals: rule %d auto-approve of request %d: %v", ruleID, id, err)
 		} else {
-			return id, ch, true, nil
+			return id, Decision{Status: StatusApproved, Reason: reason, Via: ViaRule}, true, nil
 		}
 	}
 
-	s.notifyApproval(notify.EventApprovalRequested, id, sessionID, in.ToolName, in.ToolInput)
-	return id, ch, true, nil
+	s.notifyApproval(notify.EventApprovalRequested, id, sessionID, in.ToolName, in.ToolInput, "")
+	return id, Decision{}, false, nil
+}
+
+// releaseLocked drops every claim on a row: its long-poll waiters and its
+// mod lease.
+func (s *Service) releaseLocked(id int64) {
+	delete(s.waiters, id)
+	delete(s.leases, id)
+}
+
+// riskClassLocked classifies one hook call: RiskProdDeploy when the guard
+// matches it for the session's project (projects.path), else the empty
+// class. A failed project lookup still runs the defaults and daemon extras.
+func (s *Service) riskClassLocked(sessionID int64, in HookInput) string {
+	if s.opt.ProdGuard == nil {
+		return ""
+	}
+	var projectDir string
+	if err := s.db.QueryRow(
+		`SELECT p.path FROM sessions se JOIN projects p ON p.id = se.project_id WHERE se.id = ?`,
+		sessionID).Scan(&projectDir); err != nil {
+		log.Printf("warn: approvals: project dir for session %d: %v (prod-deploy guard uses defaults only)", sessionID, err)
+		projectDir = ""
+	}
+	if s.opt.ProdGuard.Match(projectDir, in.ToolName, in.ToolInput) {
+		return RiskProdDeploy
+	}
+	return ""
 }
 
 // attachLocked registers a buffered waiter channel for a request id.
@@ -393,6 +580,14 @@ func (s *Service) resolveSessionLocked(in HookInput) (int64, error) {
 		return 0, fmt.Errorf("insert hook session: %w", err)
 	}
 	sessionID, _ = res.LastInsertId()
+	// The SessionStart hook parked this session's identity (verified pid,
+	// terminal) because no row existed yet. A session that never writes a
+	// transcript (e.g. cancelled at the native prod-deploy dialog) is only
+	// ever minted here, so apply it now — without the pid, procwatch never
+	// sees the process die. Best effort: the stub row is already useful.
+	if err := ingest.ApplyPendingTerminal(s.db, in.SessionUUID, sessionID); err != nil {
+		log.Printf("warn: approvals: session %d: %v", sessionID, err)
+	}
 	s.publish(ingest.Notification{Type: ingest.NoteSessionStarted, SessionID: sessionID})
 	return sessionID, nil
 }
@@ -413,17 +608,63 @@ func (s *Service) Resolve(id int64, status, via, reason string) error {
 	return s.resolveLocked(id, status, via, reason, nil)
 }
 
-func (s *Service) resolveLocked(id int64, status, via, reason string, updatedInput json.RawMessage) error {
-	var sessionID int64
-	var cur, toolName string
-	err := s.db.QueryRow(
-		`SELECT session_id, status, tool_name FROM permission_requests WHERE id = ?`, id).
-		Scan(&sessionID, &cur, &toolName)
+// Decide is Resolve for a decision that must REACH a hook — the dashboard's
+// approve / deny / terminal handoff. It refuses with ErrNoWaiter when the row
+// is pending but no long-poll waiter is attached in this process: recording
+// such a decision would answer 200 while delivering nothing (the shim that
+// asked died with a previous daemon, and Claude Code is already in its native
+// dialog). The row is left untouched — the sweeper, or the daemon that does
+// own the waiter, still resolves it. Error precedence matches Resolve:
+// ErrNotFound for an unknown id, ErrAlreadyResolved for a terminal row,
+// ErrNoWaiter only for a pending row nobody is polling on.
+func (s *Service) Decide(id int64, status, via, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.requireWaiterLocked(id); err != nil {
+		return err
+	}
+	return s.resolveLocked(id, status, via, reason, nil)
+}
+
+// requireWaiterLocked reports nil when at least one long-poll waiter is
+// attached to id, or the mod channel holds a live lease on it (the mod polls
+// again within ModLeaseTTL and picks the decision up from modDecided);
+// otherwise it reads the row to return the most specific error (unknown →
+// ErrNotFound, terminal → ErrAlreadyResolved, pending → ErrNoWaiter).
+func (s *Service) requireWaiterLocked(id int64) error {
+	if s.hasWaiterLocked(id) {
+		return nil
+	}
+	var cur string
+	err := s.db.QueryRow(`SELECT status FROM permission_requests WHERE id = ?`, id).Scan(&cur)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
 		return err
+	}
+	if cur != StatusPending {
+		return ErrAlreadyResolved
+	}
+	return ErrNoWaiter
+}
+
+func (s *Service) resolveLocked(id int64, status, via, reason string, updatedInput json.RawMessage) error {
+	var sessionID int64
+	var cur, toolName, riskClass string
+	err := s.db.QueryRow(
+		`SELECT session_id, status, tool_name, risk_class FROM permission_requests WHERE id = ?`, id).
+		Scan(&sessionID, &cur, &toolName, &riskClass)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	// Defense in depth: no path — dashboard Decide, Answer, a rule, any future
+	// caller — may approve a production deploy remotely.
+	if riskClass == RiskProdDeploy && status == StatusApproved {
+		return ErrLocalOnly
 	}
 	if cur != StatusPending {
 		return ErrAlreadyResolved
@@ -437,6 +678,7 @@ func (s *Service) resolveLocked(id int64, status, via, reason string, updatedInp
 		status, now, nullStr(via), nullStr(reason), id); err != nil {
 		return err
 	}
+	delete(s.rawRequests, id)
 
 	payload, _ := json.Marshal(map[string]any{"requestId": id, "decision": status, "via": via})
 	eventID, err := s.insertEventLocked(sessionID, "permission_resolved", "", eventStatusFor(status), now, string(payload))
@@ -462,10 +704,16 @@ func (s *Service) resolveLocked(id int64, status, via, reason string, updatedInp
 	s.publish(ingest.Notification{Type: ingest.NotePermissionResolved, SessionID: sessionID, RequestID: id})
 
 	if status == StatusExpired {
-		s.notifyApproval(notify.EventApprovalExpired, id, sessionID, toolName, nil)
+		s.notifyApproval(notify.EventApprovalExpired, id, sessionID, toolName, nil, reason)
 	}
 
-	d := Decision{Status: status, Reason: reason, UpdatedInput: updatedInput}
+	d := Decision{Status: status, Reason: reason, UpdatedInput: updatedInput, Via: via}
+	if _, leased := s.leases[id]; leased {
+		// The mod may be between two polls: keep the decision (with an
+		// Answer's UpdatedInput) for its next GET.
+		s.modDecided[id] = modDecision{d: d, at: s.opt.Now()}
+		delete(s.leases, id)
+	}
 	for ch := range s.waiters[id] {
 		ch <- d // each channel is buffered(1) and receives exactly one decision
 	}
@@ -517,6 +765,12 @@ func (s *Service) Detach(id int64, ch chan Decision) {
 		return
 	}
 	delete(s.waiters, id)
+	if s.leaseLiveLocked(id) {
+		// The mod channel still asks about this row (a shim attached to a
+		// mod row hung up): it is not the last asker. Sweep resolves the row
+		// once the lease lapses.
+		return
+	}
 	if err := s.resolveLocked(id, StatusResolvedElsewhere, "terminal", "", nil); err != nil &&
 		!errors.Is(err, ErrAlreadyResolved) && !errors.Is(err, ErrNotFound) {
 		log.Printf("warn: approvals: resolve_elsewhere request %d: %v", id, err)
@@ -555,9 +809,10 @@ type answerQuestion struct {
 //
 // On success the row resolves as approved (resolved_via 'dashboard') with
 // reason = the human summary «Q» → A · «Q2» → B, C, and the Decision fans
-// out to all dedup waiters carrying UpdatedInput {questions, answers} built
-// from the stored request_json (questions echoed verbatim, E12a; multiSelect
-// answers as arrays of labels, E12c).
+// out to all dedup waiters carrying UpdatedInput {questions, answers}: the
+// answers are validated against the stored request_json (what the dashboard
+// showed), the questions go back as the hook sent them (echoed verbatim,
+// E12a — hookQuestionsLocked; multiSelect answers as arrays of labels, E12c).
 func (s *Service) Answer(id int64, answers map[string]json.RawMessage) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -574,6 +829,12 @@ func (s *Service) Answer(id int64, answers map[string]json.RawMessage) error {
 	}
 	if cur != StatusPending {
 		return ErrAlreadyResolved
+	}
+	// Same guard as Decide: answers are delivered through the long-poll (or
+	// the mod's next poll under a live lease), so a pending row nobody is
+	// polling on cannot take one (ErrNoWaiter → 410).
+	if !s.hasWaiterLocked(id) {
+		return ErrNoWaiter
 	}
 	if toolName != AskUserQuestionTool {
 		return fmt.Errorf("%w: action 'answer' requires tool %s, request %d is %s",
@@ -609,19 +870,45 @@ func (s *Service) Answer(id int64, answers map[string]json.RawMessage) error {
 	// updatedInput = {questions verbatim, answers as validated} — built
 	// server-side so the shim (and the audit trail) never trust
 	// dashboard-echoed questions.
+	wireQuestions, wireAnswers := s.hookQuestionsLocked(id, rawQuestions, questions, answers)
 	updatedInput, err := json.Marshal(struct {
 		Questions json.RawMessage            `json:"questions"`
 		Answers   map[string]json.RawMessage `json:"answers"`
-	}{Questions: rawQuestions, Answers: answers})
+	}{Questions: wireQuestions, Answers: wireAnswers})
 	if err != nil {
 		return fmt.Errorf("marshal updatedInput: %w", err)
 	}
 	return s.resolveLocked(id, StatusApproved, "dashboard", answerSummary(questions, values), updatedInput)
 }
 
-// parseQuestions extracts tool_input.questions from a stored request_json
-// (the verbatim hook stdin): the raw value (echoed verbatim into
-// updatedInput) plus the parsed validation subset.
+// hookQuestionsLocked returns the questions and answers an Answer delivers to
+// the hook. The dashboard answered by the question texts it was shown — the
+// stored request_json, whose secret-shaped values are masked — but the hook
+// must get back the questions it asked, verbatim (E12a). When this process
+// holds the row's raw hook stdin (rawRequests), the questions come from there
+// and each answer is re-keyed, by position, to the raw question text. With no
+// raw copy, or one that does not line up, the stored questions are used as
+// before. A request without a secret is unaffected: both copies are equal.
+func (s *Service) hookQuestionsLocked(id int64, storedRaw json.RawMessage, stored []answerQuestion,
+	answers map[string]json.RawMessage) (json.RawMessage, map[string]json.RawMessage) {
+	raw, ok := s.rawRequests[id]
+	if !ok {
+		return storedRaw, answers
+	}
+	hookRaw, hook, err := parseQuestions(raw)
+	if err != nil || len(hook) != len(stored) {
+		return storedRaw, answers
+	}
+	keyed := make(map[string]json.RawMessage, len(answers))
+	for i, q := range stored {
+		keyed[hook[i].Question] = answers[q.Question]
+	}
+	return hookRaw, keyed
+}
+
+// parseQuestions extracts tool_input.questions from a request_json (the
+// stored, masked copy, or the hook stdin it was made from): the raw value
+// plus the parsed validation subset.
 func parseQuestions(requestJSON string) (json.RawMessage, []answerQuestion, error) {
 	var p struct {
 		ToolInput struct {
@@ -737,6 +1024,9 @@ func (s *Service) Sweep() {
 		}
 	}
 
+	s.sweepLeases()
+	s.resolveAnsweredInTranscript()
+
 	// Self-heal: waiting_approval must never be sticky.
 	stuck, err := s.db.Query(
 		`SELECT id FROM sessions s WHERE s.status = 'waiting_approval'
@@ -767,12 +1057,74 @@ func (s *Service) Sweep() {
 	}
 }
 
+// ── boot heal (amendment 3) ──────────────────────────────────────────────────
+
+// HealStale expires every request still pending from BEFORE this process
+// started. Called once at daemon boot, before the HTTP listener is up, next
+// to the other services' HealStale sweeps. A pending row's long-poll waiter
+// lived in the previous daemon process and died with it: the shim's
+// connection broke, Claude Code fell back to its native dialog (D3), and
+// nothing can deliver a decision to the row any more. Left alone it would sit
+// in every pending list (dashboard, notch, `swarmery console`) until
+// expires_at, and a decision POSTed on it would "succeed" into the void.
+//
+// Each orphan is resolved exactly like a sweeper expiry — status expired, the
+// permission_resolved event, the session status recomputed, WS
+// permission_resolved, the approval_expired webhook — with resolved_via =
+// ViaRestart and reason = RestartReason so History tells the two apart. Only
+// rows with requested_at < bootAt are touched: a row minted after this
+// process started belongs to a live waiter (ours, or another daemon sharing
+// the DB — never ours to expire). Returns the number of rows expired.
+func (s *Service) HealStale(bootAt time.Time) (int, error) {
+	cutoff := bootAt.UTC().Format(tsFormat)
+	rows, err := s.db.Query(
+		`SELECT id FROM permission_requests
+		 WHERE status = 'pending' AND requested_at < ?
+		 ORDER BY id`, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("approvals heal query: %w", err)
+	}
+	var orphans []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("approvals heal scan: %w", err)
+		}
+		orphans = append(orphans, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("approvals heal rows: %w", err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	healed := 0
+	for _, id := range orphans {
+		err := s.resolveLocked(id, StatusExpired, ViaRestart, RestartReason, nil)
+		switch {
+		case errors.Is(err, ErrAlreadyResolved), errors.Is(err, ErrNotFound):
+			continue // raced to a terminal state between the query and the lock
+		case err != nil:
+			return healed, fmt.Errorf("approvals heal request %d: %w", id, err)
+		}
+		healed++
+	}
+	if healed > 0 {
+		log.Printf("swarmery approvals: expired %d pending request(s) orphaned by the restart", healed)
+	}
+	return healed, nil
+}
+
 // ── outbound webhooks (control-plane v2) ─────────────────────────────────────
 
 // notifyApproval emits one webhook event for a permission request. Never
 // blocks and never fails the caller: Notifier.Emit is nil-safe and
-// queue-dropping; the project lookup failing just blanks the label.
-func (s *Service) notifyApproval(typ string, requestID, sessionID int64, toolName string, toolInput json.RawMessage) {
+// queue-dropping; the project lookup failing just blanks the label. A
+// non-empty reason is appended to the body (the restart heal uses it to say
+// why an approval expired early).
+func (s *Service) notifyApproval(typ string, requestID, sessionID int64, toolName string, toolInput json.RawMessage, reason string) {
 	if s.opt.Notifier == nil {
 		return
 	}
@@ -789,6 +1141,9 @@ func (s *Service) notifyApproval(typ string, requestID, sessionID int64, toolNam
 	}
 	if project != "" {
 		body = project + " — " + body
+	}
+	if reason != "" {
+		body += " · " + reason
 	}
 	title := "Approval needed: " + toolName
 	if typ == notify.EventApprovalExpired {

@@ -11,6 +11,9 @@
 
 import type {
   AgentHistory,
+  ModDetail,
+  ModRescanResult,
+  ModSummary,
   SystemCommand,
   SystemConflict,
   SystemCreateAgentRequest,
@@ -23,12 +26,14 @@ import type {
   SystemOverlays,
   SystemRestoreResponse,
   SystemRollbackRequest,
+  SystemSkillAuditReportBody,
   SystemSummary,
   SystemWriteRequest,
   SystemWriteResponse,
 } from './types';
 import { MOCK } from '../api';
 import { mockSystemApi } from '../mock/system';
+import { apiFetch } from '../lib/dashboardSession';
 
 /** Which /api/system list a request targets (agents/skills share DTOs). */
 export type SystemItemsKind = 'agents' | 'skills';
@@ -39,7 +44,7 @@ export interface SystemListFilters {
 }
 
 async function get<T>(path: string): Promise<T> {
-  const res = await fetch(path);
+  const res = await apiFetch(path);
   if (!res.ok) {
     throw new Error(`GET ${path}: ${String(res.status)}`);
   }
@@ -117,6 +122,40 @@ export function fetchSystemInsights(projectId?: string): Promise<SystemInsights>
   return get(`/api/system/insights${qs}`);
 }
 
+/** GET /api/system/skill-audit/report — the newest weekly skill-audit report;
+ * null when the routine has not written one yet (404). */
+export async function fetchSkillAuditReport(): Promise<SystemSkillAuditReportBody | null> {
+  if (MOCK) return mockSystemApi.skillAuditReport();
+  const path = '/api/system/skill-audit/report';
+  const res = await apiFetch(path);
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    throw new Error(`GET ${path}: ${String(res.status)}`);
+  }
+  return (await res.json()) as SystemSkillAuditReportBody;
+}
+
+// --- System → Mods (mods-swarmery-link phase 9) --------------------------------
+// No MOCK dispatch: the mods surface has no fixture in ../mock/system.ts, so in
+// mock mode these hit the network like any unmocked call.
+
+/** GET /api/system/mods — every cached mod, by name then dir. */
+export function fetchSystemMods(): Promise<ModSummary[]> {
+  return get('/api/system/mods');
+}
+
+/** GET /api/system/mods/{id} — the row plus the full validate report. */
+export function fetchSystemMod(id: number): Promise<ModDetail> {
+  return get(`/api/system/mods/${String(id)}`);
+}
+
+/** POST /api/system/mods/rescan — forces a re-validate of every mod (local
+ * origin only: 403 from a foreign Origin, 503 while no scanner is attached).
+ * Throws SystemWriteError, whose message is the server's `error` text. */
+export function rescanSystemMods(): Promise<ModRescanResult> {
+  return writeCall('/api/system/mods/rescan', 'POST');
+}
+
 // --- Stage 2 write surface (steps 09–12) --------------------------------------
 
 /**
@@ -162,7 +201,7 @@ export class SystemWriteError extends Error {
  * resolves it only by refetching and editing on top of the new base_hash.
  */
 async function writeCall<T>(path: string, method: 'PUT' | 'POST' | 'DELETE', body?: unknown): Promise<T> {
-  const res = await fetch(path, {
+  const res = await apiFetch(path, {
     method,
     headers: { 'Content-Type': 'application/json' },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),

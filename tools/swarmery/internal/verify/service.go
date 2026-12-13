@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/claudeacct"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/poolcfg"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/procfind"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/procgroup"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/runcore"
@@ -36,6 +38,15 @@ type Trees interface {
 	DiffFileCount(worktreePath, base string) (int, error)
 }
 
+// CheckoutProbe refuses a worktree with tracked files missing against its own
+// HEAD — the leftover of a killed `git worktree remove` (see
+// worktree.ErrIncompleteCheckout). Satisfied by *worktree.Manager; NewService wires
+// it whenever its Trees argument implements it. Grading such a tree would stamp a
+// FAIL on code nobody wrote that way.
+type CheckoutProbe interface {
+	CheckComplete(worktreePath string) error
+}
+
 // Service owns verification: single-flight per task, tree-hash cache gate, the
 // read-only run + verdict parse + stamp, fix-task creation with root-inherited
 // retry budget, the stale-run reaper, and startup heal. Async execution is the
@@ -46,9 +57,13 @@ type Service struct {
 	Cfg   Config
 	Run   Runner
 	Trees Trees
-	UUID  func() string    // verifier session-uuid generator (test seam)
-	now   func() time.Time // clock (test seam)
-	Go    func(func())     // async-spawn seam (nil ⇒ real `go`), mirrors dispatch.Go
+	// Checkout, when non-nil, gates grading on a complete checkout: an incomplete
+	// one stamps INCONCLUSIVE (unverifiable), never FAIL, and spawns no run.
+	Checkout CheckoutProbe
+
+	UUID func() string    // verifier session-uuid generator (test seam)
+	now  func() time.Time // clock (test seam)
+	Go   func(func())     // async-spawn seam (nil ⇒ real `go`), mirrors dispatch.Go
 	// Notify emits task_updated (wired to api.publishTaskUpdated) so a stamped
 	// verdict reaches the board over the FROZEN WS bus — no new message type.
 	Notify func(taskID int64)
@@ -70,7 +85,48 @@ type Service struct {
 	// session uuid. nil ⇒ a ps scan (procfind). Test seam.
 	FindRun func(sessionUUID string) (int, bool)
 
+	// Requests sizes a board task's verifier session from the live resource
+	// settings (poolcfg.Snapshot.Request, the same seam the three engines hold).
+	// Under the pool's D-1 answer (three-engines-inherit) task auto-verify stays
+	// OUTSIDE the pool: the session is told the "verify" profile's budget through
+	// an unpooled grant and reserves nothing — its own cap (sem, Cfg.Concurrency)
+	// is the only admission. nil keeps the landed per-spawn budget (every unit
+	// test that never wires it). A phase stage never reads it: it arrives with a
+	// grant derived from the phase's reservation (Target.Grant).
+	Requests func(kind string, override *runcore.Share) runcore.Request
+	// Slots lists an unpooled verifier session in the pool's status
+	// (runcore.Slots.TrackUnpooled) for as long as it runs. nil lists nothing.
+	Slots *runcore.Slots
+
 	sem chan struct{} // verification concurrency cap (Cfg.Concurrency)
+}
+
+// unpooledKeyPrefix names a board task's verifier in the pool's unpooled list:
+// "verify:" + the target key ("verify:task:12").
+const unpooledKeyPrefix = "verify:"
+
+// runGrant is the grant one verifier spawn carries, and the untrack that ends
+// its listing. A target with its own grant (a phase stage) spawns on a copy of
+// it stamped with the run's uuid and is not listed — it reserves nothing and
+// its parent is already a holder. A board task with the Requests seam wired
+// gets an unpooled grant from the "verify" profile, listed while it runs.
+// Anything else spawns grant-less, exactly as before the pool.
+func (s *Service) runGrant(t Target, uuid string) (*runcore.Grant, func()) {
+	if t.Grant != nil {
+		g := *t.Grant
+		g.UUID = uuid
+		return &g, func() {}
+	}
+	if t.TaskID == 0 || s.Requests == nil {
+		return nil, func() {}
+	}
+	req := s.Requests(poolcfg.KindVerify, nil)
+	req.Key, req.UUID = unpooledKeyPrefix+t.Key, uuid
+	g := runcore.UnpooledGrant(req)
+	if s.Slots == nil {
+		return &g, func() {}
+	}
+	return &g, s.Slots.TrackUnpooled(g)
 }
 
 // NewService builds a verifier. The caller wires DB, Cfg, Run (ClaudeRunner),
@@ -86,12 +142,22 @@ func NewService(db *sql.DB, cfg Config, r Runner, trees Trees) *Service {
 	if cfg.StaleAfter <= 0 {
 		cfg.StaleAfter = DefaultStaleAfter
 	}
-	return &Service{
+	if cfg.DaemonPort <= 0 {
+		cfg.DaemonPort = DefaultDaemonPort
+	}
+	if cfg.MaxRunTimeout <= 0 {
+		cfg.MaxRunTimeout = DefaultMaxRunTimeout
+	}
+	svc := &Service{
 		DB: db, Cfg: cfg, Run: r, Trees: trees,
 		UUID: runcore.NewUUID,
 		now:  time.Now,
 		sem:  make(chan struct{}, conc),
 	}
+	if probe, ok := trees.(CheckoutProbe); ok {
+		svc.Checkout = probe
+	}
+	return svc
 }
 
 func (s *Service) clock() time.Time {
@@ -245,6 +311,14 @@ func (s *Service) VerifyTarget(ctx context.Context, t Target) error {
 	s.sem <- struct{}{}
 	defer func() { <-s.sem }()
 
+	// Gate: a complete checkout. A half-deleted tree (a killed teardown) is not the
+	// executor's work — grading it would FAIL code that does not exist that way.
+	if s.Checkout != nil {
+		if err := s.Checkout.CheckComplete(t.WorktreePath); err != nil {
+			return s.stampInconclusive(t, runID, "", ClassUnverifiable, "worktree is incomplete, refusing to grade it: "+err.Error())
+		}
+	}
+
 	// Step 2: tree-hash gate. A cache hit for (tree_hash, target_key) stamps the
 	// cached verdict and records a detail='cache' run WITHOUT spawning. A
 	// tree-hash error (worktree vanished mid-flight — the RemoveWorktreeFor race)
@@ -303,13 +377,31 @@ func (s *Service) VerifyTarget(ctx context.Context, t Target) error {
 		model = DefaultModel
 	}
 	resolution := claudeacct.Resolve(t.ProjectPath)
+	// Least privilege when the contract declares its checks (a phase doc's Verify
+	// block): dontAsk, the read tools, read-only git and exactly those commands.
+	// No block (every board card today) keeps the measured fallback — bypass plus
+	// the deny list — because the model picks the checks and a list that missed
+	// one would deny it silently. The verdict retry copies this spec, lists and
+	// all, so the resumed session runs under the same scope.
+	// The run's time budget: a phase verifier's is sized from the suites its
+	// executor measured (and doubled after a timeout); a board card's is 0, which
+	// keeps the runner's RunTimeout and a byte-identical prompt.
+	budget := s.budgetFor(t)
+	var allowed []string
+	contract := t.Prompt
+	if cmds, ok := ParseVerifyCommands(t.Prompt); ok {
+		allowed = VerifierAllowList(cmds, t.ProjectPath, t.WorktreePath)
+		contract = WithRunScope(contract, cmds, t.ProjectPath, t.WorktreePath)
+	}
 	spec := RunSpec{
 		// base, not the branch: BuildPrompt's third parameter has always been named
 		// startPoint (prompt.go) — we are finally passing what it asked for.
-		Prompt:      BuildPrompt(t.Title, WithFocusHint(t.Prompt, t.FocusHint), base, t.Strictness),
-		SessionUUID: uuid,
-		Cwd:         t.WorktreePath,
-		Model:       model,
+		Prompt:       BuildPromptWithBudget(t.Title, WithFocusHint(contract, t.FocusHint), base, t.Strictness, s.Cfg.DaemonPort, budget),
+		AllowedTools: allowed,
+		Timeout:      budget,
+		SessionUUID:  uuid,
+		Cwd:          t.WorktreePath,
+		Model:        model,
 		// Resolved from the PROJECT path, never from Cwd: Cwd is the run's
 		// worktree and says nothing about the project. Account and estate both
 		// come from the project's walk; an unbound project adds no env delta.
@@ -317,7 +409,20 @@ func (s *Service) VerifyTarget(ctx context.Context, t Target) error {
 		// The admitted estate's EstateKeys through --settings, composed from the
 		// SAME resolution; no admitted estate ⇒ "" ⇒ no flag, exactly as before.
 		SettingsFile: runsettings.Compose("verify", resolution, runsettings.Inputs{}),
+		// The run may run Bash (all of it on the fallback, the declared commands on
+		// the least-privilege path); the daemon's own API is the one place a check
+		// could write daemon state from. The verdict retry copies this spec, so the
+		// resumed session carries the same denial.
+		// ExtraDenied (a phase target's lent-doc Read rules) rides the same flag.
+		DisallowedTools: append(DaemonDenyPatterns(s.Cfg.DaemonPort), t.ExtraDenied...),
 	}
+	// The session budget: derived from the phase's reservation for a phase
+	// stage, unpooled for a board task (listed until this run — and its verdict
+	// retry, which copies the spec — has finished).
+	grant, untrack := s.runGrant(t, uuid)
+	defer untrack()
+	spec.Grant = grant
+	s.recordInputs(runID, t.Inputs, spec, base, budget)
 	run, rerr := s.Run.Run(ctx, spec)
 	if rerr != nil {
 		// Process never ran (PATH miss/fork failure) → INCONCLUSIVE.
@@ -325,7 +430,11 @@ func (s *Service) VerifyTarget(ctx context.Context, t Target) error {
 	}
 	if run.TimedOut {
 		// Killed by the hard timeout → INCONCLUSIVE (could not conclude), never FAIL.
-		return s.stampInconclusive(t, runID, treeHash, ClassTimedOut, fmt.Sprintf("killed by the %s hard timeout before it reported a verdict", s.Cfg.RunTimeout))
+		limit := budget
+		if limit <= 0 {
+			limit = s.Cfg.RunTimeout
+		}
+		return s.stampInconclusive(t, runID, treeHash, ClassTimedOut, fmt.Sprintf("killed by the %s hard timeout before it reported a verdict", limit))
 	}
 
 	verdict, reasons := ParseVerdict(run.Output)
@@ -398,13 +507,17 @@ func (s *Service) VerifyPhase(ctx context.Context, req runcore.PhaseVerifyReques
 		StartPoint:   req.StartPoint,
 		Title:        req.Title,
 		Prompt:       req.Prompt,
+		Report:       req.CompletionReport,
 		FocusHint:    req.FocusHint,
 		ProjectPath:  req.ProjectPath,
+		ExtraDenied:  req.ExtraDenied,
+		Inputs:       req.Inputs,
+		Grant:        req.Grant,
 		Strictness:   StrictnessFromMode(req.Mode),
+		// The row may have been re-keyed (archive, doc rename) while grading ran;
+		// stampPhaseVerdict follows the run branch onto its successor.
 		Stamp: func(v Verdict, detail string) error {
-			_, err := s.DB.Exec(
-				`UPDATE epic_phases SET verify_verdict=?, verify_detail=NULLIF(?, '') WHERE id=?`,
-				string(v), detail, req.PhaseID)
+			_, err := stampPhaseVerdict(s.DB, req.PhaseID, req.WorkspaceTaskID, req.Branch, v, detail)
 			return err
 		},
 		Notify: func() { s.notifyPlan(req.WorkspaceTaskID) },
@@ -544,6 +657,58 @@ func (s *Service) linkVerifySession(runID int64, uuid string) {
 		`UPDATE verification_runs SET verify_session_uuid=? WHERE id=?`, uuid, runID); err != nil {
 		log.Printf("error: verify: link verify session (run %d): %v", runID, err)
 	}
+}
+
+// recordInputs completes what the target knew of the verifier's inputs with what
+// only the engine knows — the model, the diff base the prompt names and the
+// prompt's sha256 — and stores it on the run row (migration 0139). A target that
+// carries no inputs (V == 0: every board card) leaves the row's '{}'. Best-effort,
+// like linkVerifySession: a lost record must not stop the grading.
+func (s *Service) recordInputs(runID int64, in runcore.GraderInputs, spec RunSpec, base string, budget time.Duration) {
+	if in.V == 0 {
+		return
+	}
+	in.Model, in.DiffBase, in.PromptSHA256 = spec.Model, base, runcore.SHA256Hex(spec.Prompt)
+	in.BudgetSec = int(budget / time.Second)
+	if _, err := s.DB.Exec(
+		`UPDATE verification_runs SET inputs_json=? WHERE id=?`, in.JSON(), runID); err != nil {
+		log.Printf("error: verify: record grader inputs (run %d): %v", runID, err)
+	}
+}
+
+// budgetFor is the hard timeout of a target's verifier run: Budget over the
+// suites its Completion Report measured and the budget of its last timed-out run,
+// for a PHASE target; 0 for anything else, which keeps the runner's RunTimeout.
+func (s *Service) budgetFor(t Target) time.Duration {
+	if kind, _, ok := SplitKey(t.Key); !ok || kind != KindPhase {
+		return 0
+	}
+	return Budget(s.Cfg.RunTimeout, s.Cfg.MaxRunTimeout, MeasuredFromReport(t.Report), s.lastTimedOutBudget(t.Key))
+}
+
+// lastTimedOutBudget is the budget the newest timed-out verification of a target
+// ran under (inputs_json.budgetSec), 0 when none timed out. A timed-out row from
+// before budgets were recorded carries none: it ran under RunTimeout, so that is
+// what it reports. An unreadable history is "no timeout" — the budget then falls
+// back to the formula alone, never to something invented.
+func (s *Service) lastTimedOutBudget(key string) time.Duration {
+	var sec int64
+	err := s.DB.QueryRow(`
+		SELECT COALESCE(json_extract(inputs_json, '$.budgetSec'), 0)
+		  FROM verification_runs
+		 WHERE target_key=? AND detail LIKE ?
+		 ORDER BY id DESC LIMIT 1`, key, ClassTimedOut+"%").Scan(&sec)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0
+	}
+	if err != nil {
+		log.Printf("warning: verify: %s: read last timed-out budget: %v", key, err)
+		return 0
+	}
+	if sec <= 0 {
+		return s.Cfg.RunTimeout
+	}
+	return time.Duration(sec) * time.Second
 }
 
 // ── stamping ──
@@ -929,12 +1094,14 @@ func (s *Service) stampByKey(key string, v Verdict, detail string, onlyIfUnset b
 	if onlyIfUnset {
 		guard = ` AND (verify_verdict IS NULL OR verify_verdict='')`
 	}
-	table := "tasks"
+	table, extra := "tasks", ""
 	if kind == KindPhase {
-		table = "epic_phases"
+		// A phase's operator acceptance (migration 0149) answered the previous
+		// verdict; a new one clears it, as stampPhaseVerdict does.
+		table, extra = "epic_phases", ", verify_accepted_at=NULL, verify_accept_reason=NULL"
 	}
 	if _, err := s.DB.Exec(
-		`UPDATE `+table+` SET verify_verdict=?, verify_detail=? WHERE id=?`+guard,
+		`UPDATE `+table+` SET verify_verdict=?, verify_detail=?`+extra+` WHERE id=?`+guard,
 		string(v), detail, id); err != nil {
 		log.Printf("error: verify: stamp %s: %v", key, err)
 		return
@@ -1016,6 +1183,29 @@ func (s *Service) Reap() (int, error) {
 	return len(stucks), nil
 }
 
+// Healed is one phase target HealStale reclaimed. Requeued reports whether the
+// daemon may re-queue its verification once at startup: false when the
+// interrupted run was itself a re-queue (its inputs_json carries requeuedFrom),
+// the single-requeue rule that bounds a crash loop.
+type Healed struct {
+	RunID    int64
+	Key      string
+	Requeued bool
+}
+
+// PhaseID parses the phase id out of Key; ok is false for any other kind.
+func (h Healed) PhaseID() (int64, bool) {
+	rest, found := strings.CutPrefix(h.Key, KindPhase+":")
+	if !found {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
 // HealStale reclaims `running` verification_runs rows a crashed/restarted daemon
 // left behind. Mark it error + stamp the task inconclusive so it is re-verifiable
 // (provision/dispatch heal idiom). Unlike Reap it ignores age (every running row
@@ -1027,39 +1217,50 @@ func (s *Service) Reap() (int, error) {
 // read that run's result any more, so a survivor is pure waste holding a worktree
 // the operator may want to reuse. Each survivor is therefore killed (whole group,
 // procgroup.Kill), which is also what makes the 'inconclusive' stamp true.
-func (s *Service) HealStale() error {
+//
+// It returns the healed phase targets (board cards are healed as before and not
+// listed), so the composition root can re-queue each once (Healed.Requeued).
+func (s *Service) HealStale() ([]Healed, error) {
 	rows, err := s.DB.Query(
-		`SELECT id, target_key, COALESCE(verify_session_uuid,'') FROM verification_runs WHERE status='running'`)
+		`SELECT id, target_key, COALESCE(verify_session_uuid,''),
+		        COALESCE(json_extract(CASE WHEN json_valid(inputs_json) THEN inputs_json END, '$.requeuedFrom'), 0)
+		   FROM verification_runs WHERE status='running'`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	type stuck struct {
-		runID     int64
-		key, uuid string
+		runID        int64
+		key, uuid    string
+		requeuedFrom int64
 	}
 	var stucks []stuck
 	for rows.Next() {
 		var st stuck
-		if err := rows.Scan(&st.runID, &st.key, &st.uuid); err != nil {
+		if err := rows.Scan(&st.runID, &st.key, &st.uuid, &st.requeuedFrom); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		stucks = append(stucks, st)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
+	var healed []Healed
 	for _, st := range stucks {
 		s.killOrphan(st.uuid, st.runID)
 		s.finishRun(st.runID, "error", "", "interrupted by daemon restart")
 		s.stampByKey(st.key, VerdictInconclusive,
 			"verification interrupted by daemon restart", true /*onlyIfUnset*/)
+		h := Healed{RunID: st.runID, Key: st.key, Requeued: st.requeuedFrom == 0}
+		if _, ok := h.PhaseID(); ok {
+			healed = append(healed, h)
+		}
 	}
 	if len(stucks) > 0 {
 		log.Printf("swarmery verify: healed %d interrupted verification run(s)", len(stucks))
 	}
-	return nil
+	return healed, nil
 }
 
 // killOrphan terminates a verification process that outlived the daemon. Its

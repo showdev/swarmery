@@ -48,8 +48,10 @@ import (
 )
 
 var (
-	// The task-card README status line (`- **Статус**: active`); the replace
-	// touches the value only, whatever trails it (` · **Ціль**: …`) survives.
+	// The task-card README status line — the canonical `- **Status**: active`
+	// (agent-work.sh init, taskdir.cardReadme, the core SessionStart hooks) or
+	// the legacy `- **Статус**: active`. The replace touches the value only:
+	// whatever trails it (` · **Ціль**: …`) survives and the label is kept as found.
 	cardStatusRe = regexp.MustCompile(`(?mi)^(\s*-\s+\*\*(?:Статус|Status)\*\*:\s*)(\S+)`)
 	// The completion-date field, empty (`**Завершено**: —`) and filled forms.
 	doneDateEmptyRe  = regexp.MustCompile(`(\*\*Завершено\*\*:\s*)—`)
@@ -293,7 +295,10 @@ func (h *Handler) phasesAllComplete(taskID int64) (bool, error) {
 		SELECT e.checkboxes_done, e.checkboxes_total,
 		       COALESCE(e.verify_mode,''), COALESCE(e.verify_verdict,''),
 		       COALESCE(e.completion_report,''), e.run_ended_at IS NOT NULL,
-		       COALESCE(bt.board_column,''), bt.archived_at IS NOT NULL
+		       e.run_started_at IS NOT NULL,
+		       COALESCE(bt.board_column,''), bt.archived_at IS NOT NULL,
+		       `+phasegate.ReviewHoldSQL+`, e.legacy_review, `+phasegate.ReviewDecisionSQL+`,
+		       COALESCE(e.tdd_mode, 'off'), COALESCE(e.tdd_verdict, ''), `+phasegate.TDDDecisionSQL+`
 		  FROM epic_phases e
 		  LEFT JOIN tasks bt ON bt.id = e.activated_board_task_id
 		 WHERE e.workspace_task_id = ?`, taskID)
@@ -307,11 +312,17 @@ func (h *Handler) phasesAllComplete(taskID int64) (bool, error) {
 			done, total         int
 			verifyMode, verdict string
 			report              string
-			ran                 bool
+			ran, dispatched     bool
 			boardCol            string
 			archived            bool
+			reviewHold          string
+			legacyReview        bool
+			reviewDecision      string
+			tddMode, tddVerdict string
+			tddDecision         string
 		)
-		if err := rows.Scan(&done, &total, &verifyMode, &verdict, &report, &ran, &boardCol, &archived); err != nil {
+		if err := rows.Scan(&done, &total, &verifyMode, &verdict, &report, &ran, &dispatched, &boardCol, &archived,
+			&reviewHold, &legacyReview, &reviewDecision, &tddMode, &tddVerdict, &tddDecision); err != nil {
 			return false, err
 		}
 		in := phasegate.Input{
@@ -322,8 +333,15 @@ func (h *Handler) phasesAllComplete(taskID int64) (bool, error) {
 			LegacyDone:       boardCol == "done" || archived,
 			CompletionReport: report,
 			Ran:              ran,
+			Dispatched:       dispatched,
 			ClosureRequired:  closureRequired,
+			ReviewHold:       reviewHold,
+			LegacyReview:     legacyReview,
+			TDDMode:          tddMode,
+			TDDVerdict:       tddVerdict,
 		}
+		in.ReviewDecisionOpen, in.ReviewAccepted = phasegate.ParseReviewDecision(reviewDecision)
+		in.TDDDecisionOpen, in.TDDAccepted = phasegate.ParseTDDDecision(tddDecision)
 		if phasegate.Check(in).HoldsPlanBack(in) {
 			all = false
 		}
@@ -347,12 +365,16 @@ func rewriteCardReadme(taskDir string, edit func(string) string) error {
 }
 
 // upsertCardStatus sets the README status-line value, inserting a fresh
-// `- **Статус**: <v>` after the H1 (or at the top) when no status line exists.
+// `- **Status**: <v>` after the H1 (or at the top) when no status line exists.
+// The inserted label is the canonical one every writer uses (agent-work.sh init,
+// taskdir.cardReadme) and every reader accepts (the core SessionStart hooks,
+// agent-work.sh, wsingest). An existing line keeps whichever label it has: a
+// legacy **Статус** card is edited, never re-spelled.
 func upsertCardStatus(text, status string) string {
 	if cardStatusRe.MatchString(text) {
 		return cardStatusRe.ReplaceAllString(text, "${1}"+status)
 	}
-	line := "- **Статус**: " + status
+	line := "- **Status**: " + status
 	if loc := cardH1Re.FindStringIndex(text); loc != nil {
 		return text[:loc[1]] + "\n\n" + line + text[loc[1]:]
 	}

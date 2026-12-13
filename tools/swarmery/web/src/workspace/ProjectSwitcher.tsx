@@ -6,6 +6,7 @@
 // to /p/{slug} (preserving the current sub-route tab where possible). Distinct
 // from the header ProjectDropdown (that filters fleet scope; this NAVIGATES).
 
+import { Trans, useLingui } from '@lingui/react/macro';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import type { Project } from '../api/types';
@@ -19,13 +20,17 @@ export function ProjectSwitcher({
   currentSlug,
   /** Current workspace sub-tab (e.g. "board") to preserve across a switch. */
   subPath,
+  compact = false,
 }: {
   projects: Project[];
   /** The project in scope, or null for All projects (no project). */
   currentSlug: string | null;
   subPath: string;
+  /** The collapsed sidebar: the trigger shrinks to its swatch, the menu stays whole. */
+  compact?: boolean;
 }): JSX.Element {
   const navigate = useNavigate();
+  const { t } = useLingui();
   const colorFor = useProjectColor();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -38,7 +43,7 @@ export function ProjectSwitcher({
   const current = findProject(projects, currentSlug);
   const allProjects = currentSlug === null;
   const label =
-    current !== null ? projectLabel(current.name, current.slug) : (currentSlug ?? 'All projects');
+    current !== null ? projectLabel(current.name, current.slug) : (currentSlug ?? t`All projects`);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -100,7 +105,8 @@ export function ProjectSwitcher({
         type="button"
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-label="switch project"
+        aria-label={t`switch project`}
+        data-tip={compact ? label : undefined}
         onClick={() => setOpen((v) => !v)}
         onKeyDown={(e) => {
           if (e.key === 'ArrowDown' && open) {
@@ -108,21 +114,28 @@ export function ProjectSwitcher({
             focusOption(1);
           }
         }}
-        className="flex w-full items-center gap-2 rounded-[9px] border border-line-strong bg-field px-[10px] py-[7px] text-left transition-colors hover:border-line-strong hover:bg-surface2 aria-expanded:border-[#4a4e58] aria-expanded:bg-surface2"
+        className={`flex w-full items-center rounded-[7px] border border-line bg-bg text-left whitespace-nowrap transition-colors hover:border-line-strong aria-expanded:border-line-strong ${
+          compact ? 'h-9 justify-center' : 'gap-[7px] px-[9px] py-1.5'
+        }`}
       >
-        {/* Project swatch (artboard 2b: a 7px square with 2px corners); the
-            All-projects state shows a neutral hollow swatch instead. */}
+        {/* Project swatch; All projects is the neutral grey one. */}
         <span
           aria-hidden="true"
-          className={`h-[7px] w-[7px] shrink-0 rounded-[2px] ${allProjects ? 'border border-ink-faint' : ''}`}
+          className={`h-[7px] w-[7px] shrink-0 rounded-full ${allProjects ? 'bg-ink-dim' : ''}`}
           style={allProjects ? undefined : { backgroundColor: colorFor(current?.slug ?? currentSlug) }}
         />
-        <span className="min-w-0 flex-1 truncate font-display text-[13px] leading-[normal] font-semibold text-ink">
-          {label}
-        </span>
-        <span aria-hidden="true" className="text-[9px] text-ink-faint">
-          ▾
-        </span>
+        {!compact && (
+          <>
+            <span
+              className={`min-w-0 flex-1 truncate font-mono text-[11px] leading-[normal] ${allProjects ? 'text-ink-dim' : 'text-ink-2'}`}
+            >
+              {label}
+            </span>
+            <span aria-hidden="true" className="font-mono text-[11px] leading-[normal] text-ink-faint">
+              ▾
+            </span>
+          </>
+        )}
       </button>
       {open && (
         <div
@@ -141,14 +154,14 @@ export function ProjectSwitcher({
                   focusOption(1);
                 }
               }}
-              placeholder="search projects…"
-              aria-label="search projects"
+              placeholder={t`search projects…`}
+              aria-label={t`search projects`}
               className="w-full rounded-[8px] border border-line bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink outline-none placeholder:text-ink-faint focus:border-ink-dim"
             />
           </div>
           <div
             role="listbox"
-            aria-label="projects"
+            aria-label={t`projects`}
             onKeyDown={(e) => {
               if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                 e.preventDefault();
@@ -158,7 +171,9 @@ export function ProjectSwitcher({
             className="max-h-[46vh] overflow-y-auto py-1"
           >
             {filtered.length === 0 ? (
-              <div className="px-3 py-2 font-mono text-[11px] text-ink-faint">no match</div>
+              <div className="px-3 py-2 font-mono text-[11px] text-ink-faint">
+                <Trans>no match</Trans>
+              </div>
             ) : (
               filtered.map((p) => (
                 <button
@@ -192,7 +207,7 @@ export function ProjectSwitcher({
               }}
               className="accent-brand"
             />
-            onboarded only
+            <Trans>onboarded only</Trans>
           </label>
           <button
             type="button"
@@ -202,7 +217,7 @@ export function ProjectSwitcher({
             }}
             className="flex w-full items-center gap-2 border-t border-line px-3 py-2 text-left font-mono text-[11px] text-ink-dim transition-colors hover:bg-surface2 hover:text-ink"
           >
-            All projects →
+            <Trans>All projects →</Trans>
           </button>
         </div>
       )}

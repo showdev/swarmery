@@ -16,19 +16,32 @@
 // structural rather than a second validation — asserting the rendered option
 // values is what keeps it structural.
 //
-// The web app ships no committed test runner (CI is `npm run build` only, and
-// the Go coverage gate excludes web/), so this suite is dev-only. Run it with
-//   npx vitest run src/pages/Plans.phaseRunModel.test.tsx
-// after fetching the runner on demand:
-//   npm i --no-save vitest jsdom @testing-library/react @testing-library/dom
-// web/tsconfig.json EXCLUDES *.test.tsx, so `npm run build` does NOT type-check
-// this file — the runner surfaces type errors as failures instead.
+// Runs with the rest of the web suite: `npm test` (vitest, also a swarmery-ci
+// step). On its own: `npx vitest run src/pages/Plans.phaseRunModel.test.tsx`.
+// web/tsconfig.json EXCLUDES *.test.tsx, and vitest transpiles without type
+// checking, so NOTHING type-checks this file — treat its types as documentation.
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { cleanup, fireEvent, render, screen, waitFor } from '../test/render';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Epic, EpicPhase } from '../api/types';
 import { Plans } from './Plans';
+import { PLANS_ROUTE_PATHS } from './plans/plansUrl';
+import { openPhaseRuns, RUN_PHASE } from '../test/planPhase';
+
+/** Plans reads its selection from the route (plans-deep-links phase 1), so it
+ * mounts under the real /p/:slug/plans… child paths, not a bare router. */
+function PlansAtRoute(): JSX.Element {
+  return (
+    <MemoryRouter initialEntries={['/p/swarmery/plans']}>
+      <Routes>
+        {PLANS_ROUTE_PATHS.map((p) => (
+          <Route key={p} path={`/p/:slug/${p}`} element={<Plans />} />
+        ))}
+      </Routes>
+    </MemoryRouter>
+  );
+}
 
 vi.mock('../workspace/ProjectContext', () => ({
   useProjectWorkspace: () => ({
@@ -112,6 +125,9 @@ const epic = (phases: EpicPhase[]): Epic => ({
 
 let epics: Epic[] = [];
 
+/** Replies the next run POSTs get, in order; once empty, a run is accepted (202). */
+let runReplies: { status: number; body: unknown }[] = [];
+
 function stubFetch(): void {
   calls = [];
   vi.stubGlobal(
@@ -119,14 +135,19 @@ function stubFetch(): void {
     vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       calls.push({ url, init });
-      const json = (body: unknown): Promise<Response> =>
+      const json = (body: unknown, status = url.includes('/run') ? 202 : 200): Promise<Response> =>
         Promise.resolve({
-          ok: true,
-          status: url.includes('/run') ? 202 : 200,
+          ok: status < 400,
+          status,
           json: () => Promise.resolve(body),
         } as Response);
       if (url.startsWith('/api/epics?')) return json(epics);
-      if (/\/phases\/\d+\/run$/.test(url)) return json({ status: 'running', sessionUuid: 'u-1' });
+      if (url.includes('/docs?')) return json({ path: 'doc.md', content: '## Goal\n' });
+      if (/\/phases\/\d+\/run$/.test(url)) {
+        const reply = runReplies.shift();
+        if (reply !== undefined) return json(reply.body, reply.status);
+        return json({ status: 'running', sessionUuid: 'u-1' });
+      }
       return json([]);
     }),
   );
@@ -135,11 +156,10 @@ function stubFetch(): void {
 /** Mount the page and wait for the phase row's Run button. */
 async function mountPlans(): Promise<void> {
   render(
-    <MemoryRouter>
-      <Plans />
-    </MemoryRouter>,
+    <PlansAtRoute />,
   );
-  await screen.findByRole('button', { name: 'Run phase' });
+  await openPhaseRuns();
+  await screen.findByRole('button', { name: RUN_PHASE });
 }
 
 function picker(): HTMLSelectElement {
@@ -148,6 +168,7 @@ function picker(): HTMLSelectElement {
 
 beforeEach(() => {
   epics = [epic([phase()])];
+  runReplies = [];
   localStorage.clear();
   stubFetch();
 });
@@ -197,7 +218,7 @@ describe('phase run model picker', () => {
   it('sends the chosen model as a JSON body', async () => {
     await mountPlans();
     fireEvent.change(picker(), { target: { value: 'sonnet' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Run phase' }));
+    fireEvent.click(screen.getByRole('button', { name: RUN_PHASE }));
 
     await waitFor(() => {
       expect(runCall()).toBeDefined();
@@ -215,7 +236,7 @@ describe('phase run model picker', () => {
   it('sends NO body at all for "daemon default"', async () => {
     await mountPlans();
     expect(picker().value).toBe('default');
-    fireEvent.click(screen.getByRole('button', { name: 'Run phase' }));
+    fireEvent.click(screen.getByRole('button', { name: RUN_PHASE }));
 
     await waitFor(() => {
       expect(runCall()).toBeDefined();
@@ -230,7 +251,7 @@ describe('phase run model picker', () => {
   it('remembers the choice across a remount', async () => {
     await mountPlans();
     fireEvent.change(picker(), { target: { value: 'opus' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Run phase' }));
+    fireEvent.click(screen.getByRole('button', { name: RUN_PHASE }));
     await waitFor(() => {
       expect(runCall()).toBeDefined();
     });
@@ -253,7 +274,7 @@ describe('phase run model picker', () => {
     await mountPlans();
     expect(picker().value).toBe('default');
     fireEvent.change(picker(), { target: { value: 'fable' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Run phase' }));
+    fireEvent.click(screen.getByRole('button', { name: RUN_PHASE }));
 
     await waitFor(() => {
       expect(runCall()).toBeDefined();
@@ -278,13 +299,14 @@ describe('which model a finished run used (SC-6)', () => {
           runEndedAt: '2026-09-18T10:00:00Z',
           completionState: 'complete',
         }),
+        // An open phase keeps the plan on the active tab, where the page lands.
+        phase({ id: 2, seq: 2, docRelPath: 'phase-2.md' }),
       ]),
     ];
     render(
-      <MemoryRouter>
-        <Plans />
-      </MemoryRouter>,
+      <PlansAtRoute />,
     );
+    await openPhaseRuns();
     const chip = await screen.findByText('fable');
     // The full pinned ID stays reachable — the label shortens, it does not erase.
     expect(chip.getAttribute('data-tip')).toContain('claude-fable-5-1');
@@ -305,10 +327,9 @@ describe('which model a finished run used (SC-6)', () => {
       ]),
     ];
     render(
-      <MemoryRouter>
-        <Plans />
-      </MemoryRouter>,
+      <PlansAtRoute />,
     );
+    await openPhaseRuns();
     const chip = await screen.findByText('opus');
     expect(chip.getAttribute('data-tip')).toContain('claude-opus-5[1m]');
   });
@@ -328,11 +349,9 @@ describe('which model a finished run used (SC-6)', () => {
       ]),
     ];
     render(
-      <MemoryRouter>
-        <Plans />
-      </MemoryRouter>,
+      <PlansAtRoute />,
     );
-    await screen.findByText(/Running/);
+    await screen.findAllByText(/^running/);
     expect(screen.queryByText('opus')).toBeNull();
   });
 
@@ -341,5 +360,83 @@ describe('which model a finished run used (SC-6)', () => {
     await mountPlans();
     expect(screen.queryByText('opus')).toBeNull();
     expect(screen.queryByText('sonnet')).toBeNull();
+  });
+});
+
+describe('a blocked phase nothing has changed for', () => {
+  const blocked = {
+    status: 409,
+    body: {
+      error: 'blocked-unchanged',
+      code: 'blocked-unchanged',
+      message: 'this phase has been blocked since 2026-09-30T10:00:00Z and nothing has changed since then',
+      reason: 'the dependency is not on the base',
+      since: '2026-09-30T10:00:00Z',
+      retryAfter: '2026-10-01T10:00:00Z',
+    },
+  };
+
+  /** Every run POST the page made, in order. */
+  const runCalls = (): { url: string; init: RequestInit | undefined }[] =>
+    calls.filter((c) => /\/phases\/\d+\/run$/.test(c.url));
+
+  // The refusal says the operator may force the re-run; the page is the only place
+  // they can act on it, so the strip that shows the refusal offers it.
+  it('offers "Run anyway", which repeats the run with force', async () => {
+    runReplies = [blocked];
+    await mountPlans();
+    fireEvent.click(screen.getByRole('button', { name: RUN_PHASE }));
+
+    const anyway = await screen.findByRole('button', { name: 'Run anyway' });
+    expect(screen.getByText(/has been blocked since/)).toBeTruthy();
+    fireEvent.click(anyway);
+
+    await waitFor(() => {
+      expect(runCalls()).toHaveLength(2);
+    });
+    expect(runCalls()[0]?.init?.body).toBeUndefined();
+    expect(runCalls()[1]?.init?.body).toBe('{"force":true}');
+  });
+
+  // On a phase page the strip sits in the scrolling island's own top padding —
+  // it is not flush against the island's edge.
+  it('keeps the refusal off the column top on a phase page', async () => {
+    runReplies = [blocked];
+    await mountPlans();
+    const [segment] = screen.getAllByRole('link', { name: /^phase \d/ });
+    fireEvent.click(segment as HTMLElement);
+    fireEvent.click(await screen.findByRole('button', { name: '▶ run this phase now' }));
+    await screen.findByRole('button', { name: 'Run anyway' });
+    expect(screen.getByTestId('run-error').className).toContain('mb-[18px]');
+  });
+
+  // Force overrides that ONE refusal; the model the operator chose still rides along.
+  it('keeps the chosen model on the forced run', async () => {
+    runReplies = [blocked];
+    await mountPlans();
+    fireEvent.change(picker(), { target: { value: 'sonnet' } });
+    fireEvent.click(screen.getByRole('button', { name: RUN_PHASE }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Run anyway' }));
+
+    await waitFor(() => {
+      expect(runCalls()).toHaveLength(2);
+    });
+    expect(runCalls()[1]?.init?.body).toBe('{"model":"sonnet","force":true}');
+  });
+
+  // Any other refusal is not overridable by force — offering it there would only
+  // buy the same 409 again.
+  it('offers nothing to force for any other refusal', async () => {
+    runReplies = [
+      {
+        status: 409,
+        body: { error: 'phase dependencies unmet', code: 'deps-unmet', unmetDeps: [2] },
+      },
+    ];
+    await mountPlans();
+    fireEvent.click(screen.getByRole('button', { name: RUN_PHASE }));
+
+    await screen.findByText('phase dependencies unmet');
+    expect(screen.queryByRole('button', { name: 'Run anyway' })).toBeNull();
   });
 });

@@ -16,15 +16,22 @@ import type {
   ForecastLint,
   HealthResponse,
   PermissionRequest,
+  GuardSummary,
   PhaseBlocker,
   PhaseDiagnosis,
   PhaseForecast,
+  PhaseLanding,
+  PhaseLandRequest,
+  PhaseLandResponse,
+  OrphanLandResponse,
+  PhaseReview,
   PhaseSurprise,
   PlanDoc,
   Playbook,
   PlanRevision,
   PlanningQuestion,
   PlanningStart,
+  PlanningCost,
   PlanningStatus,
   PlanningSummary,
   PlanningTurn,
@@ -33,9 +40,11 @@ import type {
   ProjectDetail,
   ProjectHealth,
   ProjectPluginsResponse,
+  ProviderTerms,
   ContextHogsReport,
   Session,
   SessionDetail,
+  SessionHandoffRequest,
   SessionHandoffResponse,
   SessionsResponse,
   StatsOverview,
@@ -44,9 +53,15 @@ import type {
   TaskDetail,
   TaskSummary,
   Turn,
+  VcsInfo,
+  VcsLoginPoll,
+  VcsLoginStart,
+  VcsTokenResult,
 } from '../api/types';
 import type {
   Account,
+  SwarmClaims,
+  SwarmMessage,
   AccountBinding,
   AccountsResponse,
   AdviseStats,
@@ -62,6 +77,7 @@ import type {
   MatrixResp,
   MemoryConsolidateResp,
   MemoryFileContent,
+  MemoryLintReport,
   MemoryListResp,
   PlaybookRollup,
   ProductivityResp,
@@ -275,6 +291,21 @@ export const mockSessions: Session[] = [
     tokens: 141_000,
     costUsd: 0.34,
     account: 'nabu-org',
+    // The swarmery link mod reporting live (migration 0107): the mod's
+    // per-process cost sits > 10 % above the pricing table, so the chip shows
+    // the divergence highlight.
+    link: {
+      status: 'working',
+      seenAt: iso(20 * 1000),
+      live: true,
+      contextPct: 78,
+      rateLimits: [
+        { kind: 'five_hour', percentUsed: 64, resetsAt: new Date(Date.now() + 3 * 60 * MIN).toISOString() },
+        { kind: 'seven_day', percentUsed: 21.5, resetsAt: new Date(Date.now() + 4 * 24 * 60 * MIN).toISOString() },
+      ],
+      costUsd: 0.41,
+      controllable: true,
+    },
   },
   {
     modelLast: null,
@@ -383,8 +414,100 @@ export const mockSessions: Session[] = [
     source: 'hook',
     tokens: null,
     costUsd: null,
+    // A second mod-linked session in project 2, so the swarm panel has a
+    // recipient and the claims below can conflict.
+    link: {
+      status: 'waiting',
+      seenAt: iso(40 * 1000),
+      live: true,
+      contextPct: 31,
+      rateLimits: [],
+      costUsd: null,
+      controllable: true,
+    },
   },
 ];
+
+// Swarm demo (phase 6): sessions 2 and 7 (project 2) talk and both claim one file.
+const SWARM_A = { id: 2, uuid: 'e1f2a3b4-c5d6-4e7f-8091-a2b3c4d5e6f7', title: 'Analyze the agent system and summarize orchestration' };
+const SWARM_B = { id: 7, uuid: 'e7f8a9b0-c1d2-4e3f-8a4b-5c6d7e8f9012', title: 'Bulk dependency upgrade' };
+
+const mockSwarmMessages: SwarmMessage[] = [
+  {
+    id: 4,
+    kind: 'dashboard',
+    fromSession: SWARM_A,
+    toSession: null,
+    toAddress: 'ghost-session',
+    // i18n-ignore — demo fixture (VITE_MOCK): a sample message body, not UI copy
+    body: 'Please hold off on the lockfile until I merge.',
+    truncated: false,
+    origin: 'plugin',
+    at: iso(2 * MIN),
+    delivered: false,
+    // i18n-ignore — demo fixture (VITE_MOCK): the mod's reason string (protocol)
+    reason: 'undeliverable: no such session',
+  },
+  {
+    id: 3,
+    kind: 'receive',
+    fromSession: SWARM_A,
+    toSession: SWARM_B,
+    toAddress: null,
+    // i18n-ignore — demo fixture (VITE_MOCK): a sample message body, not UI copy
+    body: 'Rebase on main before touching package.json.',
+    truncated: false,
+    origin: 'peer',
+    at: iso(9 * MIN),
+    delivered: null,
+    reason: null,
+  },
+  {
+    id: 2,
+    kind: 'send',
+    fromSession: SWARM_A,
+    toSession: SWARM_B,
+    toAddress: SWARM_B.uuid,
+    // i18n-ignore — demo fixture (VITE_MOCK): a sample message body, not UI copy
+    body: 'Rebase on main before touching package.json.',
+    truncated: false,
+    origin: 'model',
+    at: iso(9 * MIN + 1000),
+    delivered: true,
+    reason: null,
+  },
+  {
+    id: 1,
+    kind: 'send',
+    fromSession: SWARM_B,
+    toSession: SWARM_A,
+    toAddress: SWARM_A.uuid,
+    // i18n-ignore — demo fixture (VITE_MOCK): a sample message body, not UI copy
+    body: 'Which of the two dependency bumps is yours? '.repeat(3),
+    truncated: true,
+    origin: 'model',
+    at: iso(20 * MIN),
+    delivered: null,
+    reason: null,
+  },
+];
+
+const mockSwarmClaims: SwarmClaims = {
+  claims: [
+    { sessionId: 2, sessionUuid: SWARM_A.uuid, path: '/Users/user/work/example-app/package.json', claimedAt: iso(4 * MIN) },
+    { sessionId: 7, sessionUuid: SWARM_B.uuid, path: '/Users/user/work/example-app/package.json', claimedAt: iso(3 * MIN) },
+    { sessionId: 2, sessionUuid: SWARM_A.uuid, path: '/Users/user/work/example-app/src/main.ts', claimedAt: iso(1 * MIN) },
+  ],
+  conflicts: [
+    {
+      path: '/Users/user/work/example-app/package.json',
+      sessions: [
+        { sessionId: 2, sessionUuid: SWARM_A.uuid },
+        { sessionId: 7, sessionUuid: SWARM_B.uuid },
+      ],
+    },
+  ],
+};
 
 export const mockStatsToday: StatsToday = {
   sessions: 14,
@@ -635,10 +758,12 @@ workspace.
 `;
 
 export const mockDocs: DocDetail[] = [
-  { slug: 'onboarding', title: 'Onboarding', file: 'ONBOARDING.md', markdown: onboardingMd },
-  { slug: 'concepts', title: 'Concepts', file: 'concepts.md', markdown: conceptsMd },
-  { slug: 'extending', title: 'Extending', file: 'EXTENDING.md', markdown: extendingMd },
-  { slug: 'neutrality', title: 'Neutrality', file: 'NEUTRALITY.md', markdown: neutralityMd },
+  // Mock mode serves no translations, so every doc is the English original —
+  // which also demos the "not translated yet" note under a Ukrainian UI.
+  { slug: 'onboarding', title: 'Onboarding', file: 'ONBOARDING.md', lang: 'en', markdown: onboardingMd },
+  { slug: 'concepts', title: 'Concepts', file: 'concepts.md', lang: 'en', markdown: conceptsMd },
+  { slug: 'extending', title: 'Extending', file: 'EXTENDING.md', lang: 'en', markdown: extendingMd },
+  { slug: 'neutrality', title: 'Neutrality', file: 'NEUTRALITY.md', lang: 'en', markdown: neutralityMd },
 ];
 
 // --- Session 1 detail: the subagent showcase (mirrors subagent-session.jsonl)
@@ -1539,6 +1664,24 @@ const MOCK_SURPRISE: PhaseSurprise = {
   computedAt: '2026-09-23T14:02:00Z',
 };
 
+/** A phase's landing lifecycle for the fixtures: `none` unless overridden.
+ *  Together the fixtures below cover every state — none (phases 2, 3), ready
+ *  (1), returned (4), pushed (5), pr_open (12) and merged (11) — so the phase
+ *  card chip and the Review tab render each variant offline. */
+/** The provider vocabulary the mock daemon answers with (repoprovider.TermsFor). */
+const MOCK_TERMS: ProviderTerms = { provider: 'GitHub', change: 'Pull Request', changeShort: 'PR' };
+
+const mockLanding = (over: Partial<PhaseLanding> = {}): PhaseLanding => ({
+  state: 'none',
+  prUrl: null,
+  prNumber: null,
+  prProvider: null,
+  prStatus: null,
+  landedAt: null,
+  error: null,
+  ...over,
+});
+
 // fusion phase 10: one demo epic for project 3 (swarmery) with a diamond
 // dependency shape (1 → 2,3 → 4) so the phase timeline + rollup render offline.
 const mockEpicPhase = (
@@ -1563,6 +1706,15 @@ const mockEpicPhase = (
       | 'verifyMode'
       | 'verifyVerdict'
       | 'verifyDetail'
+      | 'tddMode'
+      | 'tddVerdict'
+      | 'tddDetail'
+      | 'canReverify'
+      | 'landing'
+      | 'reopens'
+      | 'reviews'
+      | 'verifyInputs'
+      | 'guardDecision'
     >
   >,
 ): EpicPhase => ({
@@ -1575,6 +1727,13 @@ const mockEpicPhase = (
   forecastLints: seq === 3 ? MOCK_FORECAST_BAD_LINTS : [],
   // Phase 2's run was scored; every other phase has no score (null, never 0).
   surprise: seq === 2 ? MOCK_SURPRISE : null,
+  landing: mockLanding(),
+  reopens: [],
+  landOpen: 0,
+  manualOpen: 0,
+  // A phase the daemon ran has its branch; one that never ran has none.
+  runBranch: run?.runState !== undefined && run.runState !== 'idle' ? `swarm/phase-${String(id)}` : '',
+  reviews: [],
   id,
   seq,
   name,
@@ -1617,6 +1776,11 @@ const mockEpicPhase = (
   verifyMode: 'off',
   verifyVerdict: null,
   verifyDetail: null,
+  // The test-first check is opt-in per phase doc too, so `off` + no verdict is the
+  // honest default; the fixtures that demo a failed check set all three below.
+  tddMode: 'off',
+  tddVerdict: null,
+  tddDetail: null,
   // The server computes completionState (internal/phasegate); the mock mirrors the
   // same rule so the fixtures exercise the real chip paths. Spread AFTER `run` so a
   // fixture that sets a verify verdict gets the gate answer that follows from it.
@@ -1695,6 +1859,45 @@ const mockEpics: Epic[] = [
         runEndedAt: iso(2 * 24 * 60 * MIN - 15 * MIN),
         runOutcome: 'completed',
         runCheckboxesBefore: 0,
+        // Finished, nothing pushed yet: the Review tab offers Push / Push + open.
+        landing: mockLanding({ state: 'ready' }),
+        // The latest review recorded what it was shown; the round before it did not
+        // (a review written before inputs were kept reads `{}`). The verifier ran on
+        // the same model, so the verifier row carries the same-model note.
+        reviews: [
+          {
+            id: 1,
+            verdict: 'pass',
+            detail: 'criteria met',
+            fixRound: 1,
+            runSessionUuid: 'mock-run-done-uuid',
+            startedAt: iso(2 * 24 * 60 * MIN - 20 * MIN),
+            finishedAt: iso(2 * 24 * 60 * MIN - 18 * MIN),
+            inputs: {
+              v: 1,
+              grader: 'review',
+              round: 2,
+              docStripped: ['completion-report', 'forecast-posterior', 'review'],
+              diffBase: 'a1b2c3d4e5f60718',
+              hints: ['look-first', 'check-first'],
+              model: 'claude-opus-5',
+            },
+          },
+          {
+            id: 2,
+            verdict: 'fail',
+            detail: 'one criterion unmet',
+            fixRound: 0,
+            runSessionUuid: 'mock-run-done-uuid',
+            startedAt: iso(2 * 24 * 60 * MIN - 25 * MIN),
+            finishedAt: iso(2 * 24 * 60 * MIN - 23 * MIN),
+            inputs: {},
+          },
+        ],
+        verifyMode: 'normal',
+        verifyVerdict: 'pass',
+        verifyDetail: 'all 5 acceptance criteria met',
+        verifyInputs: { v: 1, grader: 'verify', docStripped: ['completion-report'], model: 'claude-opus-5' },
       }),
       mockEpicPhase(2, 2, 'Dispatcher', [1], 3, 6, {
         runState: 'running',
@@ -1714,6 +1917,31 @@ const mockEpics: Epic[] = [
         runError: 'exit 1: npm run build failed — TS2339 in Board.tsx',
         runOutcome: 'failed',
         runCheckboxesBefore: 2,
+        // The run stopped on a `kind: stop` block: the diagnosis leads with the
+        // decision, and the modal answers it in place from this DTO.
+        guardDecision: {
+          taskId: 0,
+          phaseId: 3,
+          decisionId: 'D-4',
+          source: 'stop',
+          trigger: 'criterion-impossible',
+          question: 'npm run screenshots has one failing assertion that is pre-existing on unmodified main',
+          reason: 'npm run screenshots has one failing assertion that is pre-existing on unmodified main',
+          freeText: true,
+          guard: {} as GuardSummary,
+          options: [
+            {
+              id: 'fix-mobile-docs-scroll',
+              label: 'fold the pre-existing /docs mobile scroll bug into this phase and fix it now',
+              consequence: 'PlaceLayout.tsx gets an unplanned change outside this phase’s scope',
+            },
+            {
+              id: 'accept-preexisting-residual',
+              label: 'land the phase as scoped, leave this one criterion unticked',
+              consequence: 'npm run screenshots stays red on that one assertion until a follow-up fixes it',
+            },
+          ],
+        },
       }),
       // A `runState: 'done'` process that ticked NOTHING — the exact shape the
       // green "Run done" chip used to lie about. Renders `ran · no progress`.
@@ -1727,9 +1955,37 @@ const mockEpics: Epic[] = [
         runEndedAt: iso(85 * MIN),
         runOutcome: 'noop',
         runCheckboxesBefore: 0,
+        // The reviewer sent it back with feedback; the next run picks that up.
+        landing: mockLanding({ state: 'returned' }),
+      }),
+      // Pushed to the code host, no change request opened yet.
+      mockEpicPhase(5, 5, 'Landing smoke check', [1], 3, 3, {
+        runState: 'done',
+        runSessionUuid: 'mock-run-pushed-uuid',
+        runModel: 'claude-sonnet-5',
+        runStartedAt: iso(40 * MIN),
+        runEndedAt: iso(31 * MIN),
+        runOutcome: 'completed',
+        runCheckboxesBefore: 0,
+        landing: mockLanding({ state: 'pushed' }),
+      }),
+      // Every criterion ticked, the verifier timed out: `unverified`, and the
+      // server says it may be graded again — demos the Verify again button.
+      mockEpicPhase(6, 6, 'Verifier smoke check', [1], 4, 4, {
+        runState: 'done',
+        runSessionUuid: 'mock-run-unverified-uuid',
+        runModel: 'claude-opus-5',
+        runStartedAt: iso(30 * MIN),
+        runEndedAt: iso(22 * MIN),
+        runOutcome: 'completed',
+        runCheckboxesBefore: 0,
+        verifyMode: 'normal',
+        verifyVerdict: 'inconclusive',
+        verifyDetail: 'timeout: the verifier did not answer within 20 minutes',
+        canReverify: true,
       }),
     ],
-    rollup: { done: 10, total: 25, pct: 40, incompletePhases: 3 },
+    rollup: { done: 17, total: 32, pct: 53, incompletePhases: 4 },
     cardExternalId: null,
     // The union the sessions panel renders: a daemon run the ?planTask= grouping also
     // finds, and an operator's own session that ONLY the inferred link can surface.
@@ -1768,8 +2024,8 @@ const mockEpics: Epic[] = [
     hasSpec: true,
     spec: {
       criteria: [
-        { cid: 'SC-1', text: 'plan dirs are scanned into epics', done: false, coveredBy: [1] },
-        { cid: 'SC-2', text: 'lifecycle controls act on plan files', done: false, coveredBy: [2] },
+        { cid: 'SC-1', text: 'plan dirs are scanned into epics', done: false, coveredBy: [1], state: 'verified', tests: ['internal/wsingest/epics_test.go'], testPhase: 1 },
+        { cid: 'SC-2', text: 'lifecycle controls act on plan files', done: false, coveredBy: [2], state: 'partial', tests: ['internal/api/epics_test.go'], testPhase: 2 },
         { cid: 'SC-3', text: 'plan status derives from checkbox rollups', done: false, coveredBy: [] },
       ],
       covered: 2,
@@ -1793,6 +2049,14 @@ const mockEpics: Epic[] = [
         runEndedAt: iso(8 * 24 * 60 * MIN - 20 * MIN),
         runOutcome: 'completed',
         runCheckboxesBefore: 0,
+        landing: mockLanding({
+          state: 'merged',
+          prUrl: 'https://github.com/acme/swarmery/pull/41',
+          prNumber: 41,
+          prProvider: 'github',
+          prStatus: { state: 'merged', draft: false, ci: 'success', review: 'approved', checkedAt: iso(7 * 24 * 60 * MIN) },
+          landedAt: iso(7 * 24 * 60 * MIN),
+        }),
       }),
       mockEpicPhase(12, 2, 'Plans page lifecycle controls', [1], 6, 6, {
         runState: 'done',
@@ -1801,6 +2065,13 @@ const mockEpics: Epic[] = [
         runEndedAt: iso(7 * 24 * 60 * MIN - 25 * MIN),
         runOutcome: 'completed',
         runCheckboxesBefore: 1,
+        landing: mockLanding({
+          state: 'pr_open',
+          prUrl: 'https://github.com/acme/swarmery/pull/42',
+          prNumber: 42,
+          prProvider: 'github',
+          prStatus: { state: 'open', draft: true, ci: 'pending', review: 'review_required', checkedAt: iso(5 * MIN) },
+        }),
       }),
     ],
     rollup: { done: 10, total: 10, pct: 100, incompletePhases: 0 },
@@ -1972,6 +2243,7 @@ const mockPlanning: Record<number, PlanningStatus> = {};
 
 /** The extended-DTO idle shape (Go sends status:"" when no wizard row exists). */
 const mockPlanningIdle: PlanningStatus = {
+  planningSessionId: 0,
   active: false,
   sessionUuid: '',
   sessionId: null,
@@ -2334,6 +2606,18 @@ export const mockApi = {
     };
   },
 
+  async swarmMessages(projectId?: number): Promise<SwarmMessage[]> {
+    await delay(120);
+    return projectId === undefined || projectId === 0 || projectId === 2 ? mockSwarmMessages : [];
+  },
+
+  async swarmClaims(projectId?: number): Promise<SwarmClaims> {
+    await delay(120);
+    return projectId === undefined || projectId === 0 || projectId === 2
+      ? mockSwarmClaims
+      : { claims: [], conflicts: [] };
+  },
+
   async sessions(filters: MockFilters = {}): Promise<SessionsResponse> {
     await delay(150);
     const sessions = mockSessions
@@ -2369,6 +2653,13 @@ export const mockApi = {
       path: found.handoff.path,
       createdAt: found.handoff.createdAt,
     };
+  },
+
+  async requestSessionHandoff(id: number): Promise<SessionHandoffRequest> {
+    await delay(120);
+    const found = mockSessions.find((s) => s.id === id);
+    // Mock mode never spends tokens: no brief yet reads as "generating".
+    return found?.handoff ? { status: 'ready', path: found.handoff.path } : { status: 'generating' };
   },
 
   async sessionContextHogs(id: number | string): Promise<ContextHogsReport> {
@@ -2504,7 +2795,51 @@ export const mockApi = {
     await delay(120);
     return {
       denied_tools: [],
-      error_groups: [],
+      error_groups: [
+        {
+          key: 'bash:exit-1:npm-test',
+          example: 'npm test exited with code 1',
+          count: 6,
+          last_ts: '2026-07-12T09:30:00Z',
+          sessions: ['8f3a1c20-0000-4000-8000-000000000001'],
+        },
+        {
+          key: 'read:enoent:config',
+          example: 'ENOENT: no such file or directory, open config.json',
+          count: 5,
+          last_ts: '2026-07-12T08:10:00Z',
+          sessions: ['8f3a1c20-0000-4000-8000-000000000002'],
+          triage: { state: 'untriaged' },
+        },
+        {
+          key: 'bash:timeout:build',
+          example: 'command timed out after 120s',
+          count: 4,
+          last_ts: '2026-07-11T17:00:00Z',
+          sessions: [],
+          triage: { state: 'fix_proposed', recommendationId: 41 },
+        },
+        {
+          key: 'edit:stale-read:file',
+          example: 'File has been modified since read',
+          count: 3,
+          last_ts: '2026-07-11T12:00:00Z',
+          sessions: [],
+          triage: { state: 'tracked', recommendationId: 40 },
+        },
+        {
+          key: 'web:fetch:404',
+          example: 'WebFetch failed: 404',
+          count: 2,
+          last_ts: '2026-07-10T12:00:00Z',
+          sessions: [],
+          triage: {
+            state: 'muted',
+            reason: 'External links rot; nothing to fix here.',
+            mutedUntil: '2026-08-10T00:00:00Z',
+          },
+        },
+      ],
       approvals: { resolved: 0, avg_resolve_sec: null, wait_total_min: 0, pending: 0 },
       approx: false,
     };
@@ -2676,6 +3011,31 @@ export const mockApi = {
     };
   },
 
+  // memory-engineering phase 2 — stale-fact lint. One finding so the panel has
+  // something to point at in the demo dataset.
+  async memoryLint(_project: string | number): Promise<MemoryLintReport> {
+    await delay(100);
+    const index = mockMemoryFiles.find((f) => f.kind === 'auto-memory');
+    const file = index?.path ?? '/home/dev/.claude/projects/-work-demo/memory/MEMORY.md';
+    const dir = file.slice(0, file.lastIndexOf('/'));
+    return {
+      dir,
+      project: '/work/demo',
+      files: 1,
+      claims: 3,
+      findings: [
+        {
+          file,
+          lineNo: 5,
+          pr: 212,
+          claim: 'PR #212 open: settings.local.json as implicit overlay',
+          mergeSha: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+          mergedAt: new Date(Date.now() - 9 * 86_400_000).toISOString(),
+        },
+      ],
+    };
+  },
+
   // self-improvement phase 4 — agent change proposals (empty shell).
   async proposals(): Promise<ProposalsResp> {
     await delay(120);
@@ -2684,7 +3044,7 @@ export const mockApi = {
 
   async docs(): Promise<DocMeta[]> {
     await delay(90);
-    return mockDocs.map(({ slug, title, file }) => ({ slug, title, file }));
+    return mockDocs.map(({ slug, title, file, lang }) => ({ slug, title, file, lang }));
   },
 
   async doc(slug: string): Promise<DocDetail> {
@@ -2724,6 +3084,135 @@ export const mockApi = {
       .map((e) => ({ ...e, phases: e.phases.map((p) => ({ ...p })) }));
   },
 
+  // --- landing Phase 5: project code host, phase review, land ---
+  /** GET /api/projects/{id}/vcs. The swarmery project (3) is signed in; every
+   *  other project demos the sign-in banner's SSH + missing-token variant. */
+  async projectVcs(projectId: number): Promise<VcsInfo> {
+    await delay(60);
+    const signedIn = projectId === 3;
+    return {
+      provider: 'github',
+      host: 'github.com',
+      terms: MOCK_TERMS,
+      remote: signedIn
+        ? { url: 'https://github.com/acme/swarmery.git', present: true, protocol: 'https' }
+        : { url: 'git@github.com:acme/project.git', present: true, protocol: 'ssh' },
+      auth: signedIn
+        ? { status: 'ok', login: 'octocat', source: 'cli' }
+        : { status: 'missing', login: '', source: 'none' },
+      baseBranch: '',
+      allowPushToBase: false,
+      source: 'host',
+      cliLogin: 'gh auth login --hostname github.com',
+      askProvider: false,
+    };
+  },
+
+  // --- landing Phase 8: dashboard sign-in (device code / pasted token) ---
+  /** POST /api/projects/{id}/vcs/login {"method":"device"} → 202. */
+  async startVcsLogin(): Promise<VcsLoginStart> {
+    await delay(120);
+    return {
+      loginId: 'mock-login',
+      userCode: 'WDJB-MJHT',
+      verificationUri: 'https://github.com/login/device',
+      expiresIn: 900,
+      interval: 5,
+    };
+  },
+
+  /** GET /api/projects/{id}/vcs/login/{loginId} — the mock host grants at once. */
+  async pollVcsLogin(): Promise<VcsLoginPoll> {
+    await delay(80);
+    return { status: 'ok', login: 'octocat', interval: 5 };
+  },
+
+  /** POST /api/projects/{id}/vcs/login {"method":"token"} — any token is accepted. */
+  async submitVcsToken(): Promise<VcsTokenResult> {
+    await delay(150);
+    return { status: 'ok', login: 'octocat' };
+  },
+
+  /** GET …/phases/{phaseId}/review — a one-commit diff over the seeded phase's
+   *  own verdict and landing, so the Review tab shows that phase's state. */
+  async phaseReview(taskId: number, phaseId: number): Promise<PhaseReview> {
+    await delay(80);
+    const phase = mockEpics.find((e) => e.taskId === taskId)?.phases.find((p) => p.id === phaseId);
+    if (phase === undefined) throw new Error('phase not found');
+    if (phase.runState === 'idle') throw new Error('this phase has no run branch yet');
+    const path = `internal/phase${String(phase.seq)}/handler.go`;
+    return {
+      base: 'a1b2c3d4e5f60718',
+      branch: `swarm/phase-${String(phaseId)}`,
+      headerBranch: '',
+      commits: [{ sha: '4f2e9c1a7b3d5e6f', subject: `feat: ${phase.name.toLowerCase()}` }],
+      files: [{ path, additions: 3, deletions: 1 }],
+      patch: `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1,2 +1,4 @@\n package phase\n-// TODO\n+\n+// Handler serves the phase.\n+func Handler() {}\n`,
+      patchTruncated: false,
+      verifyVerdict: phase.verifyVerdict,
+      verifyDetail: phase.verifyDetail,
+      landing: { ...phase.landing },
+      terms: MOCK_TERMS,
+    };
+  },
+
+  /** POST …/phases/{phaseId}/land — moves the seeded phase along the
+   *  lifecycle (push → pushed, pr → pr_open with a link, return → returned). */
+  async landPhase(taskId: number, phaseId: number, body: PhaseLandRequest): Promise<PhaseLandResponse> {
+    await delay(300);
+    const phase = mockEpics.find((e) => e.taskId === taskId)?.phases.find((p) => p.id === phaseId);
+    if (phase === undefined) throw new Error('phase not found');
+    const number = 100 + phaseId;
+    const landing: PhaseLanding =
+      body.action === 'pr'
+        ? mockLanding({
+            state: 'pr_open',
+            prUrl: `https://github.com/acme/swarmery/pull/${String(number)}`,
+            prNumber: number,
+            prProvider: 'github',
+          })
+        : mockLanding({ state: body.action === 'push' ? 'pushed' : 'returned' });
+    phase.landing = landing;
+    const base = { branch: `swarm/phase-${String(phaseId)}`, base: 'main', action: body.action, landing };
+    // The daemon answers push/pr with the provider vocabulary; a return carries none.
+    return body.action === 'return' ? base : { ...base, terms: MOCK_TERMS };
+  },
+
+  /** POST …/orphan-branch/land — pretends the stranded branch got its change request. */
+  async landOrphanBranch(_taskId: number, branch: string): Promise<OrphanLandResponse> {
+    await delay(300);
+    const number = 900 + Number(branch.replace(/^swarm\/phase-/, '').slice(-2));
+    return {
+      branch,
+      base: 'main',
+      url: `https://github.com/acme/swarmery/pull/${String(number)}`,
+      number,
+      terms: MOCK_TERMS,
+    };
+  },
+
+  /** POST …/phases/{phaseId}/landing/refresh — re-reads the seeded phase's
+   *  change request: the stored status with a fresh checkedAt (an open one with
+   *  no status yet reads as open, CI pending, review required). */
+  async refreshPhaseLanding(taskId: number, phaseId: number): Promise<PhaseLanding> {
+    await delay(250);
+    const phase = mockEpics.find((e) => e.taskId === taskId)?.phases.find((p) => p.id === phaseId);
+    if (phase === undefined) throw new Error('phase not found');
+    const { landing } = phase;
+    if (landing.state !== 'pr_open' && landing.state !== 'merged') {
+      throw new Error('this phase has no change request to refresh');
+    }
+    const prev: NonNullable<PhaseLanding['prStatus']> = landing.prStatus ?? {
+      state: 'open',
+      draft: false,
+      ci: 'pending',
+      review: 'review_required',
+      checkedAt: '',
+    };
+    phase.landing = { ...landing, prStatus: { ...prev, checkedAt: new Date().toISOString() } };
+    return phase.landing;
+  },
+
   /** Phase-run diagnosis. Derived from the seeded phase so the modal renders the
    * same story the row's chip tells — incl. the null `criteriaBefore` path on
    * phases whose baseline was never measured. */
@@ -2739,6 +3228,9 @@ export const mockApi = {
               kind: 'dep-unmerged',
               summary: 'phase 2 is ticked but its branch was never merged',
               detail: 'swarm/phase-2 · 3 commits ahead of dev',
+              branch: 'swarm/phase-2',
+              commitsAhead: 3,
+              base: 'dev',
             },
             {
               kind: 'branch-dirty',
@@ -2747,9 +3239,36 @@ export const mockApi = {
                 'swarm/phase-4 · 2 commits ahead\n  feat: scaffold rollup query\n  wip: graph edges',
               branch: 'swarm/phase-4',
               commitsAhead: 2,
+              base: 'dev',
             },
           ]
-        : [];
+        : phase.guardDecision != null
+          ? [
+              {
+                kind: 'decision-open',
+                summary: `The run stopped (criterion-impossible) and is waiting for your answer to ${phase.guardDecision.decisionId}`,
+                detail: phase.guardDecision.reason ?? phase.guardDecision.question,
+                decisionId: phase.guardDecision.decisionId,
+                trigger: 'criterion-impossible',
+              },
+              {
+                kind: 'branch-awaits-decision',
+                summary: `Branch swarm/phase-${String(phase.id)} holds the stopped run's 1 commit — answer the decision and a retry continues on it`,
+                detail: 'feat(swarmery): base wash, 8px gaps, and list/detail/rail islands\nmeasured against the currently checked-out branch dev',
+                branch: `swarm/phase-${String(phase.id)}`,
+                commitsAhead: 1,
+                base: 'dev',
+              },
+              {
+                kind: 'orphan-branch',
+                summary: 'swarm/phase-45263 holds 5 commits but matches no phase in this plan',
+                detail: 'swarm/phase-45263 → 5 commits ahead, measured against the currently checked-out branch dev',
+                branch: 'swarm/phase-45263',
+                commitsAhead: 5,
+                base: 'dev',
+              },
+            ]
+          : [];
     return {
       phaseId: phase.id,
       seq: phase.seq,
@@ -2985,6 +3504,7 @@ export const mockApi = {
     // running plan — the full §5 demo state.
     mockPlanning[projectId] = {
       ...mockPlanningIdle,
+      planningSessionId: projectId,
       active: true,
       sessionUuid: uuid,
       sessionId: 9001, // a canned session so the demo shows the session link
@@ -3063,6 +3583,19 @@ export const mockApi = {
       };
     }
     return { status: 'generating' };
+  },
+
+  async setPlanningTurnCost(_sessionId: number, seq: number, cost: PlanningCost): Promise<PlanningQuestion> {
+    await delay(80);
+    for (const cur of Object.values(mockPlanning)) {
+      const turn = cur.history.find((h) => h.seq === seq && h.question !== null);
+      if (turn?.question != null) {
+        turn.question = { ...turn.question, costToChange: cost };
+        if (cur.currentQuestion?.id === turn.question.id) cur.currentQuestion = turn.question;
+        return turn.question;
+      }
+    }
+    throw new Error('mock: no such planning turn');
   },
 
   async proceedPlanning(projectId: number): Promise<{ status: string }> {
@@ -3463,7 +3996,7 @@ const mockRoutines: Routine[] = [
     enabled: true,
     catchUp: 'skip',
     steps: [
-      { type: 'command', name: 'advise', command: 'curl -fsS -X POST http://localhost:7777/api/retro/advise' },
+      { type: 'command', name: 'advise', command: 'swarmery api POST /api/retro/advise' },
     ],
     hasWebhook: false,
     timeoutSec: 900,

@@ -14,14 +14,18 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 import { MobileNav, Sidebar, useSidebarSignals } from '../components/Sidebar';
+import { VcsAuthBanner } from '../components/VcsAuthBanner';
 import { useFillRoute } from '../lib/fillRoute';
 import {
   TerminalDock,
+  dockCoversPage,
   emptyDock,
+  openProjectTerminalWithInput,
   openWorktreeTerminal,
   toggleDock,
   type DockState,
 } from '../terminal/TerminalDock';
+import { migrateDock } from '../terminal/layout';
 import { ProjectWorkspaceProvider, useProjectWorkspace } from './ProjectContext';
 import { StatusBar } from './StatusBar';
 import { boardCounts } from './boardModel';
@@ -46,18 +50,31 @@ export function useWorkspaceTerminal(): ((taskLabel: string, worktreePath: strin
   return useContext(WorkspaceTerminalContext);
 }
 
-// Per-project persistence of the dock (open + tabs + active). Height/font live
-// in TerminalDock's own keys; this stores the tab set so a reload restores it.
+/** Lets deep children (the plan phase's restore-access list) open a new
+ * project-root terminal with a command typed but not run (TermTab.input). Null
+ * outside a workspace layout or before the project path resolves. */
+const WorkspaceTerminalInputContext = createContext<((input: string) => void) | null>(null);
+
+/** The "open a project terminal with this command typed" callback, or null. */
+export function useWorkspaceTerminalInput(): ((input: string) => void) | null {
+  return useContext(WorkspaceTerminalInputContext);
+}
+
+// Per-project persistence of the dock (open + tabs + split layout, with each
+// group's active tab). Height/font live in TerminalDock's own keys; this stores
+// the tab set so a reload restores it.
 function dockKey(slug: string): string {
   return `swarmery.term.dock.${slug}`;
 }
-function loadDock(slug: string): DockState {
+/**
+ * The project's saved dock, as a v2 state: a v1 value (`{open, tabs, activeId}`,
+ * saved before splits) becomes one group holding every tab; garbage → empty.
+ */
+export function loadDock(slug: string): DockState {
   try {
     const raw = localStorage.getItem(dockKey(slug));
     if (raw === null) return emptyDock();
-    const parsed = JSON.parse(raw) as DockState;
-    if (!Array.isArray(parsed.tabs)) return emptyDock();
-    return parsed;
+    return migrateDock(JSON.parse(raw));
   } catch {
     return emptyDock();
   }
@@ -82,7 +99,7 @@ function WorkspaceInner(): JSX.Element {
   // (main.tsx `handle: { fill: true }`), never matched on the pathname here.
   const fill = useFillRoute();
   // Inbox badge counts this project's waiting decisions, not the fleet's.
-  const { inboxCount, liveSessions } = useSidebarSignals(slug);
+  const { inboxCount, needsYouCount, sessionsNeedCount, liveSessions } = useSidebarSignals(slug);
 
   const counts = useMemo(() => boardCounts(board.tasks), [board.tasks]);
   const subPath = activeSubPath(pathname, slug);
@@ -97,6 +114,18 @@ function WorkspaceInner(): JSX.Element {
     localStorage.setItem(dockKey(slug), JSON.stringify(dock));
   }, [slug, dock]);
 
+  // A maximized dock covers the page column. CSS-only state (D-3): never
+  // persisted, dropped on a project switch and when the last tab closes.
+  const [maximized, setMaximized] = useState(false);
+  useEffect(() => {
+    setMaximized(false);
+  }, [slug]);
+  const hasTabs = dock.tabs.length > 0;
+  useEffect(() => {
+    if (!hasTabs) setMaximized(false);
+  }, [hasTabs]);
+  const pageCovered = dockCoversPage(dock, maximized);
+
   const projectPath = project?.path ?? '';
   // StatusBar toggle: opens a first project-root terminal if none exist, else
   // just flips the dock's visibility.
@@ -106,17 +135,37 @@ function WorkspaceInner(): JSX.Element {
   const openWorktree = useCallback((taskLabel: string, worktreePath: string) => {
     setDock((prev) => openWorktreeTerminal(prev, taskLabel, worktreePath));
   }, []);
+  const openWithInput = useCallback(
+    (input: string) => {
+      setDock((prev) => openProjectTerminalWithInput(prev, projectPath, input));
+    },
+    [projectPath],
+  );
 
   return (
     <WorkspaceBoardContext.Provider value={board}>
     <WorkspaceTerminalContext.Provider value={openWorktree}>
-      <div className="flex min-h-0 flex-1 flex-col">
-        <div className="flex min-h-0 flex-1">
-          <Sidebar slug={slug} subPath={subPath} inboxCount={inboxCount} liveSessions={liveSessions} />
-
-          <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+    <WorkspaceTerminalInputContext.Provider value={projectPath === '' ? null : openWithInput}>
+      {/* The sidebar runs the full height (Swarmery v4); the dock and the status
+          bar sit under the page, beside it. */}
+      <div className="app-shell flex min-h-0 flex-1 desk:gap-2 desk:p-2 desk:pb-0">
+        <Sidebar
+          slug={slug}
+          subPath={subPath}
+          inboxCount={inboxCount}
+          needsYouCount={needsYouCount}
+          sessionsNeedCount={sessionsNeedCount}
+          liveSessions={liveSessions}
+        />
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {/* `hidden` (display:none) under a maximized dock: the Outlet stays
+              mounted, so every page keeps its state. */}
+          <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" hidden={pageCovered}>
             {/* Mobile tab strip (the desktop rail is hidden < desk). */}
             <MobileNav slug={slug} variant="strip" />
+            {/* The code-host sign-in banner: renders nothing while the daemon
+                can act on the project's remote (or there is none). */}
+            <VcsAuthBanner projectId={projectId} />
             {/* Fill routes (lib/fillRoute.ts) own their own scroll — this
                 container hands it over. Every other route keeps the
                 byte-identical scroller it has always had. */}
@@ -134,15 +183,24 @@ function WorkspaceInner(): JSX.Element {
               <Outlet />
             </div>
           </main>
+          <TerminalDock
+            projectSlug={slug}
+            projectPath={projectPath}
+            state={dock}
+            onChange={setDock}
+            maximized={maximized}
+            onMaximizedChange={setMaximized}
+          />
+          <StatusBar
+            counts={counts}
+            projectId={project?.id ?? null}
+            terminalOpen={dock.open && hasTabs}
+            terminalCount={dock.tabs.length}
+            onToggleTerminal={projectPath === '' ? undefined : toggleTerminal}
+          />
         </div>
-        <TerminalDock projectSlug={slug} projectPath={projectPath} state={dock} onChange={setDock} />
-        <StatusBar
-          counts={counts}
-          projectId={project?.id ?? null}
-          terminalOpen={dock.open && dock.tabs.length > 0}
-          onToggleTerminal={projectPath === '' ? undefined : toggleTerminal}
-        />
       </div>
+    </WorkspaceTerminalInputContext.Provider>
     </WorkspaceTerminalContext.Provider>
     </WorkspaceBoardContext.Provider>
   );

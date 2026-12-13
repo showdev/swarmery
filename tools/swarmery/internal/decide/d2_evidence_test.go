@@ -134,7 +134,7 @@ func TestShipEvidence(t *testing.T) {
 			db := openDB(t)
 			seedSession(t, db, "s", "2026-09-20T11:00:00.000Z", "")
 			tc.seed(t, db)
-			got := shipEvidence(db, "s", tc.operator)
+			got := shipEvidence(db, d2FactsFor(db, "s"), "s", tc.operator)
 			if !strings.HasPrefix(got, "evidence:\n") {
 				t.Fatalf("no evidence header:\n%s", got)
 			}
@@ -153,10 +153,51 @@ func TestShipEvidence(t *testing.T) {
 }
 
 // A broken DB drops the evidence lines, never the block or the verdict.
+// The labeler runs gitActivity per session over the single store connection; a
+// plan that scans by status or type instead of by session froze the daemon's
+// API for minutes on a real store (see gitActivityQuery).
+// explainPlan returns the detail column of EXPLAIN QUERY PLAN for q, one entry
+// per plan step, against a migrated store (so the real indexes exist).
+func explainPlan(t *testing.T, db *sql.DB, q string, args ...any) []string {
+	t.Helper()
+	rows, err := db.Query("EXPLAIN QUERY PLAN "+q, args...)
+	if err != nil {
+		t.Fatalf("explain: %v", err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		plan = append(plan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+	return plan
+}
+
+func TestGitActivityQueryUsesSessionIndex(t *testing.T) {
+	db := openDB(t)
+	plan := explainPlan(t, db, gitActivityQuery, "s", d2EvidenceBashRows)
+	var events string
+	for _, d := range plan {
+		if strings.Contains(d, " events ") {
+			events = d
+		}
+	}
+	if !strings.Contains(events, "idx_events_session") {
+		t.Fatalf("events step = %q, want a search through idx_events_session (plan: %q)", events, plan)
+	}
+}
+
 func TestShipEvidence_DBErrorKeepsWhatItHas(t *testing.T) {
 	db := openDB(t)
 	db.Close()
-	got := shipEvidence(db, "s", "fail")
+	got := shipEvidence(db, d2FactsFor(db, "s"), "s", "fail")
 	if got != "evidence:\noperator verdict: fail\n" {
 		t.Fatalf("got %q", got)
 	}
@@ -178,6 +219,12 @@ func TestLandingAction(t *testing.T) {
 		"echo git commit":              "",
 		"gh issue create":              "",
 		"FOO=1 BAR=2 git commit -am x": "commit",
+		// An option value with a space in it stays one token.
+		`git -c user.name="First Last" -c user.email="a@b.c" commit -q -m "feat: x"`: "commit",
+		`git -c user.name='First Last' push origin main`:                             "push",
+		`git -c user.name="First Last" log --grep commit`:                            "",
+		`git commit -m "unclosed message`:                                            "commit",
+		`echo "git commit later"`:                                                    "",
 	} {
 		if got := landingAction(seg); got != want {
 			t.Errorf("landingAction(%q) = %q, want %q", seg, got, want)

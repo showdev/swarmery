@@ -207,7 +207,7 @@ func TestRouteSkillNeedsTargetWhenSkillIsUnknown(t *testing.T) {
 	}
 }
 
-// TestRouteSkillRejectsEmptyIdentity: '' is retro_lessons' "not folded yet"
+// TestRouteSkillRejectsEmptyIdentity: "" is retro_lessons' "not folded yet"
 // marker, never an identity. Routing on it would gather every unfolded lesson in
 // the database into one bogus target.
 func TestRouteSkillRejectsEmptyIdentity(t *testing.T) {
@@ -340,7 +340,9 @@ func TestGenerateAgentPromptUnchanged(t *testing.T) {
 			t.Errorf("agent prompt missing %q", want)
 		}
 	}
-	if strings.Contains(prompt, "SKILL.md") {
+	// The shared FORM ladder names SKILL.md as a rung on purpose; what must not
+	// leak is the skill TARGET wording.
+	if strings.Contains(prompt, "<skill-file") || strings.Contains(prompt, "SKILL.md procedure file") {
 		t.Error("the agent prompt leaked skill wording")
 	}
 }

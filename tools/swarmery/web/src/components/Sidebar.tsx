@@ -1,39 +1,73 @@
-// The one sidebar (Canvas v3, artboard 2b — its geometry, 212px rail and 34px
-// rows, is taken from the artboard), rendered by BOTH shells: the fleet
-// shell (App.tsx, scope = All projects) and the project shell
-// (workspace/ProjectWorkspaceLayout.tsx, scope = the :slug). It replaces the two
-// per-shell rails and the Sessions/Projects mode toggle: the project switcher on
-// top IS the scope control now.
+// The one sidebar (Swarmery v4 handoff §2, 196px), rendered by BOTH shells: the
+// fleet shell (App.tsx, scope = All projects) and the project shell
+// (workspace/ProjectWorkspaceLayout.tsx, scope = the :slug). The project switcher
+// on top IS the scope control. On desktop there is no top header: the wordmark,
+// the theme and language switches live on this rail's first row, and usage and
+// daemon health in its footer (HealthFooter). Below `desk` the rail is hidden and
+// each shell keeps its compact header, so all of that stays reachable.
 //
-// Rows come from lib/nav.ts — ten places in three groups (main, Improve, the
-// bottom cluster). Project-only places (Plans, Knowledge) stay visible under All
-// projects, dimmed, and resolve through the last-visited project so muscle
-// memory never breaks. Exactly one numeric badge (Inbox) and one live dot
-// (Sessions) — every other nav badge was retired with the old rails.
+// Rows come from lib/nav.ts — eleven places in three groups (main, Improve, the
+// bottom cluster). Project-only places (Plans, Knowledge) read like any other row
+// under All projects and resolve through the last-visited project, so muscle
+// memory never breaks. Three badges: Inbox (decisions that block nothing), Needs
+// you (everything blocked on the operator, sessions and phases) and Sessions (the
+// sessions in that state). Sessions shows a live dot while it has no badge.
 //
-// The sidebar also owns the global ⌘K / Ctrl+K listener and the palette it
-// opens, so the shortcut works the same in both shells. The palette renders
-// OUTSIDE the <nav>: the rail is display:none below `desk`, and a fixed overlay
-// inside a hidden parent would never paint.
+// The sidebar also owns the global keyboard: ⌘K / Ctrl+K and the palette it
+// opens, 1–5, t and the panel keys [ ] \, so they work the same in both shells. The
+// palette renders OUTSIDE the <nav>: the rail is display:none below `desk`, and a
+// fixed overlay inside a hidden parent would never paint.
+//
+// Collapsed (lib/panels.ts) the rail is 56px of icon buttons (phase 3, D-13):
+// every label, the language and theme switches, the Improve eyebrow and the
+// footer go. The badge moves onto the icon's corner (D-4): the design clips it
+// there, and the Needs you count must never be lost.
 
+import { plural } from '@lingui/core/macro';
+import { Trans, useLingui } from '@lingui/react/macro';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Link, useLocation } from 'react-router-dom';
-import { fetchStatsOverview } from '../api';
-import type { WSMessage } from '../api/types';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { fetchSessions } from '../api';
+import type { NeedsYouItem, NeedsYouKind, WSMessage } from '../api/types';
 import { ProjectSwitcher } from '../workspace/ProjectSwitcher';
-import { isoDay } from '../lib/format';
+import { NavIcon } from './NavIcon';
+import { PanelIcon } from './PanelIcon';
 import { loadLastProject } from '../lib/lastProject';
 import { PLACES, placesIn, resolvePlaceHref, type Place } from '../lib/nav';
+import { PANEL_EASE, setListBadge, togglePanel, usePanels } from '../lib/panels';
 import { useScope } from '../lib/scope';
+import { useTheme } from '../lib/theme';
+import { useGlobalKeys } from '../lib/useGlobalKeys';
 import { useInboxItems } from '../pages/inbox/useInboxItems';
 import { useLiveUpdates } from '../lib/ws';
+import { useNeedsYou } from '../lib/useNeedsYou';
 import { CommandPalette } from './CommandPalette';
+import { HealthFooter } from './HealthFooter';
+import { LanguageToggle } from './LanguageToggle';
 
 export interface SidebarSignals {
-  /** The Inbox badge: every waiting decision, all six sources (useInboxItems). */
+  /** The Inbox badge: decisions that block nothing — approvals moved to Needs you. */
   inboxCount: number;
+  /** The Needs you badge: everything blocked on the operator (useNeedsYou). */
+  needsYouCount: number;
+  /** The Sessions badge: distinct sessions waiting on the operator. */
+  sessionsNeedCount: number;
   /** At least one session is running or waiting on the operator. */
   liveSessions: boolean;
+}
+
+/** The kinds that mean a live session is held up by the operator. A failure, a
+ * phase item and a stalled phase are in the queue without being such a session. */
+const SESSION_BLOCKERS: ReadonlySet<NeedsYouKind> = new Set([
+  'approval',
+  'question',
+  'prod_deploy_local',
+  'awaiting_reply',
+]);
+
+/** One session can hold several requests at once, so the count is by session. */
+export function sessionsNeedingYou(items: readonly NeedsYouItem[]): number {
+  return new Set(items.filter((i) => SESSION_BLOCKERS.has(i.kind)).map((i) => i.sessionId)).size;
 }
 
 /**
@@ -48,15 +82,23 @@ export interface SidebarSignals {
 export function useSidebarSignals(scope: string | null = null): SidebarSignals {
   const [live, setLive] = useState(false);
   const inbox = useInboxItems(scope);
+  const needsYou = useNeedsYou(scope);
   const reloadInbox = inbox.reload;
 
   const syncLive = useCallback((): void => {
-    // `active` / `waiting_approval` count sessions in that state NOW (not
-    // day-scoped — internal/api/stats.go activeSessions).
-    fetchStatsOverview(isoDay())
-      .then((o) => setLive(o.active + o.waiting_approval > 0))
+    // One active session lights the dot, so a one-row page of active sessions
+    // answers it (same filter as stats.go activeSessions: status 'active',
+    // archived projects excluded, plus soft-hidden rows). NOT stats/overview:
+    // its 14-day series runs ~60 queries and, on the daemon's single DB
+    // connection, stalled every other page while it ran — and this fires on
+    // every page load and 2 s after every session update. Its
+    // `waiting_approval` was a constant 0, so nothing is lost.
+    // Scoped like the badges: inside a project the dot answers for that
+    // project's list, which another project's live session must not light.
+    fetchSessions(scope === null ? { status: 'active' } : { project: scope, status: 'active' }, { limit: 1 })
+      .then((r) => setLive(r.sessions.length > 0))
       .catch(() => setLive(false));
-  }, []);
+  }, [scope]);
   useEffect(syncLive, [syncLive]);
 
   // Accept/Dismiss/Analyze on Retro change the waiting count: refetch whenever
@@ -92,7 +134,12 @@ export function useSidebarSignals(scope: string | null = null): SidebarSignals {
   // Reconnect / 60s reconcile: every WS-driven signal may have drifted.
   useLiveUpdates(onMessage, syncLive);
 
-  return { inboxCount: inbox.count, liveSessions: live };
+  return {
+    inboxCount: inbox.items.filter((item) => item.kind !== 'approval').length,
+    needsYouCount: needsYou.count,
+    sessionsNeedCount: sessionsNeedingYou(needsYou.items),
+    liveSessions: live,
+  };
 }
 
 /** Global ⌘K / Ctrl+K → command palette. Window-level so it works from any
@@ -114,6 +161,8 @@ export function Sidebar({
   slug,
   subPath = '',
   inboxCount,
+  needsYouCount = 0,
+  sessionsNeedCount = 0,
   liveSessions,
   children,
 }: {
@@ -122,15 +171,36 @@ export function Sidebar({
   /** Current project sub-tab to preserve across a switch (e.g. "/plans"). */
   subPath?: string;
   inboxCount: number;
+  needsYouCount?: number;
+  sessionsNeedCount?: number;
   liveSessions: boolean;
   /** Shell-specific extras rendered above the bottom cluster. */
   children?: ReactNode;
 }): JSX.Element {
+  const { t } = useLingui();
   const { projects } = useScope();
   const { pathname } = useLocation();
+  const navigate = useNavigate();
+  const { theme, toggle: toggleTheme } = useTheme();
+  const { nav: collapsed } = usePanels();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const togglePalette = useCallback(() => setPaletteOpen((prev) => !prev), []);
   usePaletteShortcut(togglePalette);
+  useGlobalKeys({
+    onPlace: (index) => {
+      const place = placesIn('main')[index];
+      if (place !== undefined) navigate(resolvePlaceHref(place, slug, slug === null ? loadLastProject() : null));
+    },
+    onTheme: toggleTheme,
+    onPanelNav: () => togglePanel('nav'),
+    onPanelList: () => togglePanel('list'),
+    onPanelRail: () => togglePanel('rail'),
+  });
+
+  const activePlace = PLACES.find((place) => place.match(pathname));
+  const activeBadge =
+    activePlace === undefined ? null : badgeFor(activePlace, inboxCount, needsYouCount, sessionsNeedCount);
+  useEffect(() => setListBadge(activeBadge), [activeBadge]);
 
   const row = (place: Place): JSX.Element => (
     <SidebarRow
@@ -138,44 +208,130 @@ export function Sidebar({
       place={place}
       slug={slug}
       active={place.match(pathname)}
-      badge={place.id === 'inbox' && inboxCount > 0 ? inboxCount : null}
-      live={place.id === 'sessions' && liveSessions}
+      badge={badgeFor(place, inboxCount, needsYouCount, sessionsNeedCount)}
+      live={place.id === 'sessions' && liveSessions && sessionsNeedCount === 0}
+      compact={collapsed}
     />
   );
+  const navToggleLabel = collapsed ? t`expand sidebar · [` : t`collapse sidebar · [`;
 
   return (
     <>
-      {/* Geometry is artboard 2b's rail: 212px wide, 12px/10px padding, 2px
-          row gap, 34px rows. */}
+      {/* The rail's first two rows stay outside the scroller: the project menu is
+          wider than the rail and an overflow container would clip it. */}
       <nav
-        aria-label="primary"
-        className="hidden w-[212px] shrink-0 flex-col gap-[2px] border-r border-line px-[10px] py-3 desk:flex"
+        aria-label={t`primary`}
+        className={`hidden shrink-0 flex-col pt-1.5 transition-[width] desk:flex ${
+          collapsed ? 'w-[56px] px-2' : 'w-[196px] px-0.5'
+        } ${PANEL_EASE}`}
       >
-        <div className="mb-[10px]">
-          <ProjectSwitcher projects={projects} currentSlug={slug} subPath={slug === null ? '' : subPath} />
-        </div>
-        {placesIn('main').map(row)}
-        {/* Section eyebrow — the mono micro-label idiom, rail-sized. */}
-        <div className="mt-3 mb-[3px] px-[10px] font-mono text-[10px] leading-[normal] font-medium tracking-[0.14em] text-ink-faint uppercase">
-          Improve
-        </div>
-        {placesIn('improve').map(row)}
-        {children}
-        <div className="mt-auto flex flex-col gap-[2px]">
-          {placesIn('bottom').map(row)}
-          <button
-            type="button"
-            onClick={togglePalette}
-            aria-haspopup="dialog"
-            className="mt-1.5 border-t border-line px-[10px] py-2 text-left font-mono text-[10px] leading-[normal] text-ink-faint transition-colors hover:text-ink-dim"
+        <div
+          className={`flex px-1.5 pt-0.5 ${collapsed ? 'flex-col items-center gap-1' : 'items-center justify-between'}`}
+        >
+          <Link
+            to="/"
+            aria-label={slug === null ? t`swarmery home` : t`back to all projects`}
+            className="font-mono text-[13px] leading-[normal] font-bold tracking-[-0.02em] text-ink hover:text-brand"
           >
-            ⌘K search &amp; actions
-          </button>
+            {/* i18n-ignore — the product's name */}
+            {collapsed ? 's' : 'swarmery'}
+          </Link>
+          <span className={`flex items-center gap-0.5 ${collapsed ? 'flex-col' : ''}`}>
+            {/* The toggle is 26px tall; the row stays the design's 22px. */}
+            {!collapsed && (
+              <span className="-my-0.5 mr-0.5">
+                <LanguageToggle />
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => togglePanel('nav')}
+              aria-label={navToggleLabel}
+              data-tip={navToggleLabel}
+              className="grid h-[22px] w-[22px] place-items-center rounded-[5px] text-ink-3 transition-colors hover:bg-surface2 hover:text-ink"
+            >
+              <PanelIcon side="left" />
+            </button>
+            {!collapsed && (
+              <button
+                type="button"
+                onClick={toggleTheme}
+                aria-label={t`theme`}
+                data-tip={t`theme · t`}
+                className="h-[22px] w-[22px] rounded-[5px] text-[12px] leading-none text-ink-3 transition-colors hover:bg-surface2 hover:text-ink"
+              >
+                {theme === 'dark' ? '☾' : '☀'}
+              </button>
+            )}
+          </span>
+        </div>
+        <div className="mt-3">
+          <ProjectSwitcher
+            projects={projects}
+            currentSlug={slug}
+            subPath={slug === null ? '' : subPath}
+            compact={collapsed}
+          />
+        </div>
+        <div className="mt-4 flex min-h-0 flex-1 flex-col overflow-y-auto">
+          <div className={`flex flex-col ${collapsed ? 'gap-1' : 'gap-px'}`}>{placesIn('main').map(row)}</div>
+          <div className={`mt-[18px] flex flex-col ${collapsed ? 'gap-1' : 'gap-px'}`}>
+            {/* Section eyebrow — the mono micro-label idiom, rail-sized. */}
+            {!collapsed && (
+              <div className="px-2 pb-1.5 font-mono text-[9.5px] leading-[normal] tracking-[0.12em] text-ink-3 uppercase">
+                <Trans>Improve</Trans>
+              </div>
+            )}
+            {placesIn('improve').map(row)}
+          </div>
+          {!collapsed && children}
+          <div className={`mt-auto flex flex-col pt-[18px] ${collapsed ? 'gap-1' : 'gap-px'}`}>
+            {placesIn('bottom').map(row)}
+            <button
+              type="button"
+              onClick={togglePalette}
+              aria-haspopup="dialog"
+              aria-label={collapsed ? t`Search & actions` : undefined}
+              data-tip={t`jump to anything, or type a task and dispatch it`}
+              className={`flex items-center text-[13px] leading-[normal] font-medium text-ink-3 transition-colors hover:bg-surface2/50 hover:text-ink ${
+                collapsed ? 'h-10 w-10 justify-center rounded-[10px]' : 'w-full gap-2 rounded-[7px] px-2 py-1.5'
+              }`}
+            >
+              <span aria-hidden="true" className="shrink-0">
+                <NavIcon name="search" size={collapsed ? 20 : 16} />
+              </span>
+              {!collapsed && (
+                <>
+                  <span className="flex-1 text-left">
+                    <Trans>Search &amp; actions</Trans>
+                  </span>
+                  {/* i18n-ignore — the shortcut as printed on the keyboard */}
+                  <span aria-hidden="true" className="shrink-0 font-mono text-[11px] text-ink-3">
+                    ⌘K
+                  </span>
+                </>
+              )}
+            </button>
+            <HealthFooter compact={collapsed} />
+          </div>
         </div>
       </nav>
-      {paletteOpen && <CommandPalette onClose={() => setPaletteOpen(false)} />}
+      {paletteOpen && <CommandPalette slug={slug} onClose={() => setPaletteOpen(false)} />}
     </>
   );
+}
+
+/** The numeric badge of a row, hidden at zero; System never gets one. */
+function badgeFor(place: Place, inboxCount: number, needsYouCount: number, sessionsNeedCount: number): number | null {
+  const count =
+    place.id === 'inbox'
+      ? inboxCount
+      : place.id === 'needs-you'
+        ? needsYouCount
+        : place.id === 'sessions'
+          ? sessionsNeedCount
+          : 0;
+  return count > 0 ? count : null;
 }
 
 function SidebarRow({
@@ -184,35 +340,54 @@ function SidebarRow({
   active,
   badge,
   live,
+  compact,
 }: {
   place: Place;
   slug: string | null;
   active: boolean;
   badge: number | null;
   live: boolean;
+  /** The collapsed rail: icon only, the badge on its corner. */
+  compact: boolean;
 }): JSX.Element {
-  const dimmed = slug === null && place.projectOnly;
+  const { t } = useLingui();
+  const viaLastProject = slug === null && place.projectOnly;
+  const label = place.label;
+  // Amber is for what blocks: Inbox blocks nothing, so its badge stays grey.
+  const urgent = place.id === 'needs-you' || place.id === 'sessions';
+  const iconTone = active && place.section !== 'bottom' ? 'text-brand' : 'text-ink-3';
+  const waiting =
+    badge === null
+      ? null
+      : plural(badge, { one: '# waiting', few: '# waiting', many: '# waiting', other: '# waiting' });
+  const hint = viaLastProject ? t`${label} — opens in a project` : undefined;
   return (
     <Link
-      to={resolvePlaceHref(place, slug, dimmed ? loadLastProject() : null)}
+      to={resolvePlaceHref(place, slug, viaLastProject ? loadLastProject() : null)}
       aria-current={active ? 'page' : undefined}
-      title={dimmed ? `${place.label} — opens in a project` : undefined}
-      // Artboard 2b: an idle row is a borderless 34px line; the active row adds
-      // a 1px hairline AROUND that box (36px outer), so its text sits 1px in.
-      className={`flex shrink-0 items-center gap-[10px] rounded-[10px] px-[10px] text-[13px] font-medium transition-colors ${
-        active
-          ? 'h-[36px] border border-line-stronger bg-surface2 text-brand'
-          : 'h-[34px] text-ink-3 hover:bg-surface2/50 hover:text-ink'
-      } ${dimmed ? 'opacity-60' : ''}`}
+      // The label is gone from the collapsed row, and an aria-label replaces the
+      // row's content, so it has to carry the count and the live dot as well.
+      aria-label={
+        compact ? [label, waiting, live ? t`live sessions` : null].filter((part) => part !== null).join(' · ') : undefined
+      }
+      data-tip={compact ? (hint ?? label) : undefined}
+      title={compact ? undefined : hint}
+      className={`relative flex shrink-0 items-center text-[13px] leading-[normal] font-medium transition-colors ${
+        compact ? 'h-10 w-10 justify-center rounded-[10px]' : 'gap-2 rounded-[7px] px-2 py-1.5'
+      } ${active ? 'bg-surface2 text-ink' : 'text-ink-3 hover:bg-surface2/50 hover:text-ink'}`}
     >
-      <span className="w-[16px] shrink-0 text-center" aria-hidden="true">
-        {place.glyph}
+      <span aria-hidden="true" className={`shrink-0 ${compact ? '' : 'w-4 text-center'} ${iconTone}`}>
+        <NavIcon name={place.id} size={compact ? 20 : 16} />
       </span>
-      <span className="truncate">{place.label}</span>
+      {!compact && <span className="min-w-0 flex-1 truncate">{label}</span>}
       {badge !== null && (
         <span
-          aria-label={`${badge} waiting`}
-          className="ml-auto h-[17px] min-w-[18px] rounded-full bg-amber px-[6px] text-center font-mono text-[10px] leading-[17px] font-bold text-bg"
+          aria-label={compact ? undefined : (waiting ?? undefined)}
+          className={`rounded-full font-mono font-bold ${
+            compact
+              ? 'absolute -top-1 -right-1 flex h-[15px] min-w-[15px] items-center justify-center border-[1.5px] border-base px-[3px] text-[9px] leading-none'
+              : 'px-1.5 text-[10px] leading-4'
+          } ${urgent ? 'bg-brand-bg text-brand' : compact ? 'bg-line-strong text-ink' : 'bg-surface2 text-ink-dim'}`}
         >
           {badge}
         </span>
@@ -220,8 +395,10 @@ function SidebarRow({
       {live && (
         <span
           role="img"
-          aria-label="live sessions"
-          className="ml-auto h-[6px] w-[6px] shrink-0 animate-pulse-dot rounded-full bg-green"
+          aria-label={t`live sessions`}
+          className={`h-[6px] w-[6px] shrink-0 animate-pulse-dot rounded-full bg-green ${
+            compact ? 'absolute top-1 right-1' : 'ml-auto'
+          }`}
         />
       )}
     </Link>
@@ -237,11 +414,14 @@ export function MobileNav({
   slug,
   variant,
   inboxCount = 0,
+  needsYouCount = 0,
 }: {
   slug: string | null;
   variant: 'bottom' | 'strip';
   inboxCount?: number;
+  needsYouCount?: number;
 }): JSX.Element {
+  const { t } = useLingui();
   const { pathname } = useLocation();
   const last = slug === null ? loadLastProject() : null;
   if (variant === 'strip') {
@@ -258,7 +438,9 @@ export function MobileNav({
                 active ? 'border-line-strong bg-surface2 text-brand' : 'border-transparent text-ink-dim'
               }`}
             >
-              <span aria-hidden="true">{place.glyph}</span>
+              <span aria-hidden="true">
+                <NavIcon name={place.id} size={14} />
+              </span>
               {place.label}
             </Link>
           );
@@ -268,7 +450,7 @@ export function MobileNav({
   }
   return (
     <nav
-      aria-label="primary (mobile)"
+      aria-label={t`primary (mobile)`}
       className="fixed inset-x-0 bottom-0 z-20 flex justify-around border-t border-line bg-bg/95 px-1 pt-2 pb-[calc(8px+env(safe-area-inset-bottom))] backdrop-blur-md desk:hidden"
     >
       {PLACES.map((place) => {
@@ -280,11 +462,11 @@ export function MobileNav({
             aria-current={active ? 'page' : undefined}
             className={`flex flex-col items-center gap-[3px] rounded-lg px-1.5 py-1 text-[10.5px] transition-colors ${
               active ? 'font-medium text-brand' : 'text-ink-faint hover:text-ink'
-            } ${slug === null && place.projectOnly ? 'opacity-60' : ''}`}
+            }`}
           >
-            <span className="relative text-[17px] leading-none" aria-hidden="true">
-              {place.glyph}
-              {place.id === 'inbox' && inboxCount > 0 && (
+            <span className="relative leading-none" aria-hidden="true">
+              <NavIcon name={place.id} size={20} />
+              {badgeFor(place, inboxCount, needsYouCount, 0) !== null && (
                 <span className="absolute -top-0.5 -right-1.5 h-[6px] w-[6px] rounded-full bg-amber" />
               )}
             </span>

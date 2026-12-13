@@ -13,6 +13,7 @@
 // The listener is window-level on purpose: a triage page is keyboard-driven
 // whether or not focus happens to sit inside the list.
 
+import { Trans } from '@lingui/react/macro';
 import { useEffect, useRef, type ReactNode } from 'react';
 
 export interface SplitPaneKey<T> {
@@ -89,8 +90,8 @@ export function SplitPane<T>({
   }, []);
 
   return (
-    <div className="grid h-full min-h-0 grid-cols-[380px_minmax(0,1fr)]">
-      <div className="flex min-h-0 flex-col border-r border-line">
+    <div className="grid h-full min-h-0 grid-cols-[380px_minmax(0,1fr)] gap-2">
+      <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-line">
         <div role="listbox" aria-label={ariaLabel} className="min-h-0 flex-1 overflow-y-auto">
           {items.map((item) => {
             const id = getId(item);
@@ -122,7 +123,9 @@ export function SplitPane<T>({
           })}
         </div>
         <div className="flex flex-wrap gap-3 border-t border-line px-3.5 py-2 font-mono text-[10px] text-ink-faint">
-          <span>j/k move</span>
+          <span>
+            <Trans>j/k move</Trans>
+          </span>
           {keymap.map((b) => (
             <span key={b.key}>
               {b.key} {b.label}
@@ -130,7 +133,7 @@ export function SplitPane<T>({
           ))}
         </div>
       </div>
-      <div className="min-h-0 min-w-0 overflow-y-auto">
+      <div className="min-h-0 min-w-0 overflow-y-auto rounded-xl border border-line">
         {selected !== undefined && renderDetail(selected)}
       </div>
     </div>

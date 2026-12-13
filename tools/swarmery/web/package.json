@@ -3,34 +3,53 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": "^22.19.0 || >=24.2.0"
+  },
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "dev": "npm run i18n:compile && vite",
+    "build": "npm run i18n:compile && tsc --noEmit && vite build",
     "lint": "biome lint src",
+    "test": "npm run i18n:compile && vitest run",
+    "i18n:extract": "node scripts/require-node.mjs && lingui extract --clean",
+    "i18n:compile": "node scripts/require-node.mjs && lingui compile",
+    "i18n:check": "node scripts/require-node.mjs && lingui extract --clean && lingui compile --strict",
     "preview": "vite preview",
     "screenshots": "node scripts/screenshot.mjs"
   },
   "dependencies": {
+    "@lingui/core": "6.12.0",
+    "@lingui/react": "6.12.0",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
-    "@xyflow/react": "^12.12.0",
-    "mermaid": "^12.0.0",
+    "@xyflow/react": "^13.0.2",
+    "mermaid": "^12.3.0",
     "react": "^19.3.0",
-    "react-dom": "^19.3.0",
-    "react-router-dom": "^7.18.4",
-    "recharts": "^3.10.1"
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.7",
+    "recharts": "^3.11.3"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.5.14",
-    "@tailwindcss/vite": "^4.3.3",
-    "@types/node": "^26.6.2",
+    "@babel/core": "8.1.3",
+    "@biomejs/biome": "^2.6.8",
+    "@lingui/babel-plugin-lingui-macro": "6.12.0",
+    "@lingui/cli": "6.12.0",
+    "@lingui/conf": "6.12.0",
+    "@lingui/format-po": "6.12.0",
+    "@lingui/vite-plugin": "6.12.0",
+    "@rolldown/plugin-babel": "0.2.4",
+    "@tailwindcss/vite": "^4.3.5",
+    "@testing-library/react": "^16.3.3",
+    "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.1.1",
-    "playwright-core": "^1.63.0",
-    "tailwindcss": "^4.3.3",
+    "@vitejs/plugin-react": "^6.3.1",
+    "jsdom": "^31.0.1",
+    "playwright-core": "^1.65.1",
+    "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
-    "vite": "^8.3.1"
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
   },
   "overrides": {
     "lodash-es": "^4.18.1"

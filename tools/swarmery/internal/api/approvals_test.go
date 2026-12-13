@@ -23,6 +23,15 @@ import (
 // bus, approvals service (short timeout for the 204 tests), API routes.
 func approvalsTestServer(t *testing.T, opt approvals.Options) (*httptest.Server, *sql.DB, *approvals.Service) {
 	t.Helper()
+	srv, db, svc, _ := approvalsTestServerWithBus(t, opt)
+	return srv, db, svc
+}
+
+// approvalsTestServerWithBus is approvalsTestServer plus the bus, for tests
+// that need to publish their own notification (the WS subscription race in
+// approvals_restart_test.go).
+func approvalsTestServerWithBus(t *testing.T, opt approvals.Options) (*httptest.Server, *sql.DB, *approvals.Service, *ingest.Bus) {
+	t.Helper()
 	db, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -34,6 +43,8 @@ func approvalsTestServer(t *testing.T, opt approvals.Options) (*httptest.Server,
 	svc := approvals.New(db, bus, opt)
 	AttachApprovals(svc)
 	t.Cleanup(func() { AttachBus(nil); AttachApprovals(nil) })
+	// The /api/hooks/* shim routes require the link token (hookAuth).
+	attachHookToken(t)
 
 	h, err := NewServer(db, false)
 	if err != nil {
@@ -41,7 +52,7 @@ func approvalsTestServer(t *testing.T, opt approvals.Options) (*httptest.Server,
 	}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	return srv, db, svc
+	return srv, db, svc, bus
 }
 
 func hookBody(uuid, tool, command string) string {
@@ -89,10 +100,12 @@ func hookCtx(t *testing.T) context.Context {
 
 func postHook(srv *httptest.Server, ctx context.Context, body string) <-chan hookResult {
 	out := make(chan hookResult, 1)
+	tok := hookToken() // read here, not in the goroutine (AttachLink is package state)
 	go func() {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost,
 			srv.URL+"/api/hooks/permission-request", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
+		setHookAuth(req, tok)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			out <- hookResult{err: err}
@@ -301,7 +314,8 @@ func TestResolveConflictAndNotFound(t *testing.T) {
 }
 
 // TestOriginMiddleware: foreign browser Origins are rejected on ALL write
-// endpoints; localhost Origins and no-Origin (curl/shim) pass (D4).
+// endpoints — localhost on another port included; the daemon's own origins
+// and no-Origin (curl/shim) pass (D4).
 func TestOriginMiddleware(t *testing.T) {
 	srv, _, _ := approvalsTestServer(t, approvals.Options{})
 	endpoints := []string{"/api/hooks/stop", "/api/approvals/1"}
@@ -327,10 +341,13 @@ func TestOriginMiddleware(t *testing.T) {
 		t.Errorf("permission-request foreign Origin status = %d, want 403", resp.StatusCode)
 	}
 
-	// Local origins pass through to the handler (which then 202s / 404s).
-	for _, origin := range []string{"http://localhost:5173", "http://127.0.0.1:7777"} {
+	// The daemon's OWN origins — the loopback names on the port it serves —
+	// pass through to the handler (which then 202s).
+	port, other := serverPort(t, srv), otherPort(t, srv)
+	for _, origin := range []string{srv.URL, "http://localhost:" + port, "http://[::1]:" + port} {
 		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/hooks/stop", strings.NewReader(`{}`))
 		req.Header.Set("Origin", origin)
+		setHookAuth(req, hookToken())
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -340,14 +357,24 @@ func TestOriginMiddleware(t *testing.T) {
 			t.Errorf("stop with Origin %s: status = %d, want 202", origin, resp.StatusCode)
 		}
 	}
-	// No Origin (the shim, curl) passes.
-	resp, err := http.Post(srv.URL+"/api/hooks/stop", "application/json", strings.NewReader(`{}`))
-	if err != nil {
-		t.Fatal(err)
+	// "localhost" on another port is a different local process (a second dev
+	// server, a port-forward): foreign, 403 — the hole this fence closes.
+	for _, origin := range []string{"http://localhost:" + other, "http://127.0.0.1:" + other} {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/hooks/stop", strings.NewReader(`{}`))
+		req.Header.Set("Origin", origin)
+		setHookAuth(req, hookToken())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("stop with Origin %s: status = %d, want 403 (localhost on a foreign port)", origin, resp.StatusCode)
+		}
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusAccepted {
-		t.Errorf("stop without Origin: status = %d, want 202", resp.StatusCode)
+	// No Origin (the shim, curl) passes — with the link token (hookAuth).
+	if code, body := hookPost(t, srv.URL, "/api/hooks/stop", hookToken(), `{}`); code != http.StatusAccepted {
+		t.Errorf("stop without Origin: status = %d %s, want 202", code, body)
 	}
 }
 
@@ -362,14 +389,9 @@ func TestStopHeartbeatAndHealth(t *testing.T) {
 		t.Error("hooks_last_seen must be absent before any hook call")
 	}
 
-	resp, err := http.Post(srv.URL+"/api/hooks/stop", "application/json",
-		strings.NewReader(`{"session_id":"x","hook_event_name":"Stop"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("stop status = %d, want 202", resp.StatusCode)
+	if code, body := hookPost(t, srv.URL, "/api/hooks/stop", hookToken(),
+		`{"session_id":"x","hook_event_name":"Stop"}`); code != http.StatusAccepted {
+		t.Fatalf("stop status = %d %s, want 202", code, body)
 	}
 
 	var after map[string]any
@@ -438,28 +460,19 @@ func TestListApprovals(t *testing.T) {
 func TestHookEndpointsWithoutService(t *testing.T) {
 	AttachApprovals(nil)
 	srv := testServer(t)
-	resp, err := http.Post(srv.URL+"/api/hooks/permission-request", "application/json",
-		strings.NewReader(hookBody("x", "Bash", "ls")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable {
-		t.Errorf("status = %d, want 503", resp.StatusCode)
+	tok := attachHookToken(t) // past hookAuth, so the 503 is the approvals one
+	code, body := hookPost(t, srv.URL, "/api/hooks/permission-request", tok, hookBody("x", "Bash", "ls"))
+	if code != http.StatusServiceUnavailable || !strings.Contains(body, "approvals unavailable") {
+		t.Errorf("status = %d %s, want 503 approvals unavailable", code, body)
 	}
 }
 
 // TestHookBadPayload: malformed stdin → 400 (the shim fails open on it).
 func TestHookBadPayload(t *testing.T) {
 	srv, _, _ := approvalsTestServer(t, approvals.Options{})
-	resp, err := http.Post(srv.URL+"/api/hooks/permission-request", "application/json",
-		strings.NewReader(`this is not json`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("status = %d, want 400", resp.StatusCode)
+	if code, _ := hookPost(t, srv.URL, "/api/hooks/permission-request", hookToken(),
+		`this is not json`); code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", code)
 	}
 }
 

@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
@@ -9,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/store"
 )
@@ -118,6 +121,44 @@ func TestListEpics(t *testing.T) {
 	}
 	if !reflect.DeepEqual(e.Phases[1].DependsOn, []int{1}) {
 		t.Errorf("phase[1].dependsOn = %v, want [1]", e.Phases[1].DependsOn)
+	}
+}
+
+// TestListEpics_PhaseCarriesRunBranch (land-criteria-ux SC-5): every phase in
+// the epic list answers runBranch — the branch its run committed on, which the
+// Criteria tab's [LAND] action pushes — and "" (never null, never absent) for a
+// phase the daemon never ran.
+func TestListEpics_PhaseCarriesRunBranch(t *testing.T) {
+	srv, db, taskID, _ := epicFixture(t)
+	p1, p2 := fixturePhaseIDs(t, db, taskID)
+	stampRunBranch(t, db, p1, "swarm/phase-7")
+
+	resp, err := http.Get(srv.URL + "/api/epics?projectId=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var raw []map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 1 {
+		t.Fatalf("epics = %d, want 1", len(raw))
+	}
+	got := map[int64]any{}
+	for _, ph := range raw[0]["phases"].([]any) {
+		m := ph.(map[string]any)
+		v, ok := m["runBranch"]
+		if !ok {
+			t.Fatalf("phase %v JSON has no runBranch key", m["id"])
+		}
+		got[int64(m["id"].(float64))] = v
+	}
+	if got[p1] != "swarm/phase-7" {
+		t.Errorf("phase 1 runBranch = %#v, want %q", got[p1], "swarm/phase-7")
+	}
+	if got[p2] != "" {
+		t.Errorf("phase 2 runBranch = %#v, want \"\" (never run)", got[p2])
 	}
 }
 
@@ -650,8 +691,8 @@ func TestListEpics_CompletionGate(t *testing.T) {
 	t.Setenv("SWARMERY_CLOSURE_GATE", "0")
 	srv, db, taskID, _ := epicFixture(t)
 
-	// Tick both phases fully. Phase 1 opted into verification and was never graded;
-	// phase 2 never asked, so it must be unaffected.
+	// Tick both phases fully. Phase 1 opted into verification, was dispatched, and
+	// was never graded; phase 2 never asked, so it must be unaffected.
 	mustExec := func(q string, args ...any) {
 		t.Helper()
 		if _, err := db.Exec(q, args...); err != nil {
@@ -659,7 +700,8 @@ func TestListEpics_CompletionGate(t *testing.T) {
 		}
 	}
 	mustExec(`UPDATE epic_phases SET checkboxes_done = checkboxes_total`)
-	mustExec(`UPDATE epic_phases SET verify_mode='normal', verify_verdict=NULL WHERE seq=1 AND workspace_task_id=?`, taskID)
+	mustExec(`UPDATE epic_phases SET verify_mode='normal', verify_verdict=NULL,
+		run_started_at='2026-10-19T10:00:00Z' WHERE seq=1 AND workspace_task_id=?`, taskID)
 	mustExec(`UPDATE epic_phases SET verify_mode='off' WHERE seq=2 AND workspace_task_id=?`, taskID)
 
 	var epics []epicDTO
@@ -688,6 +730,20 @@ func TestListEpics_CompletionGate(t *testing.T) {
 	if e.Status != "active" {
 		t.Errorf("plan status = %q, want active — a plan with an unverified phase is not done", e.Status)
 	}
+
+	// The same phase worked through outside the phase runner (by hand, a session,
+	// a plan run) can never be graded, so a missing verdict does not hold it.
+	mustExec(`UPDATE epic_phases SET run_started_at=NULL WHERE seq=1 AND workspace_task_id=?`, taskID)
+	getJSON(t, srv.URL+"/api/epics", &epics)
+	for _, p := range epics[0].Phases {
+		if p.Seq == 1 && p.CompletionState != "complete" {
+			t.Errorf("never-dispatched phase 1 completionState = %q, want complete", p.CompletionState)
+		}
+	}
+	if epics[0].Status != "done" {
+		t.Errorf("plan status with a never-dispatched ungraded phase = %q, want done", epics[0].Status)
+	}
+	mustExec(`UPDATE epic_phases SET run_started_at='2026-10-19T10:00:00Z' WHERE seq=1 AND workspace_task_id=?`, taskID)
 
 	// Grading it closes the gate and the plan reads done.
 	mustExec(`UPDATE epic_phases SET verify_verdict='pass' WHERE seq=1 AND workspace_task_id=?`, taskID)
@@ -757,5 +813,175 @@ func TestListEpics_ClosureGate(t *testing.T) {
 	}
 	if epics[0].Status != "done" {
 		t.Errorf("plan status = %q, want done", epics[0].Status)
+	}
+}
+
+// reportsFor trims the completion reports — the bulk of the list — to the plans
+// it names, flags the rest reportsOmitted, and never changes what the reports
+// decide (completion state, plan status are computed before the trim).
+func TestListEpics_ReportsFor(t *testing.T) {
+	srv, db, taskID, _ := epicFixture(t)
+	if _, err := db.Exec(`UPDATE epic_phases SET checkboxes_done = checkboxes_total, verify_mode='off',
+		run_ended_at='2026-08-24T10:00:00Z', completion_report='Shipped it; make test green.'
+		WHERE workspace_task_id=?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	var full []epicDTO
+	getJSON(t, srv.URL+"/api/epics", &full)
+	if len(full) == 0 || full[0].ReportsOmitted || full[0].Phases[0].CompletionReport == nil {
+		t.Fatalf("no reportsFor must keep every report (the original contract): %+v", full)
+	}
+	ext := full[0].ExternalID
+
+	cases := []struct {
+		name     string
+		query    string
+		wantKept bool
+	}{
+		{"empty keeps none", "?reportsFor=", false},
+		{"other plan", "?reportsFor=some-other-plan", false},
+		{"by externalId", "?reportsFor=" + ext, true},
+		{"by task id among others", "?reportsFor=x," + strconv.FormatInt(taskID, 10), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []epicDTO
+			getJSON(t, srv.URL+"/api/epics"+tc.query, &got)
+			if got[0].ReportsOmitted == tc.wantKept {
+				t.Fatalf("reportsOmitted = %v, want %v", got[0].ReportsOmitted, !tc.wantKept)
+			}
+			for i, p := range got[0].Phases {
+				if (p.CompletionReport != nil) != tc.wantKept {
+					t.Errorf("phase %d report kept = %v, want %v", p.Seq, p.CompletionReport != nil, tc.wantKept)
+				}
+				if p.CompletionState != full[0].Phases[i].CompletionState {
+					t.Errorf("phase %d completionState = %q, want %q — trimming must not regate",
+						p.Seq, p.CompletionState, full[0].Phases[i].CompletionState)
+				}
+			}
+			if got[0].Status != full[0].Status {
+				t.Errorf("status = %q, want %q", got[0].Status, full[0].Status)
+			}
+		})
+	}
+}
+
+// The Plans list must answer while the single writer connection is held (an
+// ingest batch, a labeler pass): ~15 queries per plan used to queue behind it,
+// and the page waited seconds. Unlike TestHotGetsServeWhileWriterHeld this runs
+// on a real plan, so every per-phase helper is on the path — one that still
+// reads h.DB blocks here until the client gives up.
+func TestEpicsServeWhileWriterHeld(t *testing.T) {
+	_, db, taskID, _ := epicFixture(t)
+	var path string
+	if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := store.OpenReader(path)
+	if err != nil {
+		t.Fatalf("open reader: %v", err)
+	}
+	t.Cleanup(func() { ro.Close() })
+	AttachReader(ro)
+	t.Cleanup(func() { AttachReader(nil) })
+	h, err := NewServer(db, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		conn.ExecContext(ctx, `ROLLBACK`)
+		conn.Close()
+	})
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	for _, p := range []string{"/api/epics", "/api/epics?projectId=1"} {
+		resp, err := client.Get(srv.URL + p)
+		if err != nil {
+			t.Fatalf("GET %s while the writer is held: %v — something on its path still reads the writer", p, err)
+		}
+		var epics []epicDTO
+		if err := json.NewDecoder(resp.Body).Decode(&epics); err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if len(epics) != 1 || epics[0].TaskID != taskID || len(epics[0].Phases) != 2 {
+			t.Fatalf("GET %s: want the fixture plan with 2 phases, got %+v", p, epics)
+		}
+	}
+}
+
+// Each phase carries verifyInputs: the inputs_json of its latest verification
+// that is no longer running (migration 0139). A running row does not count, a
+// never-verified phase omits the key, and an invalid cell reads as {}.
+func TestEpicPhasesCarryVerifyInputs(t *testing.T) {
+	srv, db, taskID, _ := epicFixture(t)
+	p1, p2 := fixturePhaseIDs(t, db, taskID)
+	const older = `{"v":1,"grader":"verify","docStripped":[],"hints":[],"model":"old"}`
+	const latest = `{"v":1,"grader":"verify","docStripped":["completion-report"],"hints":["focus-hint"],"model":"opus","promptSha256":"abc"}`
+	ins := `INSERT INTO verification_runs (target_key, status, started_at, inputs_json) VALUES (?, ?, '2026-12-01T00:00:00Z', ?)`
+	for _, r := range []struct{ key, status, inputs string }{
+		{"phase:" + itoa(p1), "fail", older},
+		{"phase:" + itoa(p1), "pass", latest},
+		{"phase:" + itoa(p1), "running", `{"v":1,"grader":"verify","model":"in-flight"}`},
+	} {
+		if _, err := db.Exec(ins, r.key, r.status, r.inputs); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	get := func() []map[string]json.RawMessage {
+		t.Helper()
+		resp, err := http.Get(srv.URL + "/api/epics?projectId=1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var raw []struct {
+			Phases []map[string]json.RawMessage `json:"phases"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+			t.Fatal(err)
+		}
+		if len(raw) != 1 {
+			t.Fatalf("epics = %d, want 1", len(raw))
+		}
+		return raw[0].Phases
+	}
+	byID := func(phases []map[string]json.RawMessage, id int64) map[string]json.RawMessage {
+		t.Helper()
+		for _, p := range phases {
+			if string(p["id"]) == itoa(id) {
+				return p
+			}
+		}
+		t.Fatalf("phase %d not in the payload", id)
+		return nil
+	}
+
+	phases := get()
+	if got := string(byID(phases, p1)["verifyInputs"]); got != latest {
+		t.Errorf("phase 1 verifyInputs = %s, want the latest finished run's %s", got, latest)
+	}
+	if got, ok := byID(phases, p2)["verifyInputs"]; ok {
+		t.Errorf("phase 2 (never verified) carries verifyInputs = %s, want the key omitted", got)
+	}
+
+	// A newer finished run whose cell is not JSON reads as {}.
+	if _, err := db.Exec(ins, "phase:"+itoa(p2), "inconclusive", "not json"); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(byID(get(), p2)["verifyInputs"]); got != "{}" {
+		t.Errorf("phase 2 verifyInputs = %s, want {}", got)
 	}
 }

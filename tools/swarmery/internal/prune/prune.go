@@ -21,6 +21,7 @@ package prune
 import (
 	"database/sql"
 	"fmt"
+	"time"
 )
 
 // Stats reports one prune pass (the would-be numbers under DryRun).
@@ -56,6 +57,36 @@ type Stats struct {
 	// same cutoff but has no candidate set, since nothing reads a row to make a
 	// decision — losing old rows costs history, never correctness.
 	WorktreeSweeps int64
+	// LinkEvents is link_events rows dropped (migration 0107, the swarmery
+	// link's dedup ledger). They age on the same cutoff as events, by their own
+	// `at`, before the session gate: a mod-minted session may never get an
+	// ended_at, and link_events has no FK, so a session-derived delete would
+	// strand both. sessions.link_* keep the folded state; only the ledger goes.
+	LinkEvents int64
+	// LinkCommands is link_commands rows dropped (migration 0108, the link
+	// control channel's queue). Same rule as LinkEvents, by created_at: a
+	// command is expired (stop 30 s, prompt 10 min) long before any retention
+	// cutoff, so only finished history goes.
+	LinkCommands int64
+	// TurnForecasts is turn_forecasts rows dropped (migration 0113, the link's
+	// per-turn forecast vs actual). Same horizon and same reasoning as
+	// LinkEvents, aged by the row's own started_at.
+	TurnForecasts int64
+	// LinkMessages is link_messages rows dropped (migration 0116, the link's
+	// swarm messages). Same horizon and same reasoning as LinkEvents, aged by
+	// the row's own at.
+	LinkMessages int64
+	// LinkClaims is link_claims rows dropped (migration 0116, the file-claims
+	// registry). NOT on the cutoff: a claim is only interesting while live, so
+	// a released one goes 24 h (ClaimRetention) after its release, and one
+	// never released (a crashed session) 24 h after it was claimed.
+	LinkClaims int64
+	// SessionPlans is session_plan rows dropped (migration 0117, the link's
+	// plan-in-the-terminal pick). Same horizon as LinkEvents, by the row's own
+	// `at`, but only once its session has ENDED (ended_at set, the mod reported
+	// session.end, or no sessions row is left): a long-lived terminal keeps its
+	// pick however old the choice is.
+	SessionPlans int64
 	// VacuumErr carries a post-commit VACUUM failure (e.g. SQLITE_BUSY).
 	// The destructive transaction has already committed by then, so the
 	// prune itself succeeded — callers should report this as a warning
@@ -108,6 +139,16 @@ var candidateSet = fmt.Sprintf(`SELECT id, project_id, started_at FROM sessions
 var candidateProbe = fmt.Sprintf(`SELECT id FROM sessions
 	WHERE pruned = 0 AND ended_at IS NOT NULL AND ended_at < ?
 	ORDER BY ended_at, id LIMIT %d`, MaxSessionsPerPass+1)
+
+// sessionPlanExpired is the WHERE clause (one ? = the cutoff) of a session_plan
+// row the prune drops: its `at` (fixed-width ms UTC) is before the cutoff AND no
+// still-running session carries its uuid — a sessions row with no ended_at whose
+// mod has not reported session.end. A row with no sessions row at all is gone
+// with it.
+const sessionPlanExpired = `at < ? AND NOT EXISTS (
+	SELECT 1 FROM sessions s
+	 WHERE s.session_uuid = session_plan.session_id
+	   AND s.ended_at IS NULL AND COALESCE(s.link_status, '') <> 'done')`
 
 // rollupInsert aggregates the candidate sessions into daily_rollups
 // (agent_id NULL — the per-project grain). Tokens/cost bucket by the turn's
@@ -173,7 +214,24 @@ type Options struct {
 	// Vacuum reclaims freed pages after the destructive transaction commits.
 	// A failure is carried on Stats.VacuumErr, never reported as a failed prune.
 	Vacuum bool
+	// Now is the clock the now-relative horizons (ClaimRetention) are measured
+	// from; zero means time.Now(). Tests pin it.
+	Now time.Time
 }
+
+// ClaimRetention is how long a released (or never-released) link_claims row
+// is kept.
+const ClaimRetention = 24 * time.Hour
+
+// claimTSFormat is the fixed-width UTC form link_claims timestamps are stored
+// in (internal/link tsFormat), so the TEXT comparison orders like time.
+const claimTSFormat = "2006-01-02T15:04:05.000Z"
+
+// staleClaims selects the link_claims rows older than ClaimRetention: released
+// before the horizon, or never released and claimed before it.
+const staleClaims = `FROM link_claims
+	WHERE (released_at IS NOT NULL AND released_at < ?)
+	   OR (released_at IS NULL AND claimed_at < ?)`
 
 // Run executes one prune pass with the CLI's options (VACUUM enabled). It is
 // the original entry point, kept so existing callers and tests are unchanged;
@@ -209,7 +267,15 @@ func RunWithOptions(db *sql.DB, cutoff string, dryRun bool, opts Options) (Stats
 	}
 	st.Capped = waiting > MaxSessionsPerPass
 	st.Sessions = min(waiting, MaxSessionsPerPass)
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	claimCut := now.UTC().Add(-ClaimRetention).Format(claimTSFormat)
 	if dryRun {
+		if err := db.QueryRow(`SELECT COUNT(*) `+staleClaims, claimCut, claimCut).Scan(&st.LinkClaims); err != nil {
+			return st, fmt.Errorf("count candidates: %w", err)
+		}
 		counts := []struct {
 			q   string
 			dst *int64
@@ -218,6 +284,11 @@ func RunWithOptions(db *sql.DB, cutoff string, dryRun bool, opts Options) (Stats
 			{`SELECT COUNT(*) FROM events e JOIN (` + candidateSet + `) pr ON pr.id = e.session_id`, &st.Events},
 			{`SELECT COUNT(*) FROM file_changes fc JOIN (` + candidateSet + `) pr ON pr.id = fc.session_id`, &st.FileChanges},
 			{`SELECT COUNT(*) FROM worktree_sweeps WHERE ts < ?`, &st.WorktreeSweeps},
+			{`SELECT COUNT(*) FROM link_events WHERE at < ?`, &st.LinkEvents},
+			{`SELECT COUNT(*) FROM link_commands WHERE created_at < ?`, &st.LinkCommands},
+			{`SELECT COUNT(*) FROM turn_forecasts WHERE started_at < ?`, &st.TurnForecasts},
+			{`SELECT COUNT(*) FROM link_messages WHERE at < ?`, &st.LinkMessages},
+			{`SELECT COUNT(*) FROM session_plan WHERE ` + sessionPlanExpired, &st.SessionPlans},
 		}
 		counts = append(counts, undatableCounts(&st)...)
 		for _, c := range counts {
@@ -235,6 +306,50 @@ func RunWithOptions(db *sql.DB, cutoff string, dryRun bool, opts Options) (Stats
 		st.WorktreeSweeps, _ = res.RowsAffected()
 	} else {
 		return st, fmt.Errorf("prune worktree_sweeps: %w", err)
+	}
+	// Same reasoning for the link ledger (see Stats.LinkEvents). at is stored
+	// as fixed-width ms UTC, so the TEXT comparison against the cutoff orders
+	// like time (served by idx_link_events_session_at only per session; the
+	// table is small — a few rows per turn).
+	if res, err := db.Exec(`DELETE FROM link_events WHERE at < ?`, cutoff); err == nil {
+		st.LinkEvents, _ = res.RowsAffected()
+	} else {
+		return st, fmt.Errorf("prune link_events: %w", err)
+	}
+	// The command queue ages the same way (see Stats.LinkCommands); created_at
+	// is fixed-width ms UTC too.
+	if res, err := db.Exec(`DELETE FROM link_commands WHERE created_at < ?`, cutoff); err == nil {
+		st.LinkCommands, _ = res.RowsAffected()
+	} else {
+		return st, fmt.Errorf("prune link_commands: %w", err)
+	}
+	// turn_forecasts age like the link ledger (see Stats.TurnForecasts);
+	// started_at is the same fixed-width ms UTC form, served by
+	// idx_turn_forecasts_started.
+	if res, err := db.Exec(`DELETE FROM turn_forecasts WHERE started_at < ?`, cutoff); err == nil {
+		st.TurnForecasts, _ = res.RowsAffected()
+	} else {
+		return st, fmt.Errorf("prune turn_forecasts: %w", err)
+	}
+	// Swarm messages age like the link ledger (see Stats.LinkMessages); at is
+	// the same fixed-width ms UTC form, served by idx_link_messages_at.
+	if res, err := db.Exec(`DELETE FROM link_messages WHERE at < ?`, cutoff); err == nil {
+		st.LinkMessages, _ = res.RowsAffected()
+	} else {
+		return st, fmt.Errorf("prune link_messages: %w", err)
+	}
+	// Claims go on their own 24 h horizon, not the cutoff (see Stats.LinkClaims).
+	if res, err := db.Exec(`DELETE `+staleClaims, claimCut, claimCut); err == nil {
+		st.LinkClaims, _ = res.RowsAffected()
+	} else {
+		return st, fmt.Errorf("prune link_claims: %w", err)
+	}
+	// The terminal plan picks age like the link ledger, gated on their session
+	// having ended (see Stats.SessionPlans and sessionPlanExpired).
+	if res, err := db.Exec(`DELETE FROM session_plan WHERE `+sessionPlanExpired, cutoff); err == nil {
+		st.SessionPlans, _ = res.RowsAffected()
+	} else {
+		return st, fmt.Errorf("prune session_plan: %w", err)
 	}
 
 	if st.Sessions == 0 {

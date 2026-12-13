@@ -118,7 +118,19 @@ type Service struct {
 	// DaemonRoot is worktree.Manager's root; checkouts under it are the
 	// daemon's own and in scope. "" leaves only the harness's agent worktrees.
 	DaemonRoot string
-	Remover    Remover
+	// DaemonRootLegacy is worktree.Manager's pre-migration root (see
+	// worktree.LegacyDefaultRoot) — before new worktrees moved to a
+	// ".noindex"-suffixed darwin root to keep Spotlight from indexing them
+	// (phase-6-spotlight-worktrees). "" skips it: off-darwin DaemonRoot already
+	// IS the legacy root, and a fresh install has nothing under the old path
+	// either. A checkout already there when the daemon upgrades is still a
+	// daemon-owned leftover the sweep must keep finding and cleaning.
+	DaemonRootLegacy string
+	Remover          Remover
+	// Plugins, when set, also prunes Claude Code plugin install records that
+	// point at an agent-owned worktree that no longer exists (see
+	// PluginRecords). nil leaves installed_plugins.json alone.
+	Plugins *PluginRecords
 	// now is a test seam.
 	now func() time.Time
 }
@@ -126,6 +138,8 @@ type Service struct {
 // Result counts one sweep for the caller's log line.
 type Result struct {
 	Inspected, Removed, Salvaged, Kept, Skipped, Errors int
+	// PluginRecords counts install records pruned (dryRun: that would be).
+	PluginRecords int
 }
 
 type repo struct {
@@ -142,7 +156,7 @@ func (s *Service) Sweep(dryRun bool) (Result, error) {
 		return res, err
 	}
 	for _, r := range repos {
-		owned := func(p string) bool { return agentOwned(r.path, s.DaemonRoot, p) }
+		owned := func(p string) bool { return s.isAgentOwned(r.path, p) }
 		wts, ierr := s.Git.Inspect(r.path, s.Live, owned)
 		if ierr != nil {
 			log.Printf("wtjanitor: inspect %s: %v", r.path, ierr)
@@ -165,6 +179,25 @@ func (s *Service) Sweep(dryRun bool) (Result, error) {
 			if perr := s.Remover.Prune(r.path); perr != nil {
 				log.Printf("wtjanitor: prune %s: %v", r.path, perr)
 			}
+		}
+	}
+	// After the worktrees: a record becomes stale only once its directory is
+	// gone, which this same sweep may just have caused.
+	if s.Plugins != nil {
+		ownedAny := func(p string) bool {
+			for _, r := range repos {
+				if s.isAgentOwned(r.path, p) {
+					return true
+				}
+			}
+			return (s.DaemonRoot != "" && agentOwned("", s.DaemonRoot, p)) ||
+				(s.DaemonRootLegacy != "" && agentOwned("", s.DaemonRootLegacy, p))
+		}
+		n, perr := s.Plugins.Prune(ownedAny, dryRun)
+		res.PluginRecords = n
+		if perr != nil {
+			log.Printf("wtjanitor: plugin records: %v", perr)
+			res.Errors++
 		}
 	}
 	return res, nil
@@ -310,7 +343,10 @@ func (s *Service) repos() ([]repo, error) {
 // journal records one decision. A journal failure is logged, never returned: an
 // unwritable audit row must not stop the sweep that already happened.
 func (s *Service) journal(r repo, wt Worktree, dec Decision, salvageBranch string, removed bool, actErr error) {
-	var branch, salvage, errStr any
+	var project, branch, salvage, errStr any
+	if r.id != 0 {
+		project = r.id // 0 = not a known project (ForceUnmerged on a bare repo root)
+	}
 	if wt.Branch != "" {
 		branch = wt.Branch
 	}
@@ -323,7 +359,7 @@ func (s *Service) journal(r repo, wt Worktree, dec Decision, salvageBranch strin
 	if _, err := s.DB.Exec(
 		`INSERT INTO worktree_sweeps (ts, project_id, path, branch, verdict, reason, salvage_branch, files, removed, error)
 		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		s.clock().UTC().Format(time.RFC3339), r.id, wt.Path, branch, string(dec.Verdict), dec.Reason,
+		s.clock().UTC().Format(time.RFC3339), project, wt.Path, branch, string(dec.Verdict), dec.Reason,
 		salvage, len(wt.Dirty), boolInt(removed), errStr,
 	); err != nil {
 		log.Printf("wtjanitor: journal %s: %v", wt.Path, err)
@@ -342,6 +378,17 @@ func (s *Service) clock() time.Time {
 		return s.now()
 	}
 	return time.Now()
+}
+
+// isAgentOwned reports whether path is a checkout this janitor may touch,
+// checking the current daemon root AND — for the one-time DaemonRoot
+// migration (see DaemonRootLegacy) — the pre-migration root too, so a
+// worktree created before the upgrade is still found and cleaned.
+func (s *Service) isAgentOwned(repoRoot, path string) bool {
+	if agentOwned(repoRoot, s.DaemonRoot, path) {
+		return true
+	}
+	return s.DaemonRootLegacy != "" && agentOwned(repoRoot, s.DaemonRootLegacy, path)
 }
 
 func (s *Service) minIdle() time.Duration {

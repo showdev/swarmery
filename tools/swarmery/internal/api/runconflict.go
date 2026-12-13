@@ -17,6 +17,7 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -68,6 +69,13 @@ const (
 	// the process dies before the run starts, so an unvalidated declaration would
 	// surface as an unexplained dead phase instead of a named line to fix.
 	codeDocEffortUnknown = "doc-effort-unknown"
+	// codeDocResourcesInvalid: the phase doc's `**Resources:**` header does not
+	// parse, or asks for a share outside the daemon's bounds
+	// (phaserun.DocResourcesError). A 409 for the same reason as the two above —
+	// the plan wrote it, the fix is an edit — with `doc`, `declared`, `field`,
+	// `min` and `max` in the body. Never clamped: refused at admission, before
+	// the account gates, the slot, the worktree and any stamp.
+	codeDocResourcesInvalid = "doc-resources-invalid"
 	// codePlanSpansRepos: a plan run executes in ONE worktree, and this plan's
 	// unfinished phases name several repos. Plan-run-only; the phase surface has no
 	// such condition (a phase is one repo by construction).
@@ -78,6 +86,10 @@ const (
 	// row simply has no branch STAMPED on it (migration 0043), so there is nothing to
 	// delete and re-deriving a name is exactly the bug the stamp exists to prevent.
 	codeNoRunBranch = "no-run-branch"
+	// codeRunBranchGone: a land asked to push a run branch that is no longer in the
+	// repo (neither local nor origin/<branch>). When the phase is finished it was
+	// settled as merged on the spot (landpoll settle) and the body carries `landing`.
+	codeRunBranchGone = "run-branch-gone"
 
 	// Branch lifecycle — the worktree sentinels (see worktreeConflict).
 	codeBranchDirty      = "branch-dirty"
@@ -130,31 +142,110 @@ const (
 	// hyphen — the spec (SC-5) froze this wire value before the code existed.
 	codeSpecUncovered = "spec_uncovered"
 
-	// codeNoRunSlot: the daemon-wide run budget (SWARMERY_MAX_RUNS) is full. This
-	// is the only 409 in this list that is purely TRANSIENT — nothing about the
-	// plan, the phase or the project is wrong, and the same request will succeed
-	// once a slot frees. The body carries `holders` (the runs in flight) and `max`,
-	// because "no free run slot" on its own leaves an operator with nowhere to look.
+	// codeNoRunSlot: the daemon-wide run pool cannot admit this run — the session
+	// cap is reached, or the shared test-worker or memory pool has less free than
+	// the run's share. This is the only 409 in this list that is purely TRANSIENT —
+	// nothing about the plan, the phase or the project is wrong, and the same
+	// request will succeed once enough runs finish. The body names the short
+	// `resource` with its `limit`, `reserved`, `free` and `requested`, the session
+	// cap as `max`, and the `holders` with their shares, because "no free run
+	// slot" on its own leaves an operator with nowhere to look.
 	codeNoRunSlot = "no-free-run-slot"
+
+	// Phase landing (phase_landing.go) — policy refusals, answered 409 BEFORE any
+	// network call.
+	//
+	// codePushToBaseRefused: the phase's run branch IS the base branch (the
+	// configured vcs.baseBranch or origin's HEAD), so a "land" would push straight
+	// onto the base. Lifted only by swarmery.vcs.allowPushToBase=true in
+	// .claude/settings.local.json (or vcs.allowPushToBase in project.json).
+	codePushToBaseRefused = "push-to-base-refused"
+	// codeForkUnsupported: the project declares vcs.forkRemote — the fork workflow
+	// (push to a fork, open the change request against upstream) is reserved and
+	// not implemented, so landing refuses rather than pushing to the wrong remote.
+	codeForkUnsupported = "fork-workflow-unsupported"
+	// codePhaseMerged: a "return" for a phase whose change request is already
+	// merged. Its work is in the base branch; sending it back would continue a
+	// branch nothing will land again — the follow-up belongs in a new phase.
+	codePhaseMerged = "phase-merged"
+	// codeNoChangeRequest: a landing refresh (phase_landing_refresh.go) that
+	// ends with no change request to read. A ready (none + run done) or pushed
+	// phase with a run branch reaches the host first — discovery
+	// (landpoll.ErrNoChangeRequestFound) — and gets this code when the host has
+	// no open or merged one for the branch; any other phase gets it without a
+	// host call when its landing_state is neither pr_open nor merged, or it
+	// carries neither a URL nor a number (landpoll.ErrNoChangeRequest).
+	codeNoChangeRequest = "no-change-request"
 )
 
-// writeNoRunSlot renders a full run budget: a retriable 409 that names what is
-// holding the pool. Shared by the phase-run and plan-run surfaces so both answer
-// a busy machine with one shape the web client can switch on once.
+// Phase landing 422 discriminators: the machine is missing something the
+// operator has to provide. Each body is {error, code, hint, detail} — `hint`
+// carries the exact commands that finish the job by hand, `detail` the tool's
+// own (redacted) output. Stable wire values, like the 409 codes above.
+const (
+	codeNoRemote            = "no-remote"
+	codeNotAuthenticated    = "not-authenticated"
+	codeNoPushAccess        = "no-push-access"
+	codeRemoteDiverged      = "remote-diverged"
+	codeBinaryMissing       = "binary-missing"
+	codeProviderUnknown     = "provider-unknown"
+	codePushFailed          = "push-failed"
+	codeChangeRequestFailed = "change-request-failed"
+)
+
+// writeNoRunSlot renders a refused admission: a retriable 409 that names the
+// short resource and what is holding the pool. Shared by the phase-run, plan-run
+// and re-verify surfaces so all answer a busy machine with one shape the web
+// client can switch on once:
+//
+//	{"error", "code": "no-free-run-slot", "resource", "limit", "reserved",
+//	 "free", "requested", "max", "holders": [{engine, id, since, uuid, kind,
+//	 workers, memMb}]}
+//
+// limit/reserved/free/requested are in the short resource's unit (sessions,
+// test workers, MB); max is the session cap whichever resource was short. A
+// refusal built without the pool's evidence (no Resource) is the session cap's.
 func writeNoRunSlot(w http.ResponseWriter, err *runcore.NoSlotError) {
 	holders := make([]map[string]any, 0, len(err.Holders))
 	for _, h := range err.Holders {
 		holders = append(holders, map[string]any{
-			"engine": h.Engine,
-			"id":     h.ID,
-			"since":  h.Since.UTC().Format(time.RFC3339),
+			"engine":  h.Engine,
+			"id":      h.ID,
+			"since":   h.Since.UTC().Format(time.RFC3339),
+			"uuid":    h.UUID,
+			"kind":    h.Kind,
+			"workers": h.Workers,
+			"memMb":   h.MemMB,
 		})
 	}
-	writeConflictFields(w,
-		codeNoRunSlot,
-		"the daemon is already running as many agents as it is allowed to "+
-			"(SWARMERY_MAX_RUNS). Nothing was started — retry when one finishes.",
-		map[string]any{"holders": holders, "max": err.Max})
+	resource, limit, reserved, free, requested := err.Resource, err.Limit, err.Reserved, err.Free, err.Requested
+	if resource == "" {
+		resource, limit, reserved, requested = runcore.ResourceSessions, err.Max, len(err.Holders), 1
+		free = max(0, limit-reserved)
+	}
+	writeConflictFields(w, codeNoRunSlot, noRunSlotMessage(resource, limit, free, requested), map[string]any{
+		"holders":   holders,
+		"max":       err.Max,
+		"resource":  resource,
+		"limit":     limit,
+		"reserved":  reserved,
+		"free":      free,
+		"requested": requested,
+	})
+}
+
+// noRunSlotMessage is the refusal's sentence: which resource is short and, for
+// a pool resource, how much is free against how much was asked. Always a whole
+// sentence — a client that shows only `error` still tells the operator why.
+func noRunSlotMessage(resource string, limit, free, requested int) string {
+	const retry = " Nothing was started — retry when a run finishes."
+	switch resource {
+	case runcore.ResourceWorkers:
+		return fmt.Sprintf("not enough test workers: the shared pool has %d free, this run asked for %d.", free, requested) + retry
+	case runcore.ResourceMemory:
+		return fmt.Sprintf("not enough memory: the shared pool has %d MB free, this run asked for %d MB.", free, requested) + retry
+	}
+	return fmt.Sprintf("the daemon is already running as many agents as it is allowed to (%d).", limit) + retry
 }
 
 // codeLowQuota is the account-quota refusal. NOT a 409: nothing conflicts —
@@ -190,6 +281,155 @@ func writeLowQuota(w http.ResponseWriter, err error) {
 		body["resetsAt"] = low.ResetsAt
 	}
 	writeJSONStatus(w, http.StatusTooManyRequests, body)
+}
+
+// codeAccountBreaker is the account circuit-breaker refusal: the run's account
+// cannot run right now — its login is gone, its access was refused, or it hit a
+// usage limit — and the daemon will not spend a run finding that out again. A
+// 409, unlike codeLowQuota's 429: for an auth opening "retry later" is not the
+// answer — the operator has to fix the account and resume it (the Inbox alert's
+// "Probe & resume", POST /api/accounts/{account}/breaker/resume).
+const codeAccountBreaker = "account-breaker"
+
+// writeAccountBreaker renders a run refused by the account gate
+// (runcore.ErrAccountBreaker): 409 {"error":"account-breaker","code":
+// "account-breaker","message",…,"account","kind","reason","openedAt",
+// "resetsAt"}. `error` carries the discriminator, as specified for this refusal
+// (the writeLowQuota shape); `code` repeats it so a client switching on `code`
+// reads it the same way. reason is a fixed phrase, never CLI output. A bare
+// sentinel with no evidence still answers 409, with the structured fields empty.
+func writeAccountBreaker(w http.ResponseWriter, err error) {
+	body := map[string]any{
+		"error":    codeAccountBreaker,
+		"code":     codeAccountBreaker,
+		"message":  err.Error(),
+		"account":  "",
+		"kind":     "",
+		"reason":   "",
+		"openedAt": "",
+		"resetsAt": "",
+	}
+	var open *runcore.AccountBreakerError
+	if errors.As(err, &open) {
+		body["account"] = open.Account
+		body["kind"] = open.Kind
+		body["reason"] = open.Reason
+		body["openedAt"] = open.OpenedAt
+		body["resetsAt"] = open.ResetsAt
+	}
+	writeJSONStatus(w, http.StatusConflict, body)
+}
+
+// codeDepsUnmerged: the phase's dependencies are complete, but their work sits on
+// run branches that are not merged into the repo's base branch and have DIVERGED
+// from one another — so there is no single commit a run could start from that
+// contains all of it. Distinct from codeDepsUnmet ("the dependency is not
+// finished"): here it is finished and stranded, and the fix is a merge the
+// operator performs, which is why the body names the branches. One unmerged
+// branch (or a linear chain of them) never reaches this code — the run is simply
+// stacked on it. Phase-run-only: a whole-plan run executes every phase in one
+// worktree and has nothing to stack.
+const codeDepsUnmerged = "deps-unmerged"
+
+// writeDepsUnmerged renders that refusal: 409 {"error":"deps-unmerged","code":
+// "deps-unmerged","message",…,"branches":[…],"base":"<branch>"}. `error` carries
+// the discriminator, as specified for this refusal (the writeAccountBreaker
+// shape), `code` repeats it for a client switching on `code`, and `message` is
+// the sentence a toast shows. branches is never null — a client iterates it —
+// and base is "" when the repo is on a detached HEAD and there is no name to give.
+func writeDepsUnmerged(w http.ResponseWriter, message string, branches []string, base string) {
+	if branches == nil {
+		branches = []string{}
+	}
+	writeJSONStatus(w, http.StatusConflict, map[string]any{
+		"error":    codeDepsUnmerged,
+		"code":     codeDepsUnmerged,
+		"message":  message,
+		"branches": branches,
+		"base":     base,
+	})
+}
+
+// codeBlockedUnchanged: the phase's last run ended `blocked`, and nothing a re-run
+// would see has changed since — same base commit, same dependency branches, same
+// ticked criteria, same phase doc. Running it again would buy the same refusal at
+// the price of a run. NOT terminal: it lapses on its own at `retryAfter`
+// (SWARMERY_BLOCKED_RERUN_COOLDOWN, 24h by default), and a request carrying
+// {"force": true} runs the phase regardless.
+const codeBlockedUnchanged = "blocked-unchanged"
+
+// Doc-declared gates a run cannot work its way past (phase-run outcomes plan,
+// phase 3). Both are refused at admission, before the slot, the worktree and any
+// stamp, and `force` does not lift either: the gate lives in the phase doc, so
+// the fix is in the doc (or in waiting). The body carries a `hint` with that fix.
+const (
+	// codeManualOnly: every open criterion of the phase is `[MANUAL]` — only a
+	// human can close what is left (a production check, a console, a hand test).
+	// The body adds `manualOpen`.
+	codeManualOnly = "manual-only"
+	// codeNotYetEarliest: the phase doc's `Earliest:` date is still in the
+	// future. The body adds `earliest` (YYYY-MM-DD, as written).
+	codeNotYetEarliest = "not-yet-earliest"
+	// codeDecisionUndecided: the phase doc's `**Depends on decisions:**` names a
+	// decision still undecided and expensive to change (migration 0122). The body
+	// adds `decisions` (the holding D-n ids) and `detail`
+	// (`decision-undecided: D-3 (<question>)`).
+	codeDecisionUndecided = "decision-undecided"
+)
+
+// Hints for the two doc gates — the sentence that tells the operator what to do.
+const (
+	hintManualOnly = "Only a human can close the open criteria of this phase. Do the [MANUAL] checks, " +
+		"tick them in the phase doc's Criteria; any [LAND] criteria are ticked when the branch lands. No run is needed."
+	hintNotYetEarliest = "This phase is date-gated by its doc's Earliest: line. Run it on or after that date, " +
+		"or edit the line in the phase doc if the gate no longer applies."
+	hintDecisionUndecided = "This phase builds on a decision that is still open and expensive to change. " +
+		"Answer it in the plan's ## Decisions (or mark it cheap to change in the planning session), then run the phase."
+)
+
+// writeBlockedUnchanged renders that refusal: 409 {"error":"blocked-unchanged",
+// "code":"blocked-unchanged","message",…,"reason","since","retryAfter"}. reason
+// is the blocked run's own one-line reason, since when it ended, and retryAfter
+// the instant the refusal lapses — both RFC 3339, so a client can render "blocked
+// 3 h ago, retry after 09:00" without parsing the message.
+func writeBlockedUnchanged(w http.ResponseWriter, message, reason, since, retryAfter string) {
+	writeJSONStatus(w, http.StatusConflict, map[string]any{
+		"error":      codeBlockedUnchanged,
+		"code":       codeBlockedUnchanged,
+		"message":    message,
+		"reason":     reason,
+		"since":      since,
+		"retryAfter": retryAfter,
+	})
+}
+
+// The two ways a STACKED phase run can be resolved onto a dependency branch and
+// still not be given a worktree that contains it. Both used to fall through to the
+// generic 500 arm carrying a wrapped Go error; both are states the operator can
+// resolve, so both are 409s with a discriminator. Phase-run-only, like
+// codeDepsUnmerged: nothing else stacks.
+const (
+	// codeCannotStack: the run cannot be started on its dependency branch — in
+	// practice, a leftover worktree of this phase (a crashed run's) was about to be
+	// reused, and its branch was cut before the dependency's current tip. The
+	// message names the worktree and says to finish or remove it.
+	codeCannotStack = "cannot-stack"
+	// codeStartRefUnresolved: the commit the run was resolved to start on no longer
+	// resolves in the repository (the dependency branch was deleted or rewritten
+	// between resolution and acquisition). Nothing about the phase is wrong; the
+	// same request resolves afresh.
+	codeStartRefUnresolved = "start-ref-unresolved"
+)
+
+// writeStackRefusal renders either of them: 409 {"error": code, "code": code,
+// "message": …} — the shape codeDepsUnmerged uses, so the three refusals base
+// resolution can end in read alike on the wire and the client shows `message`.
+func writeStackRefusal(w http.ResponseWriter, code, message string) {
+	writeJSONStatus(w, http.StatusConflict, map[string]any{
+		"error":   code,
+		"code":    code,
+		"message": message,
+	})
 }
 
 // writeConflict replies 409 {"error": msg, "code": code}.
@@ -254,3 +494,29 @@ func worktreeConflict(err error) (code, msg string, ok bool) {
 	}
 	return "", "", false
 }
+
+// VCS sign-in (vcs_login.go). Stable wire values, like the codes above: the
+// sign-in dialog switches on them.
+const (
+	// codeDeviceFlowUnconfigured: the daemon has no OAuth client id for the
+	// project's code host, so a device flow cannot start. 409, with a `hint`
+	// naming the env var (SWARMERY_GITHUB_CLIENT_ID / SWARMERY_GITLAB_CLIENT_ID)
+	// and docs/vcs-login.md. The Token tab still works.
+	codeDeviceFlowUnconfigured = "device-flow-unconfigured"
+	// codeDeviceFlowDisabled: the host refused the device flow for this client
+	// id (GitHub's device_flow_disabled — the OAuth app has Device Flow off).
+	codeDeviceFlowDisabled = "device-flow-disabled"
+	// codeDeviceFlowFailed: any other device-flow failure the host answered
+	// (an unknown client id, a transport error). 502 — the host, not the
+	// request, is what went wrong.
+	codeDeviceFlowFailed = "device-flow-failed"
+	// codeTooManyLogins: the project already has the maximum number of pending
+	// device logins (vcsLoginCapPerProject). 429: they expire on their own.
+	codeTooManyLogins = "too-many-pending-logins"
+	// codeLoginNotFound: GET …/vcs/login/{loginId} for an id this daemon does
+	// not hold (never issued, finished, long expired, or lost on restart).
+	codeLoginNotFound = "login-not-found"
+	// codeTokenUnverified: a pasted token could not be checked (the provider
+	// CLI is missing, or the host did not answer). Nothing was stored.
+	codeTokenUnverified = "token-unverified"
+)

@@ -8,13 +8,10 @@
 // which has no provenance at all and must still say something rather than render
 // a blank where a fact should be.
 //
-// The web app ships no committed test runner (CI is `npm run build` only, and
-// the Go coverage gate excludes web/), so this suite is dev-only. Run it with
-//   npx vitest run --environment jsdom src/workspace/task/TaskBrief.test.tsx
-// after fetching the runner on demand:
-//   npm i --no-save vitest jsdom @testing-library/react @testing-library/dom
+// Runs with the rest of the web suite: `npm test` (vitest, also a swarmery-ci
+// step). On its own: `npx vitest run src/workspace/task/TaskBrief.test.tsx`.
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '../../test/render';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BoardTask } from '../../api/types';
@@ -120,6 +117,12 @@ describe('TaskBrief source block', () => {
     renderBrief(makeTask());
     expect(document.body.textContent ?? '').toContain('added by hand');
     expect(screen.queryByRole('link')).toBeNull();
+  });
+
+  it('links a plan card to that one plan (canonical /p/<slug>/plans/<externalId>)', () => {
+    renderBrief(makeTask({ planExternalId: '2026-07-18-plan-doc-lifecycle', projectSlug: 'swarmery' }));
+    const link = screen.getByRole('link', { name: 'plan 2026-07-18-plan-doc-lifecycle' });
+    expect(link.getAttribute('href')).toBe('/p/swarmery/plans/2026-07-18-plan-doc-lifecycle');
   });
 
   it('renders a captured card with no quote without an empty blockquote', () => {

@@ -84,11 +84,32 @@ type PhaseVerifyRequest struct {
 	// acceptance criteria live. ProjectPath is the project root the Claude account
 	// binding resolves from.
 	Title, Prompt, ProjectPath string
+	// CompletionReport is the phase doc's `## Completion Report` body
+	// (wsingest.ParseCompletionReport) — what Prompt was stripped of. The verifier
+	// never sees it: the verify engine only reads the suite durations it records
+	// (`ok <pkg> <secs>s`) to size the run's time budget. "" ⇒ nothing measured.
+	CompletionReport string
 	// FocusHint, when set, tells the verifier where to look first — the learning
 	// loop's surprise summary for a run that diverged from its forecast
 	// (internal/surprise). A HINT, not a narrowed contract: the verifier still
 	// grades every acceptance criterion. "" for every doc-requested verification.
 	FocusHint string
+	// ExtraDenied are permission rules denied on top of the verifier's own list —
+	// phaserun passes the Read rules for the phase doc's lent and workspace
+	// copies, which still carry the Completion Report the contract (Prompt) was
+	// stripped of. nil adds nothing.
+	ExtraDenied []string
+	// Inputs is the document half of what the verifier is shown (graderDoc's
+	// tags, the doc's sha256, the focus-hint hint); the verify engine completes
+	// it with the model, the diff base and the prompt's sha256 and records it on
+	// the verification_runs row once the verifier is about to start. The zero
+	// value records nothing ("{}").
+	Inputs GraderInputs
+	// Grant is the verifier session's budget: phaserun derives it from the
+	// phase's own reservation (Grant.Derive), which it still holds while the
+	// stage runs, so the stage reserves nothing extra. nil spawns grant-less,
+	// on the landed per-spawn budget.
+	Grant *Grant
 }
 
 // PhaseVerifier grades a finished phase run in place. Declared here for the same

@@ -58,14 +58,22 @@ var (
 
 // epicPhase is one parsed phase (a README table row joined to its doc file).
 type epicPhase struct {
+	// docLints are the header lints of the phase doc (LintPhaseDoc), for the
+	// author's eyes only — see logDocLints.
+	docLints        []PhaseDocLint
 	seq             int
 	name            string
 	docPath         string // absolute path to the phase/step doc (may not exist on disk yet)
 	dependsOn       []int  // seq numbers this phase depends on
 	checkboxesDone  int
 	checkboxesTotal int
-	docStatus       string // normalized `Status:` header marker; "" when absent
-	docUpdatedAt    string // RFC3339 mtime of the doc file; "" when unresolved
+	// landOpen / manualOpen are the UNTICKED criteria carrying a `[LAND]` /
+	// `[MANUAL]` class marker (classes.go, migration 0105). checkboxesTotal still
+	// counts them: the completion gate is unchanged.
+	landOpen     int
+	manualOpen   int
+	docStatus    string // normalized `Status:` header marker; "" when absent
+	docUpdatedAt string // RFC3339 mtime of the doc file; "" when unresolved
 	// repo is the RAW declared Repo cell ("`sk-next` (`/abs/sk-next`)", "sk-next
 	// (+ helm)"), never a resolved path: turning it into a run root depends on the
 	// filesystem and on project.json, which is the run surface's decision at Start
@@ -77,6 +85,10 @@ type epicPhase struct {
 	// normalized to off|normal|strict. Doc-owned like everything else here: the plan
 	// author decides which phases are worth grading, and a rescan re-derives it.
 	verifyMode string
+	// reviewMode is the doc's opt-in to the independent code review of its runs
+	// (`**Review:** on`, ParseDocReview), ReviewOn|ReviewOff. Doc-owned like
+	// verifyMode; the daemon-owned review_fix_round beside it on the row is not.
+	reviewMode string
 	// docModel is the RAW model the doc declares for its own runs (`**Model:** opus`,
 	// ParseModel), never validated here — rung 2 of the phase-run ladder judges it at
 	// admission so an unknown value fails the run instead of being dropped by a scan
@@ -86,10 +98,36 @@ type epicPhase struct {
 	// document order. nil for every doc that carries none, which is all of them
 	// until an author opts in. DATA, never a gate — see forecast.go.
 	forecasts []Forecast
+	// blastRadius is the doc's `Blast radius:` line (ParseBlastRadius), "" when it
+	// carries none. Advisory like the forecast it is linted against.
+	blastRadius string
 	// docHash is sha256 of the phase doc's bytes at this scan, stored on each
 	// forecast row so a later scoring pass can tell whether the forecast it grades
 	// is still the one in the doc. "" when the doc did not resolve.
 	docHash string
+	// docRead is true when the doc's bytes were read this scan; reviews and
+	// reviewErrs below mean nothing otherwise (review_blocks.go).
+	docRead bool
+	// reviews are the doc's parsable `kind: review` blocks (mdfence.ParseReviews),
+	// in document order; reviewErrs counts the blocks it could not read. Projected
+	// into review_blocks / review_findings by applyReviewBlocks.
+	reviews    []mdfence.Review
+	reviewErrs int
+	// decisionDeps are the `D-n` ids the doc's `**Depends on decisions:**` header
+	// declares (ParseDecisionDeps, migration 0122); nil when absent.
+	decisionDeps []string
+	// tddMode is the doc's opt-in to the deterministic test-first check
+	// (`**TDD:** on`, ParseTDD; migration 0142), TDDOn|TDDOff, and tddAllow the
+	// red-commit tests it nevertheless releases (`**TDD allow:**`). Doc-owned like
+	// verifyMode and reviewMode; the daemon-owned tdd_verdict / tdd_detail /
+	// tdd_head beside them on the row are not.
+	tddMode  string
+	tddAllow []string
+	// qualityHeader is the doc's `**Quality:**` header row as written
+	// (ParseQuality; epic_phases.quality_header), "" when it carries none.
+	// Doc-owned; the effective quality_level / quality_source beside it on the
+	// row are the daemon's, stamped at run start.
+	qualityHeader string
 }
 
 var (
@@ -97,11 +135,11 @@ var (
 	nextSectionRe       = regexp.MustCompile(`(?m)^##\s`)
 )
 
-// parseCompletionReport extracts the body of the doc's `## Completion Report`
+// ParseCompletionReport extracts the body of the doc's `## Completion Report`
 // section (from the heading to the next `## ` heading or EOF), trimmed.
 // "" when the section is absent or empty — e.g. a template stub with nothing
 // filled in yet. Pure; unit-tested.
-func parseCompletionReport(text string) string {
+func ParseCompletionReport(text string) string {
 	loc := completionHeadingRe.FindStringIndex(text)
 	if loc == nil {
 		return ""
@@ -118,12 +156,23 @@ func parseCompletionReport(text string) string {
 // masquerade as the phase's own marker.
 const docStatusHeaderLines = 15
 
-var docStatusRe = regexp.MustCompile(`(?i)^Status:\s*(.+?)\s*$`)
+// The bold prose form (`**Status:** Done`, `**Status: Done — …**`) is the same
+// marker as the bare one; executors write both.
+var docStatusRe = regexp.MustCompile(`(?i)^\*{0,2}Status:\*{0,2}\s*(.+?)\s*$`)
+
+// docStatusLeadCut ends a status's leading phrase: executors annotate the marker
+// (`Blocked — precondition: …`, `DONE. Base 82fa7489`, `done · base …`,
+// `In progress (task 2 of 4)`), and only the phrase before the note is the state.
+var docStatusLeadCut = regexp.MustCompile(`\s+[-—–]\s|[—–.(:·;,]`)
 
 // parseDocStatus extracts the phase doc's own `Status:` marker from its header
 // block (first docStatusHeaderLines lines, stopping at the first `##` section)
-// and normalizes it to pending|in_progress|done. "" when absent or
-// unrecognized. Pure; unit-tested.
+// and normalizes it to pending|in_progress|blocked|done|skipped. "" when absent
+// or unrecognized. Pure; unit-tested.
+//
+// `skipped` is the operator's "this phase is no longer needed" (POST …/skip,
+// phaserun.SkipPhase): the phase stops being offered a run and leaves the
+// needs-you queue; reopen puts it back to `Status: Pending`.
 func parseDocStatus(text string) string {
 	lines := strings.Split(text, "\n")
 	if len(lines) > docStatusHeaderLines {
@@ -137,27 +186,86 @@ func parseDocStatus(text string) string {
 		if m == nil {
 			continue
 		}
-		v := strings.ToLower(strings.TrimSpace(m[1]))
-		v = strings.NewReplacer("-", " ", "_", " ").Replace(v)
+		v := strings.ToLower(strings.Trim(m[1], "* \t"))
+		if loc := docStatusLeadCut.FindStringIndex(v); loc != nil {
+			v = v[:loc[0]]
+		}
+		v = strings.TrimSpace(strings.NewReplacer("-", " ", "_", " ", "*", "").Replace(v))
 		switch v {
-		case "in progress", "wip", "active", "running", "started":
+		case "in progress", "wip", "active", "running", "started", "partial":
 			return "in_progress"
-		case "done", "complete", "completed":
+		case "done", "complete", "completed", "done with concerns":
 			return "done"
 		case "pending", "todo", "not started":
 			return "pending"
+		case "blocked":
+			return "blocked"
+		case "skipped", "skip":
+			return DocStatusSkipped
 		}
 		return "" // an explicit but unrecognized marker — ignore
 	}
 	return ""
 }
 
+// DocStatusSkipped is parseDocStatus's value for `Status: Skipped`.
+const DocStatusSkipped = "skipped"
+
+// DocStatusOf is the phase doc's normalised `Status:` marker (parseDocStatus).
+func DocStatusOf(doc string) string { return parseDocStatus(doc) }
+
+// SetDocStatus returns doc with its header `Status:` marker replaced by
+// `Status: <label>` — the line parseDocStatus reads (same header bound, same
+// bold forms). When the header carries none, the line is inserted right under
+// the `# ` title (at the very top when there is no title). Pure.
+func SetDocStatus(doc, label string) string {
+	line := "Status: " + label
+	lines := strings.Split(doc, "\n")
+	title := -1
+	for i, l := range lines {
+		if i >= docStatusHeaderLines || strings.HasPrefix(l, "## ") {
+			break
+		}
+		if title < 0 && strings.HasPrefix(l, "# ") {
+			title = i
+		}
+		if docStatusRe.MatchString(l) {
+			lines[i] = line
+			return strings.Join(lines, "\n")
+		}
+	}
+	out := make([]string, 0, len(lines)+1)
+	out = append(out, lines[:title+1]...)
+	out = append(out, line)
+	out = append(out, lines[title+1:]...)
+	return strings.Join(out, "\n")
+}
+
 var (
 	// The phase doc's header table row: `| **Repo** | `sk-next` (`/abs/sk-next`) |`.
 	docRepoRowRe = regexp.MustCompile(`(?i)^\|\s*\*\*Repos?\*\*\s*\|\s*(.+?)\s*\|\s*$`)
-	// The prose header form: `**Repo:** `/Volumes/Work/swarmery``.
-	docRepoLineRe = regexp.MustCompile(`(?i)^\s*\*\*Repos?:\*\*\s*(.+?)\s*$`)
+	// The prose header form: `**Repo:** `/Volumes/Work/swarmery``, optionally as a
+	// list item, and the unbolded spelling planners also write — `- Repo: `/abs` ·
+	// Branch: …`, `Repo(s): …`. An unread header is not harmless: with no declared
+	// repo the run falls back to the overlay's mainApp and executes, in full, in a
+	// repository the phase never named. The colon is required, so a "Repo area"
+	// prose line is not read as a checkout.
+	docRepoLineRe = regexp.MustCompile(`(?i)^\s*(?:[-*]\s+)?(?:\*\*)?Repo(?:s|\(s\)|sitory)?:(?:\*\*)?\s*(.+?)\s*$`)
+	// docNextFieldRe finds where the next header field starts on a joined line: a
+	// `**Label:**` field or the ` · ` separator the plain form uses between fields.
+	docNextFieldRe = regexp.MustCompile(`\*\*[^*\n]+:\*\*|·`)
 )
+
+// repoCellOnly cuts a prose Repo value at the next header field. The joined form
+// `**Repo:** `/abs/repo` · **Branch:** `feat/x` · …` would otherwise hand the
+// branch's backticked token to repopath as a second repo, and planrun would refuse
+// a single-repo plan as one that "spans N repositories" named after its branches.
+func repoCellOnly(v string) string {
+	if loc := docNextFieldRe.FindStringIndex(v); loc != nil {
+		v = v[:loc[0]]
+	}
+	return strings.TrimSpace(strings.TrimRight(strings.TrimSpace(v), "|,"))
+}
 
 // VerifyOff / VerifyNormal / VerifyStrict are the phase-doc verification modes.
 // Exported because internal/phaserun switches on them and epic_phases stores them;
@@ -212,6 +320,52 @@ func ParseDocVerify(text string) string {
 	return VerifyOff
 }
 
+var (
+	// docBranchRe: `**Branch:**` then an optional backticked token, up to `·` or end
+	// of line — the header form is `**Repo:** `…` · **Branch:** `feat/x` · …`, so the
+	// branch sits inside a longer line.
+	docBranchRe = regexp.MustCompile("\\*\\*Branch:\\*\\*\\s*`?([^`·\\s]+)`?")
+	// docBranchRefRe is what a branch name looks like; a token outside it is prose.
+	docBranchRefRe = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+)
+
+// ParseDocBranch returns the branch the phase doc's header names, "" when absent.
+//
+// Informational only (plan decision D5): landing always pushes the phase's run
+// branch, never this one; the Review tab compares the two to warn the operator.
+// Only the header counts — the first docStatusHeaderLines lines, before the first
+// `## ` — for the reason ParseDocVerify gives: a `**Branch:**` inside a quoted
+// prompt describes someone else's phase. A token that does not look like a git ref
+// (prose such as "assigned by the daemon", or a `<id>` placeholder) reads as "",
+// so a header that does not name a real branch never raises a mismatch.
+func ParseDocBranch(text string) string {
+	lines := strings.Split(text, "\n")
+	if len(lines) > docStatusHeaderLines {
+		lines = lines[:docStatusHeaderLines]
+	}
+	for _, line := range lines {
+		if strings.HasPrefix(line, "## ") {
+			break
+		}
+		m := docBranchRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		ref := m[1]
+		if !docBranchRefRe.MatchString(ref) || !strings.ContainsFunc(ref, isBranchMarker) {
+			return ""
+		}
+		return ref
+	}
+	return ""
+}
+
+// isBranchMarker reports a letter or `/` — a ref of only digits, dots and dashes
+// ("1", "—") is not a branch someone named.
+func isBranchMarker(r rune) bool {
+	return r == '/' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+}
+
 // parseDocRepo extracts the phase doc's own declared repo cell from its header
 // block. Bounded by docStatusHeaderLines and stopping at the first `## ` section
 // for the same reason parseDocStatus is: phase docs quote agent prompts and
@@ -230,7 +384,7 @@ func parseDocRepo(text string) string {
 			return strings.TrimSpace(m[1])
 		}
 		if m := docRepoLineRe.FindStringSubmatch(line); m != nil {
-			return strings.TrimSpace(m[1])
+			return repoCellOnly(m[1])
 		}
 	}
 	return ""
@@ -463,7 +617,7 @@ func ParseEffort(md string) string {
 // observed on a shipped phase that displayed 7/11 with every real criterion ticked
 // and the four strays living in two ```markdown examples.
 func CountCheckboxes(text string) (done, total int) {
-	forEachLineOutsideFences(text, func(_ int, line string) {
+	forEachCriterionLine(text, func(_ int, line string) {
 		m := checkboxRe.FindStringSubmatch(line)
 		if m == nil {
 			return
@@ -498,7 +652,7 @@ const untickedLabelCap = 160
 // unticked, this is the list it is resumed with.
 func UntickedCheckboxes(text string) []string {
 	var out []string
-	forEachLineOutsideFences(text, func(_ int, line string) {
+	forEachCriterionLine(text, func(_ int, line string) {
 		loc := checkboxRe.FindStringSubmatchIndex(line)
 		if loc == nil {
 			return
@@ -508,17 +662,24 @@ func UntickedCheckboxes(text string) []string {
 		if strings.EqualFold(line[loc[2]:loc[3]], "x") {
 			return
 		}
-		label := strings.TrimSpace(line[loc[1]:])
-		label = strings.Trim(label, "*_` ")
-		if label == "" {
-			return
+		if label := criterionLabel(line[loc[1]:]); label != "" {
+			out = append(out, label)
 		}
-		if r := []rune(label); len(r) > untickedLabelCap {
-			label = string(r[:untickedLabelCap]) + "…"
-		}
-		out = append(out, label)
 	})
 	return out
+}
+
+// criterionLabel is THE rendering of a criterion's label: the text after the
+// checkbox marker, trimmed of markdown emphasis and capped at untickedLabelCap
+// runes. UntickedCheckboxes, TickedCriteriaLabels and UntickCriteria all go through
+// it, so a label one of them returned is a label the others recognise.
+func criterionLabel(rest string) string {
+	label := strings.TrimSpace(rest)
+	label = strings.Trim(label, "*_` ")
+	if r := []rune(label); len(r) > untickedLabelCap {
+		label = string(r[:untickedLabelCap]) + "…"
+	}
+	return label
 }
 
 // forEachLineOutsideFences calls fn for every line that is not inside a fenced
@@ -544,19 +705,24 @@ type phaseCols struct{ seq, name, doc, dep, repo int }
 // `Repo` is matched EXACTLY (plus Repos/Repository): plans in the wild also carry
 // a "Repo area" column that names a subsystem, not a checkout, and treating that
 // as a run root would send a run into a directory that does not exist.
+//
+// The Ukrainian names are accepted beside the English ones: a plan written in
+// Ukrainian titles its columns in Ukrainian, and a header this function does not
+// know drops the whole table — every phase then indexes with no dependencies and
+// a dependent phase is started on the base without its dependencies' work.
 func phaseTableCols(cells []string) (cols phaseCols, ok bool) {
 	cols = phaseCols{seq: -1, name: -1, doc: -1, dep: -1, repo: -1}
 	for i, c := range cells {
 		switch h := strings.ToLower(strings.TrimSpace(c)); {
-		case h == "#" || h == "seq":
+		case h == "#" || h == "seq" || h == "№":
 			cols.seq = i
-		case h == "phase" || h == "name":
+		case h == "phase" || h == "name" || h == "фаза" || h == "назва":
 			cols.name = i
-		case h == "doc" || h == "file":
+		case h == "doc" || h == "file" || h == "документ" || h == "док" || h == "файл":
 			cols.doc = i
-		case h == "repo" || h == "repos" || h == "repository":
+		case h == "repo" || h == "repos" || h == "repository" || h == "репо" || h == "репозиторій":
 			cols.repo = i
-		case strings.HasPrefix(h, "depends"):
+		case strings.HasPrefix(h, "depends") || strings.HasPrefix(h, "залежить"):
 			cols.dep = i
 		}
 	}
@@ -753,8 +919,10 @@ func parsePlan(planDir string, warn func(string, ...any)) []epicPhase {
 			}
 		}
 		phases[i].checkboxesDone, phases[i].checkboxesTotal = CountCheckboxes(string(body))
+		cc := CountCriteria(string(body))
+		phases[i].landOpen, phases[i].manualOpen = cc.LandOpen, cc.ManualOpen
 		phases[i].docStatus = parseDocStatus(string(body))
-		phases[i].completionReport = parseCompletionReport(string(body))
+		phases[i].completionReport = ParseCompletionReport(string(body))
 		// The doc's own header outranks the README table cell: it is the more
 		// specific statement, it lives next to the work, and it is the form that
 		// carries an absolute path.
@@ -763,16 +931,33 @@ func parsePlan(planDir string, warn func(string, ...any)) []epicPhase {
 		}
 		phases[i].covers = ParseCovers(string(body))
 		phases[i].verifyMode = ParseDocVerify(string(body))
+		phases[i].reviewMode = ReviewOff
+		if ParseDocReview(string(body)) {
+			phases[i].reviewMode = ReviewOn
+		}
+		phases[i].tddMode = ParseTDD(string(body))
+		phases[i].tddAllow = ParseTDDAllow(string(body))
+		phases[i].qualityHeader = ParseQuality(string(body))
 		// Same single read of the doc body as every extraction above it — the doc is
 		// opened once per scan and each parser is handed the bytes, never the path.
 		phases[i].docModel = ParseModel(string(body))
+		phases[i].docLints = LintPhaseDoc(string(body))
+		phases[i].decisionDeps = ParseDecisionDeps(string(body))
 		// A prior written into a doc that ALREADY reports its work done is not a
-		// prediction; parseCompletionReport above has the only fact that can say so,
+		// prediction; ParseCompletionReport above has the only fact that can say so,
 		// which is why it is threaded in rather than re-read.
 		phases[i].forecasts = ParseForecasts(string(body), phases[i].completionReport != "")
+		phases[i].blastRadius = ParseBlastRadius(string(body))
 		if len(phases[i].forecasts) > 0 {
 			sum := sha256.Sum256(body)
 			phases[i].docHash = hex.EncodeToString(sum[:])
+		}
+		phases[i].docRead = true
+		var reviewErrs []mdfence.ParseError
+		phases[i].reviews, reviewErrs = mdfence.ParseReviews(string(body))
+		phases[i].reviewErrs = len(reviewErrs)
+		for _, e := range reviewErrs {
+			warn("epics plan %s: phase doc %s: review block %s", planDir, doc, e.Error())
 		}
 		if fi, err := os.Stat(abs); err == nil {
 			phases[i].docUpdatedAt = fi.ModTime().UTC().Format(time.RFC3339)
@@ -864,10 +1049,54 @@ func parseSpec(planDir string, warn func(string, ...any)) []SpecCriterion {
 //
 // v8: phase_forecasts.post_hoc_reason plus the POSTERIOR ordering check
 // (ordering.go, migration 0080). Both are computed by the scan, so an
-// already-indexed plan keeps post_hoc_reason = '' and an unflagged posterior
+// already-indexed plan keeps post_hoc_reason = "" and an unflagged posterior
 // until its bytes change — and a posterior written after the run's first edit is
 // exactly the row a stale parse would hand to calibration as trustworthy.
-const parserVersion = "v8"
+//
+// v9: epic_phases.criteria_land_open / criteria_manual_open — the `[LAND]` /
+// `[MANUAL]` criterion classes (classes.go, migration 0105). Without the bump an
+// already-indexed plan keeps both at the migration default 0, so a marked doc
+// would show landOpen/manualOpen = 0, Needs-you would never list its
+// manual_phase, and settle would measure the run against the wrong total.
+//
+// v10: epic_phases.review_mode — the `**Review:**` header line (ParseDocReview,
+// migration 0106). A doc that already declared `**Review:** on` before the column
+// existed would otherwise keep the column's default 'off' until some other byte of
+// the plan changed, and its runs would silently skip the review stage.
+//
+// v11: phase_decisions + epic_phases.decision_deps — the README's `## Decisions`
+// section and the `**Depends on decisions:**` header line (decisions.go, migration
+// 0122). Without the bump an indexed plan that already carries either keeps no
+// decision rows and an empty decision_deps, and the start gate never holds it.
+//
+// v12: review_blocks / review_findings / epic_phases.legacy_review — the doc's
+// `kind: review` blocks (review_blocks.go, migration 0123). Without the bump an
+// already-indexed plan keeps zero findings and legacy_review = 0 until some other
+// byte of it changes. Both landed as v11 on separate branches; v12 rescans a plan
+// indexed under either v11 so it picks up the other's rows too.
+//
+// v13: epic_phases.blast_radius — the doc's `Blast radius:` line
+// (ParseBlastRadius, migration 0126). Without the bump every already-indexed doc
+// keeps the column's empty default and the Plans page would lint
+// blast_radius_missing on a phase whose doc already carries the line. It landed
+// as v11 on its own branch; v13 rescans a plan indexed under any earlier version.
+//
+// v14: decision_evidence — D-n/SC-n citations in Completion Reports and the
+// plan round's ids (evidence.go, migration 0132). Without the bump an
+// already-indexed plan keeps zero evidence rows, and its decision table reads
+// every id as remaining until some other byte of the plan changes.
+//
+// v15: epic_phases.tdd_mode / tdd_allow — the `**TDD:**` and `**TDD allow:**`
+// header lines (tdd.go, migration 0142). Same reasoning as v10's review_mode: a
+// doc that already declares `**TDD:** on` would otherwise keep the column's
+// default 'off' until some other byte of the plan changed, and its runs would
+// silently skip the test-first check the author asked for.
+//
+// v16: epic_phases.quality_header — the `**Quality:**` header row (quality.go,
+// migration phase_quality). Same reasoning as v15: a doc that already declares
+// the row would otherwise keep the column's empty default until some other byte
+// of the plan changed, and its runs would resolve without the override.
+const parserVersion = "v16"
 
 // planHash combines every plan file's bytes into one content hash, so the gate
 // re-parses when the README OR any phase doc changes (a checkbox flip lives in a
@@ -938,6 +1167,7 @@ func (s *Scanner) scanEpics(taskID int64, dir string, warn func(string, ...any))
 
 	phases := parsePlan(planDir, warn)
 	crits := parseSpec(planDir, warn)
+	logDocLints(planDir, phases)
 
 	// README presence gates the prune: a plan dir caught mid-`git checkout` (or
 	// mid-archive-move) has neither README nor docs, and must not be read as
@@ -962,6 +1192,11 @@ func (s *Scanner) scanEpics(taskID int64, dir string, warn func(string, ...any))
 		warn("epics task#%d (%s): spec: %v", taskID, planDir, err)
 		return
 	}
+	if err := applyDecisions(tx, taskID, planDir, parseDecisionsFile(planDir)); err != nil {
+		tx.Rollback()
+		warn("epics task#%d (%s): decisions: %v", taskID, planDir, err)
+		return
+	}
 	if _, err := tx.Exec(`
 		INSERT INTO task_artifacts (task_id, kind, path, content_hash, parsed_at)
 		VALUES (?, 'plan', ?, ?, ?)
@@ -980,10 +1215,70 @@ func (s *Scanner) scanEpics(taskID int64, dir string, warn func(string, ...any))
 	// plans-page-lifecycle phase 1: the plan really changed (hash/path gate
 	// passed AND the upsert committed) — let the serve path publish
 	// plan_updated. Nil on the one-shot scan subcommand.
+	// A ticked doc may have resolved a phase that is still `blocked` (its last
+	// criterion, or the [LAND] ones the land action closes): heal it now that the
+	// counts are committed (D-7). Before NotifyPlan, so the refetch it triggers
+	// already sees the healed state.
+	if s.cfg.HealPlan != nil {
+		s.cfg.HealPlan(taskID)
+	}
 	if s.cfg.NotifyPlan != nil {
 		s.cfg.NotifyPlan(taskID)
 	}
 }
+
+// PhaseUpsertSQL is the one statement applyEpics folds a parsed phase doc into
+// epic_phases with. Parameters, in order: workspace_task_id, seq, name, doc_path,
+// depends_on, checkboxes_total, checkboxes_done, doc_status, doc_updated_at,
+// completion_report, repo, covers, verify_mode, doc_model, criteria_land_open,
+// criteria_manual_open, review_mode, blast_radius, tdd_mode, tdd_allow.
+//
+// Exported so the store's migration tests can re-run the EXACT upsert and prove a
+// daemon-owned column survives it — the run_* family, run_branch (0043), the
+// landing_* / pr_* columns (0103), review_fix_round (0106) and the
+// tdd_verdict / tdd_detail / tdd_head trio (0142) are deliberately absent from
+// the DO UPDATE SET list, and adding one of them here would silently reset it on
+// every re-scan.
+const PhaseUpsertSQL = `
+			INSERT INTO epic_phases
+				(workspace_task_id, seq, name, doc_path, depends_on,
+				 checkboxes_total, checkboxes_done, doc_status, doc_updated_at,
+				 completion_report, repo, covers, verify_mode, doc_model,
+				 criteria_land_open, criteria_manual_open, review_mode, blast_radius,
+				 tdd_mode, tdd_allow)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(workspace_task_id, doc_path) DO UPDATE SET
+				seq               = excluded.seq,
+				name              = excluded.name,
+				depends_on        = excluded.depends_on,
+				checkboxes_total  = excluded.checkboxes_total,
+				checkboxes_done   = excluded.checkboxes_done,
+				doc_status        = excluded.doc_status,
+				doc_updated_at    = excluded.doc_updated_at,
+				completion_report = excluded.completion_report,
+				repo              = excluded.repo,
+				covers            = excluded.covers,
+				verify_mode       = excluded.verify_mode,
+				-- Re-derived, INCLUDING back to NULL: deleting the **Model:** line
+				-- from a doc must actually retract the declaration, the same way
+				-- deleting a **Covers:** line does.
+				doc_model         = excluded.doc_model,
+				-- Doc-owned (0105): re-derived from the class markers on every scan.
+				criteria_land_open   = excluded.criteria_land_open,
+				criteria_manual_open = excluded.criteria_manual_open,
+				-- Doc-owned like verify_mode (0106). review_fix_round, its
+				-- daemon-owned neighbour, is deliberately NOT listed.
+				review_mode       = excluded.review_mode,
+				-- Doc-owned (0126), re-derived back to '' when the line is deleted.
+				blast_radius      = excluded.blast_radius,
+				-- Doc-owned (0142), re-derived back to 'off' / '[]' when the
+				-- **TDD:** / **TDD allow:** lines are deleted — removing the header
+				-- must actually retract the opt-in. tdd_verdict, tdd_detail and
+				-- tdd_head are their daemon-owned neighbours and are deliberately
+				-- NOT listed: a rescan fires on the executor's own checkbox tick,
+				-- and listing them would wipe the verdict its run just stamped.
+				tdd_mode          = excluded.tdd_mode,
+				tdd_allow         = excluded.tdd_allow`
 
 // applyEpics folds the parsed plan into the task's epic_phases rows by UPSERTING
 // on the natural key UNIQUE(workspace_task_id, doc_path).
@@ -1022,6 +1317,7 @@ func applyEpics(tx *sql.Tx, taskID int64, phases []epicPhase, readmePresent bool
 	if err != nil {
 		return err
 	}
+	cutoff, haveCutoff := reviewCutoff(tx)
 
 	for _, p := range phases {
 		depJSON, err := json.Marshal(p.dependsOn)
@@ -1067,36 +1363,46 @@ func applyEpics(tx *sql.Tx, taskID int64, phases []epicPhase, readmePresent bool
 		if p.docModel != "" {
 			docModel = p.docModel
 		}
-		if _, err := tx.Exec(`
-			INSERT INTO epic_phases
-				(workspace_task_id, seq, name, doc_path, depends_on,
-				 checkboxes_total, checkboxes_done, doc_status, doc_updated_at,
-				 completion_report, repo, covers, verify_mode, doc_model)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(workspace_task_id, doc_path) DO UPDATE SET
-				seq               = excluded.seq,
-				name              = excluded.name,
-				depends_on        = excluded.depends_on,
-				checkboxes_total  = excluded.checkboxes_total,
-				checkboxes_done   = excluded.checkboxes_done,
-				doc_status        = excluded.doc_status,
-				doc_updated_at    = excluded.doc_updated_at,
-				completion_report = excluded.completion_report,
-				repo              = excluded.repo,
-				covers            = excluded.covers,
-				verify_mode       = excluded.verify_mode,
-				-- Re-derived, INCLUDING back to NULL: deleting the **Model:** line
-				-- from a doc must actually retract the declaration, the same way
-				-- deleting a **Covers:** line does.
-				doc_model         = excluded.doc_model`,
+		// NOT NULL DEFAULT 'off' (0106), for the reason verify_mode is.
+		reviewMode := p.reviewMode
+		if reviewMode == "" {
+			reviewMode = ReviewOff
+		}
+		// NOT NULL DEFAULT 'off' / '[]' (0142), same reason again.
+		tddMode := p.tddMode
+		if tddMode == "" {
+			tddMode = TDDOff
+		}
+		tddAllowJSON, err := json.Marshal(p.tddAllow)
+		if err != nil {
+			return err
+		}
+		if p.tddAllow == nil {
+			tddAllowJSON = []byte("[]")
+		}
+		if _, err := tx.Exec(PhaseUpsertSQL,
 			taskID, p.seq, p.name, p.docPath, string(depJSON),
 			p.checkboxesTotal, p.checkboxesDone, docStatus, docUpdatedAt,
-			completionReport, repo, string(coversJSON), verifyMode, docModel); err != nil {
+			completionReport, repo, string(coversJSON), verifyMode, docModel,
+			p.landOpen, p.manualOpen, reviewMode, p.blastRadius,
+			tddMode, string(tddAllowJSON)); err != nil {
 			return err
 		}
 		// After the upsert, so the row (and therefore its id) exists whether this
 		// scan inserted it or updated it.
 		if err := applyForecasts(tx, taskID, p); err != nil {
+			return err
+		}
+		if err := applyReviewBlocks(tx, taskID, p, cutoff, haveCutoff); err != nil {
+			return err
+		}
+		if err := applyDecisionDeps(tx, taskID, p); err != nil {
+			return err
+		}
+		if err := applyQualityHeader(tx, taskID, p); err != nil {
+			return err
+		}
+		if err := applyEvidence(tx, taskID, p); err != nil {
 			return err
 		}
 	}
@@ -1192,6 +1498,11 @@ func applyEpics(tx *sql.Tx, taskID int64, phases []epicPhase, readmePresent bool
 		if _, err := tx.Exec(
 			`DELETE FROM phase_surprise
 			  WHERE phase_id NOT IN (SELECT id FROM epic_phases)`); err != nil {
+			return err
+		}
+		// review_blocks / review_findings (0123) are keyed by doc_path, not phase
+		// id; a doc that left the plan takes its review rows with it.
+		if err := sweepOrphanReviewRows(tx, taskID); err != nil {
 			return err
 		}
 	}
@@ -1431,6 +1742,23 @@ type phaseState struct {
 	// The --effort the run was spawned with (0086), stamped at run start; calibration
 	// reads it back per run, so it must follow the run across a rename.
 	runEffort sql.NullString
+	// The situation a run blocked in (0092), stamped when it settles `blocked`.
+	// phaserun.Start compares it against the situation as it stands to refuse an
+	// unchanged re-run; dropped on a rename, the guard would forget the block the
+	// moment a plan is archived or a phase doc is renamed — and run_state, which IS
+	// carried, would still say `blocked`.
+	runBlockedFingerprint sql.NullString
+	// The landing lifecycle (0103): how the run's branch reached the remote and which
+	// change request it opened. Dropped on a rename, a pr_open phase would read as
+	// ready again and a second land would open a second change request.
+	landingState string
+	prURL        sql.NullString
+	prNumber     sql.NullInt64
+	prProvider   sql.NullString
+	prStatus     sql.NullString
+	prCheckedAt  sql.NullString
+	landedAt     sql.NullString
+	landingError sql.NullString
 }
 
 // runDerivedPhaseTables hold one row per RUN (keyed on its session uuid) and name the
@@ -1449,7 +1777,10 @@ func (p phaseState) carriesState() bool {
 		// A verdict outlives its run: a phase whose row is otherwise idle can still
 		// carry the grade of the run that produced it, and losing it on a doc rename
 		// would silently downgrade "verified" to "never verified".
-		p.verifyVerdict.Valid
+		p.verifyVerdict.Valid ||
+		// A landing outlives its run the same way: a pushed or opened phase must not
+		// fall back to "ready to land" because its doc was renamed.
+		p.landingState != "none" || p.prURL.Valid || p.landingError.Valid
 }
 
 // snapshotPhases reads every phase row of the task with its daemon-owned columns.
@@ -1460,7 +1791,10 @@ func snapshotPhases(tx *sql.Tx, taskID int64) ([]phaseState, error) {
 		SELECT id, seq, doc_path, run_state, run_session_uuid, run_started_at,
 		       run_ended_at, run_error, run_branch, run_checkboxes_before,
 		       run_checkboxes_after, activated_at, activated_board_task_id,
-		       run_start_point, verify_verdict, verify_detail, run_effort
+		       run_start_point, verify_verdict, verify_detail, run_effort,
+		       run_blocked_fingerprint,
+		       landing_state, pr_url, pr_number, pr_provider, pr_status,
+		       pr_checked_at, landed_at, landing_error
 		  FROM epic_phases
 		 WHERE workspace_task_id = ?`, taskID)
 	if err != nil {
@@ -1474,7 +1808,10 @@ func snapshotPhases(tx *sql.Tx, taskID int64) ([]phaseState, error) {
 			&p.runStartedAt, &p.runEndedAt, &p.runError, &p.runBranch,
 			&p.runCheckboxesBefore, &p.runCheckboxesAfter, &p.activatedAt,
 			&p.activatedBoardTaskID,
-			&p.runStartPoint, &p.verifyVerdict, &p.verifyDetail, &p.runEffort); err != nil {
+			&p.runStartPoint, &p.verifyVerdict, &p.verifyDetail, &p.runEffort,
+			&p.runBlockedFingerprint,
+			&p.landingState, &p.prURL, &p.prNumber, &p.prProvider, &p.prStatus,
+			&p.prCheckedAt, &p.landedAt, &p.landingError); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -1535,12 +1872,18 @@ func carryAcrossRenames(tx *sql.Tx, taskID int64, phases []epicPhase, before []p
 			   SET run_state=?, run_session_uuid=?, run_started_at=?, run_ended_at=?,
 			       run_error=?, run_branch=?, run_checkboxes_before=?,
 			       run_checkboxes_after=?, activated_at=?, activated_board_task_id=?,
-			       run_start_point=?, verify_verdict=?, verify_detail=?, run_effort=?
+			       run_start_point=?, verify_verdict=?, verify_detail=?, run_effort=?,
+			       run_blocked_fingerprint=?,
+			       landing_state=?, pr_url=?, pr_number=?, pr_provider=?, pr_status=?,
+			       pr_checked_at=?, landed_at=?, landing_error=?
 			 WHERE workspace_task_id = ? AND doc_path = ?`,
 			old.runState, old.runSessionUUID, old.runStartedAt, old.runEndedAt,
 			old.runError, old.runBranch, old.runCheckboxesBefore, old.runCheckboxesAfter,
 			old.activatedAt, old.activatedBoardTaskID,
 			old.runStartPoint, old.verifyVerdict, old.verifyDetail, old.runEffort,
+			old.runBlockedFingerprint,
+			old.landingState, old.prURL, old.prNumber, old.prProvider, old.prStatus,
+			old.prCheckedAt, old.landedAt, old.landingError,
 			taskID, dst.docPath); err != nil {
 			return nil, err
 		}

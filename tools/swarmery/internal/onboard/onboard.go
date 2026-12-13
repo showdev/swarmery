@@ -27,7 +27,7 @@ const DefaultMarketplaceRepo = "atretyak1985/swarmery"
 
 // KnownPacks is the allow-list of opt-in domain packs a project may enable
 // (core is always on). Mirrors the case guard in scripts/init.sh.
-var KnownPacks = []string{"uav-pack", "iot-pack", "web-pack", "lsp-pack", "infra-pack", "claude-eng-pack", "graft-pack", "graphify-pack", "architecture-pack", "jira-pack", "accounts-pack", "design-pack"}
+var KnownPacks = []string{"uav-pack", "iot-pack", "web-pack", "lsp-pack", "infra-pack", "claude-eng-pack", "graft-pack", "graphify-pack", "architecture-pack", "jira-pack", "accounts-pack", "design-pack", "review-pack", "swarmery-link", "guard-pack"}
 
 // marketplaceSuffix tags every swarmery plugin key in enabledPlugins
 // (e.g. "core@swarmery") — the marketplace manifest name is "swarmery".
@@ -213,6 +213,12 @@ func writeProject(claudeDir string, cfg Config, packs []string, res *Result) err
 		"stack":        map[string]any{},
 		"commitScopes": []string{},
 		"enabledPacks": packs,
+		// D-1 (proportional quality gates): a NEW project starts at `auto` — strict
+		// checks for L/XL phases, standard for the rest. Only this skeleton writes
+		// it; an existing project.json (kept or restored by attach, edited by a
+		// toggle) is never given one, so a project that predates the setting keeps
+		// resolving to off exactly as before.
+		"quality": map[string]any{"level": "auto"},
 	}
 	if err := writeJSON(path, project); err != nil {
 		return err
@@ -259,14 +265,32 @@ func statuslineSrcDir(src string) bool {
 	return err == nil && info.IsDir()
 }
 
+// slugSegment returns slug as the single path element it must be. Validate
+// and the attach path already restrict slugs to [a-z0-9-]+, but that check
+// lives in another function, so it does not guard the joins below as far as
+// a reader (or a path-injection scanner) can see. Taking filepath.Base and
+// re-checking it here makes the guarantee local: the value joined onto the
+// workspace root is the Base result, and it has no separator and no "..".
+func slugSegment(slug string) (string, error) {
+	seg := filepath.Base(slug)
+	if seg != slug || !slugRe.MatchString(seg) {
+		return "", fmt.Errorf("invalid slug %q: want one kebab-case path element", slug)
+	}
+	return seg, nil
+}
+
 func carveWorkspace(wsRoot, slug string, res *Result) error {
 	// wsRoot is the trusted base; slug is validated to [a-z0-9-]+ by Validate (and
 	// on the attach path), so it carries no path separators. Re-fence every carved
 	// dir under a cleaned wsRoot anyway as defense-in-depth: a malformed slug from
 	// any future caller can then never MkdirAll outside the workspace root. The
 	// HasPrefix guard is also the sanitizing barrier for the path-injection sink.
+	seg, err := slugSegment(slug)
+	if err != nil {
+		return err
+	}
 	cleanRoot := filepath.Clean(wsRoot)
-	base := filepath.Join(cleanRoot, slug)
+	base := filepath.Join(cleanRoot, seg)
 	dirs := []string{filepath.Join(base, "wiki")}
 	// No "plans" entry: that tree is frozen history, and scaffolding it invited
 	// planners to save where the epic scanner never looks (issue #188).
@@ -312,8 +336,12 @@ func carveWorkspace(wsRoot, slug string, res *Result) error {
 // top of this file (see the swarmery incident above: healing it worked only
 // because project 27 already existed with the right path).
 func writeCodePathOverlay(wsRoot, slug, projectDir string, res *Result) error {
+	seg, err := slugSegment(slug)
+	if err != nil {
+		return err
+	}
 	cleanRoot := filepath.Clean(wsRoot)
-	dir := filepath.Join(cleanRoot, slug, "overlay")
+	dir := filepath.Join(cleanRoot, seg, "overlay")
 	// Same re-fencing carveWorkspace documents as a per-sink invariant: a
 	// malformed slug must never MkdirAll outside the workspace root.
 	if dir != cleanRoot && !strings.HasPrefix(dir, cleanRoot+string(filepath.Separator)) {
@@ -554,6 +582,35 @@ func writeJSON(path string, v any) error {
 	data = append(data, '\n')
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
+	}
+	return nil
+}
+
+// writeBackup writes the pre-edit copy of a settings file to path+".bak",
+// private to the user (0600): settings files can hold env values and
+// credentials-bearing config, and a backup must not be readable by more users
+// than the file it copies. A .bak left by an older build is made private (or,
+// when it is a symlink, removed) BEFORE the new contents land in it, since
+// WriteFile's mode applies only to a file it creates.
+func writeBackup(path string, data []byte) error {
+	bak := path + ".bak"
+	if fi, err := os.Lstat(bak); err == nil {
+		switch {
+		case fi.Mode()&os.ModeSymlink != 0:
+			if err := os.Remove(bak); err != nil {
+				return fmt.Errorf("remove backup symlink %s: %w", bak, err)
+			}
+		case fi.Mode().Perm() != 0o600:
+			if err := os.Chmod(bak, 0o600); err != nil {
+				return fmt.Errorf("chmod backup %s: %w", bak, err)
+			}
+		}
+	}
+	if err := os.WriteFile(bak, data, 0o600); err != nil {
+		return fmt.Errorf("write backup %s: %w", bak, err)
+	}
+	if err := os.Chmod(bak, 0o600); err != nil {
+		return fmt.Errorf("chmod backup %s: %w", bak, err)
 	}
 	return nil
 }

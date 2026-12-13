@@ -49,6 +49,12 @@ type RunSpec struct {
 	// planrun guard the same case); an admitted estate adds its EstateKeys on top.
 	// "" is the common single-repo case without an estate and changes nothing.
 	SettingsFile string
+
+	// Grant is the task's pool reservation (Slots.GrantOf, set by the service on
+	// every stage), handed to runcore.Spec.Grant: the session's test-worker,
+	// memory and command-time budget is the one fixed at admission. nil — a
+	// service with no Requests seam — keeps the landed per-spawn budget.
+	Grant *runcore.Grant
 }
 
 // Run is the outcome of a completed dispatched process.
@@ -232,6 +238,10 @@ func (r ClaudeRunner) Start(ctx context.Context, spec RunSpec) (*Run, error) {
 		// 0, so the task is stamped done over an empty diff. See internal/claudeflags
 		// (knob: SWARMERY_DISPATCH_PERMISSION_MODE).
 		PermissionMode: permissionMode(spec.PermissionMode),
+		// Deny rules hold in every mode, bypassPermissions included: no remote
+		// writes, no PR/MR, no daemon API (claudeflags.AgentDenyArgs). The prompt
+		// forbids them; this enforces it for the commands a model writes.
+		ExtraArgs: claudeflags.AgentDenyArgs(0),
 		// --setting-sources project,local: skip user-level settings (global plugin
 		// stack) — headless runs don't need them; project plugins and OAuth are
 		// unaffected.
@@ -241,6 +251,8 @@ func (r ClaudeRunner) Start(ctx context.Context, spec RunSpec) (*Run, error) {
 		Resolution:      spec.Resolution,
 		SettingsFile:    spec.SettingsFile,
 		StdoutTailBytes: tailBytes,
+		// The admission grant: the session budget (env + watchdog) it fixed.
+		Grant: spec.Grant,
 		// No Timeout: the dispatcher's stage ctx owns cancellation (runStage).
 	})
 
@@ -267,11 +279,16 @@ func (r ClaudeRunner) Start(ctx context.Context, spec RunSpec) (*Run, error) {
 }
 
 // reportVerdict feeds one finished run's exit through the probe's shared
-// classifier and into the AccountVerdict hook. The combined tail exists only
-// for the duration of this call — matched, never stored.
+// classifier and into the AccountVerdict hook. The two tails exist only for the
+// duration of this call — matched, never stored. ClassifyRun reads a NON-ZERO
+// exit's last output line as an account failure line (claudeprobe.AccountFailure),
+// so a run refused because the organisation disabled subscription access, or
+// because the account is out of credits, reads as an account verdict instead of
+// an unexplained failure — which is what lets run-truth open the breaker — while
+// output that merely quotes such a line does not.
 func (r ClaudeRunner) reportVerdict(spec RunSpec, exitCode int, stdoutTail, stderrTail string) {
 	if r.AccountVerdict == nil {
 		return
 	}
-	r.AccountVerdict(spec.Resolution.Account, claudeprobe.ClassifyExit(exitCode, stdoutTail+"\n"+stderrTail))
+	r.AccountVerdict(spec.Resolution.Account, claudeprobe.ClassifyRun(exitCode, stdoutTail, stderrTail))
 }

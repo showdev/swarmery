@@ -9,13 +9,10 @@
 // The peel-one-condition-at-a-time test below is what keeps a future edit from
 // quietly widening it back to "always".
 //
-// The web app ships no committed test runner (CI is `npm run build` only, and
-// the Go coverage gate excludes web/), so this suite is dev-only. Run it with
-//   npx vitest run --environment jsdom src/workspace/task/RunLog.test.tsx
-// after fetching the runner on demand:
-//   npm i --no-save vitest jsdom @testing-library/react @testing-library/dom
+// Runs with the rest of the web suite: `npm test` (vitest, also a swarmery-ci
+// step). On its own: `npx vitest run src/workspace/task/RunLog.test.tsx`.
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '../../test/render';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BoardTask } from '../../api/types';
 import { hasRunLog, RunLog } from './RunLog';

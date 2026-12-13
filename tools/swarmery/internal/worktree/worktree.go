@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -63,6 +64,24 @@ var (
 	// branch's own tip makes that fallback report 0 commits ahead, and the branch —
 	// the only ref holding those commits — is then deleted. No base, no count.
 	ErrDetachedHead = errors.New("worktree: refusing to reclaim a branch while the repo is on a detached HEAD")
+	// ErrStartRefUnresolved: AcquireAt was handed a start ref that does not name a
+	// commit in repoRoot. Pinning a worktree is the one thing a start ref is for, so
+	// a ref that cannot be resolved is refused rather than quietly replaced by the
+	// default-branch tip — that substitution is exactly the "phase started on a tree
+	// without its dependency's work" failure an explicit start ref exists to prevent.
+	ErrStartRefUnresolved = errors.New("worktree: start ref does not resolve to a commit")
+	// ErrIncompleteCheckout: a checkout about to be handed out again has tracked
+	// files missing against its own HEAD. `git worktree remove` deletes the working
+	// tree BEFORE it drops .git/worktrees/<id>, so a remove killed part-way (the git
+	// timeout, a daemon restart) leaves a half-deleted checkout still registered on
+	// its run branch — exactly what warm reuse looks for. Handing it out ran a phase
+	// on a tree without its go.mod (2026-10-19, 222 files). Refused, never repaired
+	// or removed here: whether what is left holds work is the operator's call.
+	ErrIncompleteCheckout = errors.New("worktree: checkout is missing tracked files")
+	// ErrInvalidTaskID: the task id is not a single safe path component (see
+	// checkTaskID). Refused before git or the filesystem is touched, because the
+	// id becomes both a directory under Root and a branch name.
+	ErrInvalidTaskID = errors.New("worktree: invalid task id")
 )
 
 // staleLockAge is how old a .git/worktrees/*/index.lock must be before the
@@ -71,7 +90,17 @@ var (
 const staleLockAge = 10 * time.Minute
 
 // DefaultRoot is the base directory for worktrees when Manager.Root is empty.
-const DefaultRoot = ".swarmery/worktrees"
+// Its value is platform-specific — see root_darwin.go / root_other.go — so that
+// every caller which joins home+DefaultRoot (accounts.go, duplicates.go,
+// doctor.go, claudeacct/worktreesrc.go) picks up the right path with no change
+// of its own.
+//
+// LegacyDefaultRoot is the one-time-migration companion: the pre-Spotlight-fix
+// root (identical to DefaultRoot everywhere this phase did not change it). The
+// janitor also scans it so a worktree created before the upgrade — still
+// sitting at the old path — is still found and cleaned (see
+// Manager.LegacyRootDir).
+const LegacyDefaultRoot = ".swarmery/worktrees"
 
 // Manager owns worktree lifecycle for a set of tasks. Git is the (mockable)
 // git boundary; Root is the base dir under which per-project/per-task worktrees
@@ -116,6 +145,22 @@ func (m *Manager) RootDir() (string, error) {
 	return m.resolveRoot()
 }
 
+// LegacyRootDir is the pre-Spotlight-fix default root (LegacyDefaultRoot),
+// for a caller (the janitor) that must keep finding a worktree created before
+// the DefaultRoot migration. "" when Root is explicitly set: a caller that
+// chose its own root never used the default in the first place, so there is
+// no legacy path to reconcile.
+func (m *Manager) LegacyRootDir() (string, error) {
+	if m.Root != "" {
+		return "", nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("worktree: resolve home for legacy root: %w", err)
+	}
+	return filepath.Join(home, LegacyDefaultRoot), nil
+}
+
 // Path is the checkout Acquire derives for (projectSlug, taskID): the
 // <root>/<slug>/<taskID> join, computed WITHOUT touching git or the filesystem.
 // Acquire itself calls it, so there is exactly one derivation of this layout.
@@ -131,11 +176,38 @@ func (m *Manager) RootDir() (string, error) {
 // It answers for a path that may not exist: whether anything is there is the
 // caller's question, not this one's.
 func (m *Manager) Path(projectSlug, taskID string) (string, error) {
+	// Every Acquire entry point derives its path here, so this one check covers
+	// Acquire, AcquireAt and AcquireExisting as well.
+	if err := checkTaskID(taskID); err != nil {
+		return "", err
+	}
 	root, err := m.resolveRoot()
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(root, projectSlug, taskID), nil
+}
+
+// maxTaskIDLen bounds a task id. The daemon's own ids ("T-" + 6 chars,
+// "phase-<n>", "plan-<n>") are a small fraction of it.
+const maxTaskIDLen = 128
+
+// validTaskID is the alphabet a task id may use: it becomes one path component
+// under the worktree root and the tail of a swarm/ branch name, so no path
+// separator, no NUL, no whitespace and no other control or shell character.
+var validTaskID = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// checkTaskID refuses an id that could name anything but its own single
+// directory under <Root>/<projectSlug>: empty, ".", "..", a separator or other
+// character outside validTaskID, or longer than maxTaskIDLen.
+func checkTaskID(taskID string) error {
+	if len(taskID) > maxTaskIDLen {
+		return fmt.Errorf("%w: %d characters (max %d)", ErrInvalidTaskID, len(taskID), maxTaskIDLen)
+	}
+	if taskID == "." || taskID == ".." || !validTaskID.MatchString(taskID) {
+		return fmt.Errorf("%w: %q", ErrInvalidTaskID, taskID)
+	}
+	return nil
 }
 
 // swarmPrefix namespaces every branch this package creates. It is also the
@@ -178,7 +250,63 @@ func taskIDForBranch(branch string) string {
 //     proven mismatch, never destroy on a transient probe failure;
 //  5. stale-lock sweep before acquisition;
 //  6. (trailer format lives in trailer.go).
+//
+// It is AcquireAt with no start ref: the worktree is pinned to the repo's current
+// branch tip, which is what dispatch and planrun have always asked for.
 func (m *Manager) Acquire(repoRoot, projectSlug, taskID string) (Acquired, error) {
+	return m.AcquireAt(repoRoot, projectSlug, taskID, "")
+}
+
+// AcquireAt is Acquire with the start point chosen by the caller. startRef ""
+// keeps Acquire's behaviour exactly (the repo's current branch tip, and the same
+// git calls in the same order). A non-empty startRef — a SHA or a ref name — is
+// resolved to a commit in repoRoot and becomes the SHA `git worktree add -b` is
+// pinned to; one that does not resolve is refused (ErrStartRefUnresolved), never
+// replaced by the default tip.
+//
+// It exists for a STACKED run: a phase whose dependency's work lives on a run
+// branch that has not merged yet has to start on that branch's tip, or it builds
+// on a tree that does not contain what it depends on.
+//
+// Every invariant above holds unchanged — invariant 1 most of all: the start
+// point is still explicit and still a resolved SHA, never the ambient HEAD.
+//
+// Warm reuse (invariant 4) is the one place the two differ in what they REPORT.
+// A branch-matched worktree is handed back as it stands, so its branch was cut
+// from wherever startRef pointed when the worktree was first created, and the
+// dependency branch may have moved since. StartPoint is therefore the merge base
+// of the run branch and startRef — the commit this run's own work actually starts
+// after — not the freshly resolved tip, which the branch may not even contain.
+//
+// That difference is also the caller's signal. A StartPoint equal to the commit
+// startRef resolves to means the worktree contains it — always true for a fresh
+// one, and true for a reused one whose branch was cut at or after that commit. A
+// StartPoint that differs means a reused branch forks EARLIER and lacks whatever
+// startRef gained since; a caller that needs the tree to contain startRef must
+// compare the two and refuse (phaserun.Start does). This function does not refuse
+// on its own: it never destroys a leftover worktree, and whether an older fork
+// point is acceptable is the caller's contract, not this package's.
+func (m *Manager) AcquireAt(repoRoot, projectSlug, taskID, startRef string) (Acquired, error) {
+	return m.acquireAt(repoRoot, projectSlug, taskID, startRef, false)
+}
+
+// AcquireExisting is Acquire for a swarm/<taskID> branch that ALREADY EXISTS and
+// is to be continued as it stands: the worktree checks that branch out (`git
+// worktree add <path> <branch>`, no -b) instead of cutting a new one, so no ref is
+// ever deleted or re-created on the way — the branch and every commit on it stay
+// named throughout, whatever happens to this call. StartPoint is the branch's tip.
+//
+// Every invariant of AcquireAt holds: the repo-root guard, the stale-lock sweep, a
+// branch held by another worktree is ErrBranchBusy, a branch-matched worktree at
+// the path is warm-reused, and a foreign one is reclaimed in place. A branch that
+// does not exist is refused (ErrStartRefUnresolved) — nothing is created for it.
+func (m *Manager) AcquireExisting(repoRoot, projectSlug, taskID string) (Acquired, error) {
+	return m.acquireAt(repoRoot, projectSlug, taskID, "", true)
+}
+
+// acquireAt is AcquireAt's body; existing selects AcquireExisting's mode (the
+// branch must exist, is checked out as it stands, and its tip is the start point).
+func (m *Manager) acquireAt(repoRoot, projectSlug, taskID, startRef string, existing bool) (Acquired, error) {
 	path, err := m.Path(projectSlug, taskID)
 	if err != nil {
 		return Acquired{}, err
@@ -196,6 +324,22 @@ func (m *Manager) Acquire(repoRoot, projectSlug, taskID string) (Acquired, error
 	startSHA, err := m.resolveStartPoint(repoRoot)
 	if err != nil {
 		return Acquired{}, err
+	}
+	// An explicit start ref replaces the default tip — after the probe above, so a
+	// non-repo still fails as ErrNotARepo rather than as an unresolvable ref.
+	switch {
+	case existing:
+		// The branch's own tip — and a branch that does not resolve is refused here,
+		// before anything is touched.
+		startSHA, err = m.resolveCommit(repoRoot, "refs/heads/"+branch)
+		if err != nil {
+			return Acquired{}, err
+		}
+	case startRef != "":
+		startSHA, err = m.resolveCommit(repoRoot, startRef)
+		if err != nil {
+			return Acquired{}, err
+		}
 	}
 
 	// Invariant 5: stale-lock sweep + prune before touching worktrees.
@@ -224,6 +368,11 @@ func (m *Manager) Acquire(repoRoot, projectSlug, taskID string) (Acquired, error
 	// Invariant 4: our path already registered?
 	if reg, ok := entries.byPath(path); ok {
 		if reg.branch == branch {
+			// As-is — but never half-deleted: a killed teardown leaves exactly this
+			// registration behind (see ErrIncompleteCheckout).
+			if err := m.CheckComplete(path); err != nil {
+				return Acquired{}, err
+			}
 			// Branch-matched → warm reuse as-is. Still worth a sync pass: the
 			// project's untracked .claude/ files may have changed (or been added)
 			// since this worktree was first acquired.
@@ -232,7 +381,18 @@ func (m *Manager) Acquire(repoRoot, projectSlug, taskID string) (Acquired, error
 			// the source checkout's first install, or have had its link removed by
 			// a run that reinstalled.
 			lendDependencies(repoRoot, path)
-			return Acquired{Path: path, Branch: branch, StartPoint: startSHA}, nil
+			reused := startSHA
+			// An existing branch checked out at our path IS the branch at its tip
+			// (startSHA), so there is no fork point to report.
+			if startRef != "" && !existing {
+				// The branch predates this call, so it was not cut from startSHA as
+				// resolved NOW. Report where it actually forks from (see AcquireAt).
+				reused, err = m.mergeBase(repoRoot, branch, startSHA)
+				if err != nil {
+					return Acquired{}, err
+				}
+			}
+			return Acquired{Path: path, Branch: branch, StartPoint: reused}, nil
 		}
 		// Foreign branch / detached at our path → reclaim in place: remove then
 		// recreate below.
@@ -264,16 +424,32 @@ func (m *Manager) Acquire(repoRoot, projectSlug, taskID string) (Acquired, error
 	// path, so a failure below can leave behind a branch nothing holds — one more
 	// per retry, each of them then reported as the blocker. Whether the ref is ours
 	// to roll back is only knowable BEFORE the add.
-	branchExisted, branchProbeErr := m.branchExists(repoRoot, branch)
+	// An existing-branch add mints nothing: there is never a ref to roll back.
+	branchExisted, branchProbeErr := true, error(nil)
+	addArgs := []string{"worktree", "add", path, branch}
+	if !existing {
+		branchExisted, branchProbeErr = m.branchExists(repoRoot, branch)
+		addArgs = []string{"worktree", "add", "-b", branch, path, startSHA}
+	}
 
-	if out, err := m.Git.Run(repoRoot, "worktree", "add", "-b", branch, path, startSHA); err != nil {
-		// Roll back a ref this failed add just minted — never one that predates it
-		// (that branch may hold the only copy of a crashed run's commits).
+	// undoAdd tears down whatever this call's add left behind. The worktree goes
+	// first: `worktree add` registers the path and checks the branch out before it
+	// writes tracked files, so a kill mid-checkout leaves the branch checked out at
+	// path, and `branch -D` refuses a checked-out branch. Best-effort — an add that
+	// failed before registering anything makes the remove a harmless no-op. Then
+	// roll back a ref THIS call minted — never one that predates it (that branch
+	// may hold the only copy of a crashed run's commits).
+	undoAdd := func() {
+		_, _ = m.Git.Run(repoRoot, "worktree", "remove", "--force", path)
 		if !branchExisted && branchProbeErr == nil {
 			if minted, probeErr := m.branchExists(repoRoot, branch); probeErr == nil && minted {
 				_, _ = m.Git.Run(repoRoot, "branch", "-D", branch)
 			}
 		}
+	}
+
+	if out, err := m.Git.Run(repoRoot, addArgs...); err != nil {
+		undoAdd()
 		// Git says "already exists" for two unrelated blockers. Discriminate on the
 		// half of each message that is NOT shared, most specific first.
 		switch {
@@ -290,6 +466,13 @@ func (m *Manager) Acquire(repoRoot, projectSlug, taskID string) (Acquired, error
 			return Acquired{}, fmt.Errorf("%w: %s", ErrPathOccupied, path)
 		}
 		return Acquired{}, fmt.Errorf("worktree: add %s: %w", path, err)
+	}
+	// An add that exits 0 has nothing on disk worth keeping yet, so a tree it left
+	// incomplete — or one the probe cannot vouch for — is torn down and refused,
+	// never handed out (fail closed).
+	if err := m.CheckComplete(path); err != nil {
+		undoAdd()
+		return Acquired{}, err
 	}
 	// The worktree now has whatever repoRoot had COMMITTED — lend it whatever
 	// repoRoot has UNCOMMITTED too (issue #192), before handing it to a caller:
@@ -397,9 +580,53 @@ func (m *Manager) resolveStartPoint(repoRoot string) (string, error) {
 	return strings.TrimSpace(sha), nil
 }
 
+// resolveCommit resolves ref — a SHA or a ref name — to the commit it names in
+// repoRoot, or fails with ErrStartRefUnresolved.
+//
+// A ref beginning with "-" is refused before git sees it: the value reaches an
+// argv slot, and a recorded start point or a branch name read back from the store
+// is not something this package minted. `^{commit}` peels a tag and rejects a
+// tree or a blob, so what comes back can always be handed to `worktree add`.
+func (m *Manager) resolveCommit(repoRoot, ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" || strings.HasPrefix(ref, "-") {
+		return "", fmt.Errorf("%w: %q", ErrStartRefUnresolved, ref)
+	}
+	out, err := m.Git.Run(repoRoot, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("%w: %s: %v", ErrStartRefUnresolved, ref, err)
+	}
+	sha := strings.TrimSpace(out)
+	if sha == "" {
+		return "", fmt.Errorf("%w: %s (git answered with nothing)", ErrStartRefUnresolved, ref)
+	}
+	return sha, nil
+}
+
+// mergeBase returns the commit branch forks from relative to sha — the start
+// point of a warm-reused stacked worktree (see AcquireAt).
+func (m *Manager) mergeBase(repoRoot, branch, sha string) (string, error) {
+	out, err := m.Git.Run(repoRoot, "merge-base", "refs/heads/"+branch, sha)
+	if err != nil {
+		return "", fmt.Errorf("worktree: merge base of %s and %s: %w", branch, sha, err)
+	}
+	base := strings.TrimSpace(out)
+	if base == "" {
+		return "", fmt.Errorf("worktree: %s and %s share no history", branch, sha)
+	}
+	return base, nil
+}
+
 // Remove tears down an acquired worktree. keepBranch preserves swarm/<taskID>
 // (e.g. so its commits remain reachable for merge); otherwise the branch is
 // deleted too.
+//
+// A remove killed part-way (checkoutTimeout in git.go, a daemon restart) leaves
+// exactly the leftover ErrIncompleteCheckout describes: git deletes the working
+// tree file by file in readdir order BEFORE it drops .git/worktrees/<id>, so the
+// checkout stays registered on its branch with an intact index and only some of
+// its tracked files on disk. Every hand-out path (warm reuse, ReattachPath, the
+// verifier) refuses such a tree via CheckComplete rather than reusing it.
 func (m *Manager) Remove(repoRoot string, a Acquired, keepBranch bool) error {
 	if _, err := m.Git.Run(repoRoot, "worktree", "remove", "--force", a.Path); err != nil {
 		// A teardown that leaves the directory behind is what makes the NEXT Acquire
@@ -446,6 +673,76 @@ func (m *Manager) branchExists(repoRoot, branch string) (bool, error) {
 		return false, nil // the ref is absent — nothing to do, not an error
 	}
 	return false, fmt.Errorf("worktree: probe branch %s: %w: %s", branch, err, strings.TrimSpace(out))
+}
+
+// BranchPresent reports whether branch is still in repoRoot, as a local branch
+// (refs/heads/<branch>) or as its remote-tracking ref (refs/remotes/origin/<branch>).
+// Local only, no fetch: a branch pushed and deleted on the host but still tracked
+// here counts as present, which errs on the side of "not landed yet". Like
+// branchExists it tells "absent" from "git could not answer".
+func (m *Manager) BranchPresent(repoRoot, branch string) (bool, error) {
+	if ok, err := m.branchExists(repoRoot, branch); err != nil || ok {
+		return ok, err
+	}
+	out, err := m.Git.Run(repoRoot, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+branch)
+	if err == nil {
+		return true, nil
+	}
+	if strings.TrimSpace(out) == "" {
+		return false, nil
+	}
+	return false, fmt.Errorf("worktree: probe branch origin/%s: %w: %s", branch, err, strings.TrimSpace(out))
+}
+
+// BranchTip returns the commit refs/heads/<branch> points at in repoRoot, or ""
+// with a nil error when the local branch does not exist. A caller about to
+// force-delete the branch reads this first, so the log line it writes still
+// names the commit after the ref is gone.
+func (m *Manager) BranchTip(repoRoot, branch string) (string, error) {
+	out, err := m.Git.Run(repoRoot, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
+	if err == nil {
+		return strings.TrimSpace(out), nil
+	}
+	if strings.TrimSpace(out) == "" {
+		return "", nil // the ref is absent — nothing to tip, not an error
+	}
+	return "", fmt.Errorf("worktree: resolve tip of %s: %w: %s", branch, err, strings.TrimSpace(out))
+}
+
+// ArchiveRef writes ref at the tip of refs/heads/<branch> in repoRoot, create-only
+// (`git update-ref <ref> <tip> ""`: the empty old value makes git refuse a ref
+// that already exists), and returns that tip. A caller about to discard the
+// branch calls it first, so the commits stay reachable after the delete. A
+// branch that is not there has nothing to archive: ("", nil), no ref written.
+func (m *Manager) ArchiveRef(repoRoot, branch, ref string) (tip string, err error) {
+	if !strings.HasPrefix(ref, "refs/") {
+		return "", fmt.Errorf("worktree: archive ref %q: not under refs/", ref)
+	}
+	tip, err = m.BranchTip(repoRoot, branch)
+	if err != nil || tip == "" {
+		return "", err
+	}
+	if out, err := m.Git.Run(repoRoot, "update-ref", ref, tip, ""); err != nil {
+		return "", fmt.Errorf("worktree: archive %s as %s: %w: %s", branch, ref, err, strings.TrimSpace(out))
+	}
+	return tip, nil
+}
+
+// ListRefs lists the full names of the refs under prefix in repoRoot, in git's
+// (sorted) order. A prefix ending in "/" matches whole path components, so
+// refs/x/phase-1/ never matches refs/x/phase-12/…
+func (m *Manager) ListRefs(repoRoot, prefix string) ([]string, error) {
+	out, err := m.Git.Run(repoRoot, "for-each-ref", "--format=%(refname)", prefix)
+	if err != nil {
+		return nil, fmt.Errorf("worktree: list refs %s: %w: %s", prefix, err, strings.TrimSpace(out))
+	}
+	refs := []string{}
+	for _, line := range strings.Split(out, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			refs = append(refs, line)
+		}
+	}
+	return refs, nil
 }
 
 // checkBranchReclaimable reports whether branch exists and is safe to delete:
@@ -514,9 +811,27 @@ func (m *Manager) ownsWorktreePath(p, taskID string) bool {
 	return samePath(filepath.Dir(filepath.Dir(p)), root)
 }
 
+// ownsLegacyWorktreePath is ownsWorktreePath against LegacyRootDir: a checkout
+// this manager cut at <legacy root>/<slug>/<taskID> before DefaultRoot moved.
+// false when there is no legacy root (Root set explicitly).
+func (m *Manager) ownsLegacyWorktreePath(p, taskID string) bool {
+	legacy, err := m.LegacyRootDir()
+	if err != nil || legacy == "" {
+		return false
+	}
+	p = filepath.Clean(p)
+	if filepath.Base(p) != taskID {
+		return false
+	}
+	return samePath(filepath.Dir(filepath.Dir(p)), legacy)
+}
+
 // OwnCheckoutOf reports the worktree path holding branch when that worktree is
-// one THIS manager created for the branch's own task (<Root>/<slug>/<taskID>),
-// and ok=false otherwise — no such checkout, a foreign one, or git unreadable.
+// one THIS manager created for the branch's own task (<Root>/<slug>/<taskID>,
+// or the same layout under LegacyRootDir — a checkout cut before the root
+// moved is still this manager's, and a merged phase's leftover there would
+// otherwise hold its branch forever), and ok=false otherwise — no such
+// checkout, a foreign one, or git unreadable.
 //
 // It exists for the READ-ONLY diagnosis side. A branch with commits means two very
 // different things: a crash leftover checked out at the run's own path retries
@@ -540,7 +855,7 @@ func (m *Manager) OwnCheckoutOf(repoRoot, branch string) (string, bool) {
 		return "", false
 	}
 	path, ok := parseWorktreeList(list).pathForBranch(branch)
-	if !ok || !m.ownsWorktreePath(path, taskID) {
+	if !ok || !(m.ownsWorktreePath(path, taskID) || m.ownsLegacyWorktreePath(path, taskID)) {
 		return "", false
 	}
 	return path, true
@@ -584,7 +899,42 @@ func (m *Manager) reclaimBase(repoRoot string) (string, error) {
 // never existed, or is still checked out in THIS task's own worktree — the crash
 // leftover Acquire recovers by warm reuse, where there is nothing to reclaim and the
 // commits (if any) are continued rather than reported as blocking.
+//
+// It is ReclaimEmptyBranchAt with no recorded start point.
 func (m *Manager) ReclaimEmptyBranch(repoRoot, branch string) (int, error) {
+	return m.ReclaimEmptyBranchAt(repoRoot, branch, "")
+}
+
+// ReclaimEmptyBranchAt is ReclaimEmptyBranch for a branch that may have been
+// STACKED: baseRef is the start point the run recorded when it cut the branch
+// (AcquireAt's StartPoint). baseRef "" is ReclaimEmptyBranch exactly — the same
+// git calls in the same order.
+//
+// Why it is needed: a branch stacked on an unmerged dependency branch carries
+// that dependency's commits. Measured against the repo's base branch alone, a
+// stacked branch with NO commits of its own reads as "N commits ahead" — N being
+// the dependency's — and the caller refuses the retry as a dirty branch the
+// operator is then asked to merge or delete, when it holds none of this run's
+// work at all.
+//
+// What is counted: the commits on branch reachable from NEITHER the repo's base
+// branch tip NOR baseRef — this run's own, unmerged work. Both exclusions are
+// load bearing, and counting `baseRef..branch` alone would be wrong in the other
+// direction: a run whose commits have since merged into the base branch would
+// count them again (they are not reachable from the old start point) and a
+// finished, merged phase could never be re-run.
+//
+// The exclusion can only ever LOWER the count relative to ReclaimEmptyBranch,
+// and only by commits the recorded start point already reaches — commits that
+// belong to whatever the branch was stacked on, not to this branch. A baseRef
+// that no longer resolves (the dependency branch was deleted and its objects
+// collected) is dropped, which leaves the base-branch count: the larger number,
+// and so the refusing rather than the deleting direction.
+//
+// A detached HEAD is still refused (ErrDetachedHead) even though baseRef names a
+// base of its own: the base-branch half of the measurement has nothing to
+// measure against, and "no base, no count, no delete" is not relaxed here.
+func (m *Manager) ReclaimEmptyBranchAt(repoRoot, branch, baseRef string) (int, error) {
 	exists, err := m.checkBranchReclaimable(repoRoot, branch, true /* reuseOwn */)
 	if err != nil {
 		return 0, err
@@ -596,7 +946,15 @@ func (m *Manager) ReclaimEmptyBranch(repoRoot, branch string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	out, err := m.Git.Run(repoRoot, "rev-list", "--count", base+"..refs/heads/"+branch)
+	countArgs := []string{"rev-list", "--count", base + "..refs/heads/" + branch}
+	if baseRef != "" {
+		// Best-effort by design: an unresolvable start point falls back to the
+		// base-branch count above (see the doc comment for why that is safe).
+		if start, startErr := m.resolveCommit(repoRoot, baseRef); startErr == nil && start != base {
+			countArgs = []string{"rev-list", "--count", "refs/heads/" + branch, "^" + base, "^" + start}
+		}
+	}
+	out, err := m.Git.Run(repoRoot, countArgs...)
 	if err != nil {
 		return 0, fmt.Errorf("worktree: count commits on %s: %w", branch, err)
 	}

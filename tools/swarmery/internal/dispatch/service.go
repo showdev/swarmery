@@ -15,10 +15,12 @@ import (
 
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/claudeacct"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/playbooks"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/poolcfg"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/procwatch"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/repopath"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/runcore"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/runsettings"
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/settings"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/taskdir"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/worktree"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/wsingest"
@@ -92,12 +94,29 @@ type Service struct {
 	// daemon replaces it with the one instance all three engines hold.
 	Slots *runcore.Slots
 
+	// Requests sizes one admission from the live resource settings
+	// (poolcfg.Snapshot.Request, wired by the daemon): the share of the pool a
+	// board run reserves and the budget its session is told. A board run is
+	// kind "default". nil — every unit test that never wires it — admits through
+	// Slots.TryAcquire at the pool's default share, and the spawn carries no
+	// grant (the landed per-spawn budget), exactly as before the pool existed.
+	Requests func(kind string, override *runcore.Share) runcore.Request
+
 	// QuotaCheck is the account-quota admission gate (runcore.CheckQuota): a
 	// card whose account has a fresh reading below the floor stays in Todo, the
 	// same posture as a full pool. nil ⇒ runcore.CheckQuota. Test seam, like UUID.
 	QuotaCheck runcore.QuotaCheckFunc
 
-	scheduling atomic.Bool // re-entrance guard: overlapping Schedule passes skip
+	// AccountCheck is the account circuit-breaker gate (runcore.CheckAccount),
+	// run right after QuotaCheck: a card whose account cannot run (its breaker is
+	// open) stays in Todo. nil ⇒ runcore.CheckAccount. Test seam, like QuotaCheck.
+	AccountCheck runcore.AccountCheckFunc
+
+	scheduling atomic.Bool // re-entrance guard: one admission pass at a time
+	// rerun records a poke that arrived while another pass held the guard. That
+	// pass may already have loaded its candidates and cannot see the poker's
+	// writes, so it loops once more instead of the poke being dropped.
+	rerun atomic.Bool
 }
 
 // NewService builds a dispatcher. The caller wires DB, Cfg, Run (ClaudeRunner),
@@ -105,10 +124,11 @@ type Service struct {
 func NewService(db *sql.DB, cfg Config, r Runner, wt WorktreeManager) *Service {
 	return &Service{
 		DB: db, Cfg: cfg, Run: r, Wt: wt,
-		UUID:       runcore.NewUUID,
-		now:        time.Now,
-		Slots:      runcore.NewSlots(0),
-		QuotaCheck: runcore.CheckQuota,
+		UUID:         runcore.NewUUID,
+		now:          time.Now,
+		Slots:        runcore.NewSlots(0),
+		QuotaCheck:   runcore.CheckQuota,
+		AccountCheck: runcore.CheckAccount,
 	}
 }
 
@@ -160,9 +180,58 @@ func (s *Service) slotKey(id int64) string { return runcore.SlotKey(Engine, id) 
 // runcore.ErrBusy means this task is already running (a duplicate); ErrNoSlot
 // means the pool is full and the candidate should be retried next pass. Neither
 // is a terminal state for the row.
+//
+// The uuid does not exist yet — admit mints it only after the worktree is
+// acquired — so the slot is claimed with none and admit binds it (BindUUID).
 func (s *Service) markActive(id int64) error {
-	_, err := s.Slots.TryAcquire(s.slotKey(id), "", nil)
+	key := s.slotKey(id)
+	if s.Requests == nil {
+		_, err := s.Slots.TryAcquire(key, "", nil)
+		return err
+	}
+	req := s.poolRequest()
+	req.Key = key
+	// Reject, not queue (README A-6): a refusal is answered at once, for the
+	// reason runcore.Slots.TryAcquire's comment gives; the next pass retries.
+	_, _, err := s.Slots.Reserve(req)
 	return err
+}
+
+// poolKind is the profile a board run reserves: the default share.
+const poolKind = poolcfg.KindDefault
+
+// poolRequest is a board run's admission request, without a key. With no
+// Requests seam it is the shape TryAcquire reserves (a session from the cap at
+// the pool's default share) — an approximation only the advisory pre-check
+// reads, since markActive then admits through TryAcquire itself.
+func (s *Service) poolRequest() runcore.Request {
+	if s.Requests == nil {
+		return runcore.Request{Kind: runcore.KindDefault, CountsCap: true, Source: runcore.SourceDefault}
+	}
+	return s.Requests(poolKind, nil)
+}
+
+// bindUUID records a freshly minted session uuid on the task's grant — the
+// first stage's at admission, every later stage's as it is minted — so the
+// pool's holder (and its ledger row) names the session actually running.
+func (s *Service) bindUUID(id int64, uuid string) {
+	s.Slots.BindUUID(s.slotKey(id), uuid)
+}
+
+// spawnGrant is the grant a stage's spawn carries (runcore.Spec.Grant): the
+// task's reservation, read after its uuid was bound. nil without a Requests
+// seam: a TryAcquire grant records no budget, and reading its zeros as a
+// budget would switch every rule off for the session — that spawn keeps the
+// landed per-spawn resolution instead, the case runcore's adoptedBudget mirrors.
+func (s *Service) spawnGrant(id int64) *runcore.Grant {
+	if s.Requests == nil {
+		return nil
+	}
+	g, ok := s.Slots.GrantOf(s.slotKey(id))
+	if !ok {
+		return nil
+	}
+	return &g
 }
 
 func (s *Service) clearActive(id int64) {
@@ -191,10 +260,20 @@ func (s *Service) activeCount() int {
 
 // Poke requests a scheduling pass. Called from the event fast-path (task
 // created, moved to todo, unpaused, run exit, pause toggle, dependency
-// completion). Non-blocking: it runs Schedule inline (Schedule is itself
-// re-entrance-guarded, so concurrent Pokes coalesce). The api layer calls this
-// from request handlers — cheap enough to run synchronously (one indexed query
-// + a bounded admission loop).
+// completion). It runs Schedule inline — a caller that must not wait pokes from
+// a goroutine — and Schedule is re-entrance-guarded, so concurrent Pokes
+// coalesce: a Poke that overlaps a running pass is not dropped, it makes that
+// pass run one follow-up pass before it returns. Its cost is one indexed
+// query plus a bounded admission loop — and, since the account gate, at most
+// ONE account pre-flight probe per account per SWARMERY_PREFLIGHT_TTL (15m by
+// default) inside that loop. A pass that lands on a stale verdict therefore
+// blocks for the probe: a few seconds normally (`claude auth status`, then a
+// one-turn ping), capped at runcore's 90s pre-flight timeout when the CLI
+// hangs; every other pass inside the TTL reads the stored verdict and spawns
+// nothing. A probe that cannot answer is remembered for one TTL too, so a
+// machine with no CLI does not pay the timeout on every pass. That wait is why
+// the api layer pokes from a goroutine (api.pokeDispatch), never inline in a
+// request handler.
 func (s *Service) Poke() {
 	s.Schedule()
 }
@@ -217,15 +296,35 @@ func (s *Service) StartScheduler(ctx context.Context) {
 	}
 }
 
-// Schedule runs one admission pass: pick eligible Todo tasks in priority order
+// Schedule runs admission passes: pick eligible Todo tasks in priority order
 // and admit as many as the gates allow. Re-entrance-guarded — an overlapping
-// call (concurrent Poke + tick) returns immediately.
+// call (concurrent Poke + tick, two runs finishing together) returns at once,
+// but it is not dropped: it sets rerun, and the call holding the guard runs one
+// more pass after its current one, so the poker's writes are seen. Any number
+// of overlapping calls coalesce into that one follow-up pass.
+//
+// The guard is released between passes and re-acquired by CAS, so a poke that
+// lands after the rerun check simply wins the guard itself.
 func (s *Service) Schedule() {
-	if !s.scheduling.CompareAndSwap(false, true) {
-		return // a pass is already running; it will observe our writes
+	for {
+		if !s.scheduling.CompareAndSwap(false, true) {
+			s.rerun.Store(true) // the running pass will loop once more
+			return
+		}
+		s.rerun.Store(false)
+		s.schedulePass()
+		s.scheduling.Store(false)
+		if !s.rerun.Load() {
+			return
+		}
 	}
-	defer s.scheduling.Store(false)
+}
 
+// schedulePass is one admission pass; Schedule owns the guard around it. Nothing
+// reachable from here may call Poke or Schedule synchronously — a pass that pokes
+// itself would make Schedule's rerun loop spin. A spawned run's exitRun pokes from
+// the run goroutine, which is the only way a pass's work asks for another pass.
+func (s *Service) schedulePass() {
 	// Gate 1: kill-switch / global pause.
 	if !s.Cfg.Enabled || s.isPaused("global") {
 		return
@@ -281,11 +380,15 @@ func (s *Service) Schedule() {
 			break // no point scanning further this pass
 		}
 		// Gate: the daemon-wide run budget, shared with phase and plan runs. A board
-		// run is bounded by min(MaxConcurrent, free slots): with a free pool this is
-		// exactly the old behaviour, and while a plan run holds the machine the board
-		// waits instead of piling on. Advisory — the TryAcquire inside admit is the
-		// race-free authority — so winning this check cannot admit past the budget.
-		if s.Slots.Count() >= s.Slots.Max() {
+		// run is bounded by min(MaxConcurrent, what the pool can still grant): with a
+		// free pool this is exactly the old behaviour, and while a plan run holds the
+		// machine the board waits instead of piling on. Advisory — the Reserve inside
+		// admit is the race-free authority — so winning this check cannot admit past
+		// the budget. Every board run asks for the same share, so one that does not
+		// fit now fits for no later candidate either: break. The request carries no
+		// key, so a held key never reads as a full pool here — the same-task gate
+		// below answers that case.
+		if !s.Slots.CanAdmit(s.poolRequest()) {
 			break
 		}
 		// Gate: same-task single-flight (Acquire is idempotent for a live task,
@@ -552,15 +655,16 @@ const depBlockPrefix = "blocked by dependency "
 // this gate does not have and must not be replaced by "waiting on a dependency",
 // which would read as benign. Every scheduling pass re-evaluates the same blocked
 // card, so without the prefix check the gate would overwrite such an error within
-// seconds of it being written. A quota-wait stamp is the one foreign message it
-// may replace: both are benign holds, and a dependency block outlasts a quota
-// window, so the stale quota text must not hide it.
+// seconds of it being written. The two account holds (a quota-wait stamp, an
+// account-pause stamp) are the foreign messages it may replace: all three are
+// benign holds, and a dependency block outlasts a quota window or a paused
+// account, so stale account text must not hide it.
 func (s *Service) recordDepBlock(id int64, b DepBlocker) {
 	msg := depBlockPrefix + b.String()
 	if _, err := s.DB.Exec(`
 		UPDATE tasks SET dispatch_error=?
-		 WHERE id=? AND (dispatch_error IS NULL OR dispatch_error='' OR dispatch_error LIKE ? OR dispatch_error LIKE ?)`,
-		msg, id, depBlockPrefix+"%", quotaWaitPrefix+"%"); err != nil {
+		 WHERE id=? AND (dispatch_error IS NULL OR dispatch_error='' OR dispatch_error LIKE ? OR dispatch_error LIKE ? OR dispatch_error LIKE ?)`,
+		msg, id, depBlockPrefix+"%", quotaWaitPrefix+"%", breakerWaitPrefix+"%"); err != nil {
 		log.Printf("error: dispatch: record dep block (task %d): %v", id, err)
 	}
 }
@@ -576,14 +680,36 @@ const quotaWaitPrefix = "waiting on quota: "
 // message, never a real failure. The row is written, and the board nudged, only
 // when the text actually changes — the gate runs on every scheduling pass.
 func (s *Service) recordQuotaWait(id int64, refusal error) {
-	msg := quotaWaitPrefix + refusal.Error()
+	s.recordHold(id, quotaWaitPrefix+refusal.Error(), "quota wait")
+}
+
+// breakerWaitPrefix marks a dispatch_error the account-breaker gate wrote — the
+// third benign hold, beside depBlockPrefix and quotaWaitPrefix: the card is not
+// broken, its ACCOUNT is, and the text after the prefix is
+// runcore.AccountBreakerError (account, kind, fixed reason, since when, and the
+// reset time of a quota opening).
+const breakerWaitPrefix = "account paused: "
+
+// recordBreakerWait stamps why a card is held back by its account's open
+// breaker. Same guard as recordQuotaWait.
+func (s *Service) recordBreakerWait(id int64, refusal error) {
+	s.recordHold(id, breakerWaitPrefix+refusal.Error(), "account pause")
+}
+
+// recordHold writes one of the two account holds (quota wait, account pause)
+// onto the row. It only ever overwrites nothing, its own previous message, or
+// the OTHER account hold — both are benign and about the same account, so
+// whichever gate refused last is the current reason — and never a real failure.
+// The row is written, and the board nudged, only when the text actually changes:
+// the gates run on every scheduling pass.
+func (s *Service) recordHold(id int64, msg, what string) {
 	res, err := s.DB.Exec(`
 		UPDATE tasks SET dispatch_error=?
 		 WHERE id=? AND dispatch_error IS NOT ?
-		   AND (dispatch_error IS NULL OR dispatch_error='' OR dispatch_error LIKE ?)`,
-		msg, id, msg, quotaWaitPrefix+"%")
+		   AND (dispatch_error IS NULL OR dispatch_error='' OR dispatch_error LIKE ? OR dispatch_error LIKE ?)`,
+		msg, id, msg, quotaWaitPrefix+"%", breakerWaitPrefix+"%")
 	if err != nil {
-		log.Printf("error: dispatch: record quota wait (task %d): %v", id, err)
+		log.Printf("error: dispatch: record %s (task %d): %v", what, id, err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
@@ -768,6 +894,24 @@ func (s *Service) admit(c candidate) bool {
 		// Any other failure of the check is UNKNOWN, and unknown admits.
 		log.Printf("warning: dispatch: task=%d quota check failed, admitting: %v", c.ID, err)
 	}
+	// Gate: the account's circuit breaker. Same place and same posture as the
+	// quota gate — before the slot, the card stays in Todo — for an account that
+	// cannot run at all: its login is gone, its access was refused, it hit a usage
+	// limit. Surfaced the same two ways: a breakerWaitPrefix dispatch_error the
+	// board renders, and ONE account_breaker run event per opening. The check may
+	// first probe the account (once per account per SWARMERY_PREFLIGHT_TTL,
+	// single-flighted across the cards of one pass).
+	if err := runcore.CheckAccountWith(context.Background(), s.AccountCheck, s.DB, resolution, time.Now()); err != nil {
+		if errors.Is(err, runcore.ErrAccountBreaker) {
+			s.recordBreakerWait(c.ID, err)
+			if runcore.RecordBreakerWait(s.DB, Engine, c.ID, err, s.clock()) {
+				log.Printf("dispatch: task=%d held: %v", c.ID, err)
+			}
+			return false
+		}
+		// Any other failure of the check is UNKNOWN, and unknown admits.
+		log.Printf("warning: dispatch: task=%d account check failed, admitting: %v", c.ID, err)
+	}
 	if err := s.markActive(c.ID); err != nil {
 		log.Printf("dispatch: task=%d not admitted: %v", c.ID, err)
 		return false
@@ -788,6 +932,7 @@ func (s *Service) admit(c candidate) bool {
 	}
 
 	uuid := s.UUID()
+	s.bindUUID(c.ID, uuid)
 
 	// Guarded CAS: only move a row that is STILL todo (a concurrent PATCH could
 	// have moved/paused it since candidates() read). On 0 rows affected, back off.
@@ -899,7 +1044,7 @@ const microPlansEnv = "SWARMERY_MICRO_PLANS"
 // Default ON: the honesty contract is the point of the feature, and an operator who
 // wants the old behaviour has to ask for it.
 func microPlansEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(microPlansEnv))) {
+	switch strings.ToLower(strings.TrimSpace(settings.Getenv(microPlansEnv))) {
 	case "0", "false", "off", "no":
 		return false
 	}
@@ -1124,7 +1269,10 @@ func (s *Service) failAdmission(id int64, msg string) {
 // behavior is byte-for-byte the pre-playbook runAndHandle: link → sentinel →
 // exit-code routing → pokeVerify.
 func (s *Service) runPlaybook(c candidate, acq worktree.Acquired, pb resolvedPlaybook, firstUUID, taskDoc, repoRoot string, resolution claudeacct.Resolution) {
-	defer s.clearActive(c.ID)
+	// FIRST defer, so it runs LAST — after returnRunOutput below. It is the one
+	// place every exit path frees the slot and then pokes, in that order: a poke
+	// sent while the slot is still held starts a pass that sees a full board.
+	defer s.exitRun(c.ID)
 
 	// Lend the card's micro-plan doc INTO the worktree and quote it by its
 	// relative path: the contract's first line makes this worktree the agent's
@@ -1183,6 +1331,7 @@ func (s *Service) runPlaybook(c candidate, acq worktree.Acquired, pb resolvedPla
 		uuid := firstUUID
 		if i > 0 {
 			uuid = s.UUID()
+			s.bindUUID(c.ID, uuid)
 		}
 
 		// Render this stage's body with the per-run var map, then append the
@@ -1219,10 +1368,13 @@ func (s *Service) runPlaybook(c candidate, acq worktree.Acquired, pb resolvedPla
 		// chain gets it ("" ⇒ the runner falls back to the global knob) — and for
 		// the effort: the router's pick when active, else "" so the runner resolves
 		// SWARMERY_DISPATCH_EFFORT → DefaultEffort exactly as before.
+		//
+		// Every stage spawns under the task's ONE reservation: the grant admit
+		// reserved, read after this stage's uuid was bound to it.
 		spec := RunSpec{Prompt: prompt, SessionUUID: uuid, Cwd: acq.Path, Model: model,
 			Effort: stageEffort(pb),
 			Agent:  c.Agent.String, Resolution: resolution, PermissionMode: pb.permissionMode,
-			SettingsFile: settingsFile}
+			SettingsFile: settingsFile, Grant: s.spawnGrant(c.ID)}
 
 		run, err := s.runStage(spec)
 		if err != nil {
@@ -1230,7 +1382,6 @@ func (s *Service) runPlaybook(c candidate, acq worktree.Acquired, pb resolvedPla
 			// stop; keep the worktree for inspection. Name the stage on a multi-stage
 			// playbook so the error points at where the chain broke.
 			s.finishError(c.ID, s.stageErr(stages, st.name, "runner start: "+err.Error()))
-			s.Poke()
 			return
 		}
 
@@ -1265,11 +1416,10 @@ func (s *Service) runPlaybook(c candidate, acq worktree.Acquired, pb resolvedPla
 			// TestDoneSentinelPokesVerifyBeforeWorktreeCleared.
 			s.pokeVerify(c.ID)
 			s.finishDone(c, sentinel.Line)
-			s.Poke() // a completed task may unblock dependents (FN-3895)
+			// exitRun's poke: a completed task may unblock dependents (FN-3895)
 			return
 		case "blocked":
 			s.finishBlocked(c.ID, sentinel.Line)
-			s.Poke()
 			return
 		}
 
@@ -1279,7 +1429,6 @@ func (s *Service) runPlaybook(c candidate, acq worktree.Acquired, pb resolvedPla
 			// kept for review). Verification is NOT poked — the work is incomplete.
 			if run.ExitCode != 0 {
 				s.finishReview(c.ID, s.stageErr(stages, st.name, stageExitMsg(run, s.Cfg.RunTimeout)))
-				s.Poke()
 				return
 			}
 			// Carry this stage's last assistant text into the next stage as
@@ -1297,10 +1446,13 @@ func (s *Service) runPlaybook(c candidate, acq worktree.Acquired, pb resolvedPla
 		// nothing gradeable). The verifier resolves this task's playbook verify knob
 		// itself (strict/normal/off) from the tasks.playbook column at grade time.
 		s.pokeVerify(c.ID)
-		s.Poke()
 		return
 	}
 }
+
+// exitRun frees the run's slot and only then asks for a scheduling pass, so
+// the pass sees the capacity this run just gave back.
+func (s *Service) exitRun(id int64) { s.clearActive(id); s.Poke() }
 
 // runStage runs one stage's headless process to completion, bounded by the
 // per-run timeout, and returns its Run (a timeout is an outcome, not an error).
@@ -1409,8 +1561,9 @@ func (s *Service) finishReview(id int64, errMsg string) {
 func (s *Service) finishError(id int64, errMsg string) { s.finishReview(id, errMsg) }
 
 // finishDone moves a sentinel-done task straight to done, records the sentinel
-// line as result_note, and removes the worktree (no review needed — the model
-// declared no change).
+// line as result_note, closes the card's micro-plan with that line as evidence
+// (recordSentinelEvidence + TickCardMicroPlan), and removes the worktree (no
+// review needed — the model declared no change).
 func (s *Service) finishDone(c candidate, line string) {
 	var branch, wtpath sql.NullString
 	_ = s.DB.QueryRow(`SELECT branch, worktree_path FROM tasks WHERE id=?`, c.ID).
@@ -1423,6 +1576,10 @@ func (s *Service) finishDone(c candidate, line string) {
 		log.Printf("error: dispatch: finish done (task %d): %v", c.ID, err)
 		return
 	}
+	// The card's own micro-plan gets its evidence BEFORE the ticks: a no-change
+	// close is only honest with the reason written down, and TickCardMicroPlan
+	// refuses a blank report.
+	doc := s.recordSentinelEvidence(c.ID, wtpath.String, line)
 	// Board says done — check the phase doc's remaining acceptance boxes so plan
 	// progress follows (a sentinel exit like PREMISE STALE never touched the doc).
 	if n, err := wsingest.TickPhaseChecklist(s.DB, c.ID); err != nil {
@@ -1430,8 +1587,61 @@ func (s *Service) finishDone(c candidate, line string) {
 	} else if n > 0 {
 		log.Printf("dispatch: task %d done — ticked %d phase checkbox(es)", c.ID, n)
 	}
+	if n, err := wsingest.TickCardMicroPlan(s.DB, c.ID); err != nil {
+		log.Printf("warn: dispatch: tick card micro-plan (task %d): %v", c.ID, err)
+	} else if n > 0 {
+		log.Printf("dispatch: task %d done — ticked %d micro-plan checkbox(es)", c.ID, n)
+	}
+	// Keep the lent copy in step with what was just written: runPlaybook's deferred
+	// returnRunOutput copies it back over the workspace doc, and a worktree whose
+	// removal failed would otherwise hand back the pre-tick text and erase both the
+	// evidence and the ticks. A torn-down worktree holds no copy (a no-op).
+	if doc != "" && wtpath.String != "" {
+		if _, err := worktree.RelendPlanDoc(wtpath.String, doc); err != nil {
+			log.Printf("warn: dispatch: relend micro-plan (task %d): %v", c.ID, err)
+		}
+	}
 	s.removeWorktree(s.resolvedRepoRoot(c.ProjectPath, c.WorkspaceRoot, wtpath.String), wtpath.String, branch.String)
 	s.notify(c.ID)
+}
+
+// recordSentinelEvidence writes a no-change sentinel into the card micro-plan's
+// Completion Report when the executor left it blank, and returns the doc path
+// ("" when the card has no micro-plan).
+//
+// The lent copy is brought home FIRST: finishDone runs before runPlaybook's
+// deferred returnRunOutput and removes the worktree, so without this an executor
+// that ticked boxes or wrote its own report in the lent copy would lose both —
+// and the sentinel line would then stand in for a report that was written. Its
+// report wins; the sentinel line is the fallback for the common case where a
+// PREMISE STALE / NO-OP / DUPLICATE exit never touched the doc.
+func (s *Service) recordSentinelEvidence(id int64, wtPath, line string) string {
+	doc, err := wsingest.CardMicroPlanDoc(s.DB, id)
+	if err != nil {
+		log.Printf("warn: dispatch: resolve card micro-plan (task %d): %v", id, err)
+		return ""
+	}
+	if doc == "" {
+		return ""
+	}
+	if wtPath != "" {
+		worktree.ReturnPlanDocLogged(fmt.Sprintf("dispatch task=%d (done)", id),
+			wtPath, worktree.LentPlanDocRel(doc), doc)
+	}
+	blank, err := wsingest.CompletionReportBlank(doc)
+	if err != nil {
+		log.Printf("warn: dispatch: read card micro-plan report (task %d): %v", id, err)
+		return doc
+	}
+	if !blank {
+		return doc
+	}
+	evidence := "**Outcome: closed without a commit** — the executor ended with `" +
+		strings.TrimSpace(line) + "`."
+	if err := wsingest.AppendCompletionReport(doc, evidence); err != nil {
+		log.Printf("warn: dispatch: write sentinel evidence (task %d): %v", id, err)
+	}
+	return doc
 }
 
 // finishBlocked routes a BLOCKED sentinel back to todo + paused with the line as
@@ -1860,8 +2070,11 @@ type Status struct {
 	FreeSlots     int      `json:"freeSlots"`    // maxConcurrent - activeRuns (>=0)
 	PausedScopes  []string `json:"pausedScopes"` // every currently-paused scope
 
-	// MaxRuns/RunsInFlight/RunSlots describe the DAEMON-WIDE budget
-	// (SWARMERY_MAX_RUNS), which board, phase and plan runs share. Without them the
+	// MaxRuns/RunsInFlight/RunSlots describe the DAEMON-WIDE budget (the session
+	// cap in force: the stored sessions.max, else SWARMERY_MAX_RUNS, else 4 — read
+	// live, so a settings change shows on the next poll), which board, phase and
+	// plan runs share; RunSlots carries each holder's kind and share of the pool
+	// (GET /api/resource-pool has the whole pool). Without them the
 	// board's own numbers explain nothing when admission stalls: activeRuns 0 and
 	// freeSlots 2 while nothing starts is exactly what a machine full of phase runs
 	// looks like from here. RunSlots lists every holder so the answer is visible

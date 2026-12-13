@@ -1,6 +1,5 @@
-// Run with:
-//   npx vitest run src/lib/sessionModelChip.test.ts
-// (vitest is fetched on demand; it is intentionally NOT a committed dependency.)
+// Runs with the rest of the web suite: `npm test` (vitest, also a swarmery-ci
+// step). On its own: `npx vitest run src/lib/sessionModelChip.test.ts`.
 //
 // The bug pinned here is a SILENT one: modelLast/modelChanged rode the session
 // DTO with no reader, so a session an Opus 5.5 safeguard moved onto an older
@@ -74,5 +73,11 @@ describe('modelShortName', () => {
     expect(modelShortName('claude-opus-5-5')).toBe('opus');
     expect(modelShortName('claude-opus-5-5[1m]')).toBe('opus');
     expect(modelShortName('claude-opus-4-1')).toBe('claude-opus-4-1');
+  });
+
+  it('knows the current fable and keeps the previous one for history', () => {
+    expect(modelShortName('claude-fable-5-2')).toBe('fable');
+    expect(modelShortName('claude-fable-5-2[1m]')).toBe('fable');
+    expect(modelShortName('claude-fable-5-1')).toBe('fable');
   });
 });

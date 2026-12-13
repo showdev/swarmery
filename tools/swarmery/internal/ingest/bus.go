@@ -33,6 +33,26 @@ const (
 	// SWARMERY_SURPRISE_NOTIFY (at most once per run). Carries TaskID (the
 	// workspace task) + PhaseID; the WS layer hydrates the stored score.
 	NotePhaseSurprise = "phase_surprise"
+	// mods-swarmery-link phase 4 — control channel (additive): published by
+	// internal/link.Commands when a dashboard command for a mod-linked session
+	// is queued, delivered, acked or expires. Carries SessionID + CommandID +
+	// Kind (stop | prompt) + State (+ Message); the WS layer forwards them
+	// as-is — no row is re-read, so every transition is seen in order.
+	NoteLinkCommand = "link_command"
+	// mods-swarmery-link phase 10 — turn forecasts (additive): published by
+	// internal/link when a turn_forecasts row gets (or changes) its score.
+	// Carries SessionID + TurnForecastID; the WS layer hydrates the stored turn.
+	NoteTurnSurprise = "turn_surprise"
+	// mods-swarmery-link phase 6 — swarm (additive): published by internal/link
+	// after a link_messages row is stored or its delivery changes (a mod's
+	// session.send / session.receive, a dashboard relay and its ack). Carries
+	// SessionID + ProjectID; the WS layer forwards them as a thin hint and the
+	// client refetches GET /api/swarm/messages.
+	NoteSwarmMessage = "swarm_message"
+	// mods-swarmery-link phase 6 — swarm (additive): published by internal/link
+	// after a claim / release changed the live file-claims set. Carries
+	// ProjectID (+ SessionID); the client refetches GET /api/swarm/claims.
+	NoteSwarmClaim = "swarm_claim"
 )
 
 // Notification is one ingest event on the internal bus. It carries row ids
@@ -44,16 +64,25 @@ type Notification struct {
 	EventID   int64  // events.id — set for event_appended only
 	RequestID int64  // permission_requests.id — set for permission_* only
 	// phase 4 — system registry (additive): set for system_item_updated only.
+	// link_command reuses it for the command kind (stop | prompt).
 	Kind   string // agent | skill | hook | command
 	ItemID int64  // row id in the corresponding registry table
 	// fusion phase 1 — task board (additive): set for task_updated only.
 	TaskID int64 // tasks.id
 	// board task delete (additive): set for task_deleted only. The deleted row
 	// cannot be re-read, so its owning project rides along on the notification
-	// instead of being looked up by the WS layer.
+	// instead of being looked up by the WS layer. swarm_message / swarm_claim
+	// reuse it for the session's project.
 	ProjectID int64 // projects.id
 	// learning loop phase 13 (additive): set for phase_surprise only.
 	PhaseID int64 // epic_phases.id
+	// mods-swarmery-link phase 4 (additive): set for link_command only. The
+	// state is the transition being announced, not re-read from the row.
+	CommandID int64  // link_commands.id
+	State     string // queued | delivered | done | failed | expired
+	Message   string // the ack message, when there is one
+	// mods-swarmery-link phase 10 (additive): set for turn_surprise only.
+	TurnForecastID int64 // turn_forecasts.id
 }
 
 // Bus is a minimal fan-out pub/sub channel for ingest notifications.

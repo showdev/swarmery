@@ -72,6 +72,21 @@ func TestParseDocStatus(t *testing.T) {
 		{"below a section is ignored", "# P\n\n## Template\nStatus: Pending\n", ""},
 		{"beyond header window ignored", "# P\n" + strings.Repeat("filler\n", docStatusHeaderLines) + "Status: In progress\n", ""},
 		{"not a status line", "# P\nRepo: /x · Status quo\n", ""},
+		{"blocked with a note", "# P\nStatus: Blocked — precondition: armed/Start strip not in origin/main\n", "blocked"},
+		{"in progress with a note", "# P\nStatus: In progress — task 2 of 4\n", "in_progress"},
+		{"in progress parenthesised", "# P\nStatus: In progress (task 2)\n", "in_progress"},
+		{"done with a sentence", "# P\nStatus: DONE. Base 82fa7489, worktree x\n", "done"},
+		{"done middot", "# P\nStatus: done · base 25b3eaef\n", "done"},
+		{"done with concerns", "# P\nStatus: DONE_WITH_CONCERNS (one question)\n", "done"},
+		{"bold label", "# P\n**Status:** In progress\n", "in_progress"},
+		{"bold whole line", "# P\n**Status: Done — all 12 criteria ticked.**\n", "done"},
+		{"partial", "# P\nStatus: PARTIAL. 30 of 31 files\n", "in_progress"},
+		{"spaced hyphen note", "# P\nStatus: blocked - waiting on review\n", "blocked"},
+		{"hyphenated word kept", "# P\nStatus: not-started\n", "pending"},
+		{"unrecognized lead with a note", "# P\nStatus: analysis done, decision = no guard\n", ""},
+		{"skipped", "# P\nStatus: Skipped\n", "skipped"},
+		{"skipped with a note", "# P\nStatus: skipped — superseded by phase 9\n", "skipped"},
+		{"bold skipped", "# P\n**Status:** Skipped\n", "skipped"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -94,8 +109,8 @@ func TestParseCompletionReport(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := parseCompletionReport(c.in); got != c.want {
-				t.Errorf("parseCompletionReport = %q, want %q", got, c.want)
+			if got := ParseCompletionReport(c.in); got != c.want {
+				t.Errorf("ParseCompletionReport = %q, want %q", got, c.want)
 			}
 		})
 	}
@@ -188,6 +203,30 @@ func TestPhaseTableCols(t *testing.T) {
 	})
 }
 
+// A plan written in Ukrainian names its columns in Ukrainian. Unrecognised, the
+// table was skipped, every phase indexed with no dependencies, and a phase whose
+// dependencies had not merged was started on main — with none of their work in it.
+func TestParsePlanTableUkrainianHeader(t *testing.T) {
+	readme := "# Епік\n\n| # | Фаза | Документ | Репо | Залежить від |\n|---|---|---|---|---|\n" +
+		"| 1 | Дії угоди | `phase-1-deal-actions-host.md` | admin | — |\n" +
+		"| 2 | Борд | `phase-2-board-view.md` | admin | — |\n" +
+		"| 3 | Перетягування | `phase-3-board-moves.md` | admin | 1, 2 |\n" +
+		"| 4 | Quality gate | `phase-4-quality-gate.md` | admin | 3 |\n"
+	phases := parsePlanTable(readme)
+	if len(phases) != 4 {
+		t.Fatalf("phases = %d, want 4", len(phases))
+	}
+	if got := phases[2].dependsOn; len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Errorf("phase 3 dependsOn = %v, want [1 2]", got)
+	}
+	if got := phases[3].dependsOn; len(got) != 1 || got[0] != 3 {
+		t.Errorf("phase 4 dependsOn = %v, want [3]", got)
+	}
+	if phases[0].name != "Дії угоди" || phases[0].repo != "admin" {
+		t.Errorf("phase 1 = %+v", phases[0])
+	}
+}
+
 func TestParseDocRepo(t *testing.T) {
 	cases := []struct{ name, in, want string }{
 		{
@@ -201,9 +240,44 @@ func TestParseDocRepo(t *testing.T) {
 			want: "`/Volumes/Work/swarmery`",
 		},
 		{
+			// The joined header form: the branch is a later field, not a second repo.
+			name: "joined header line stops at the next field",
+			in:   "# Phase 1\n\n**Repo:** `/Volumes/Work/swarmery` · **Branch:** `feat/x` · **Depends on:** — · **Estimate:** M\n",
+			want: "`/Volumes/Work/swarmery`",
+		},
+		{
 			name: "plural spelling",
 			in:   "# Phase 1\n\n| **Repos** | `a` |\n",
 			want: "`a`",
+		},
+		{
+			// The plan-format template's joined line: the Branch token must not
+			// become a second repo.
+			name: "joined bold header line is cut at the next field",
+			in:   "# Phase 1\n\n**Repo:** `/abs/repo` · **Branch:** `feat/x` · **Depends on:** —\n",
+			want: "`/abs/repo`",
+		},
+		{
+			name: "bold header as a list item",
+			in:   "# Phase 1\n\n- **Repo:** `/abs/repo`\n",
+			want: "`/abs/repo`",
+		},
+		{
+			// The unbolded form a planner wrote; unread, the run fell back to the
+			// overlay's mainApp and executed in a repository the phase never named.
+			name: "plain bullet header line",
+			in:   "# Phase 4\n\n- Repo: `/Volumes/Work/b/b` · Branch: one short branch per package off `dev` · Depends on: Phase 3\n",
+			want: "`/Volumes/Work/b/b`",
+		},
+		{
+			name: "plain Repo(s) spelling",
+			in:   "# Phase 1\n- Repo(s): new `/abs/mono` (→ `Org/mono`) · Branches: `main`, `dev`\n",
+			want: "new `/abs/mono` (→ `Org/mono`)",
+		},
+		{
+			name: "a Repo-prefixed word without a colon is not a header",
+			in:   "# Phase 1\n\nRepo area changes are small.\n",
+			want: "",
 		},
 		{name: "absent", in: "# Phase 1\n\nno repo here\n", want: ""},
 		{
@@ -1406,5 +1480,75 @@ func TestScanEpicsNoSpecUnchanged(t *testing.T) {
 	}
 	if len(*msgs) != 0 {
 		t.Errorf("warnings = %v, want none — the spec is optional", *msgs)
+	}
+}
+
+// TestScanHealsPlanAfterCommit: Config.HealPlan (the stale-blocked heal, D-7)
+// fires for a task whose plan changed, AFTER the commit — the counts it reads
+// are already the re-derived ones — before NotifyPlan, and not on an unchanged
+// rescan.
+func TestScanHealsPlanAfterCommit(t *testing.T) {
+	db := testDB(t)
+	root, phaseDoc := demoWorkspace(t)
+
+	var order []string
+	var doneAtHeal []int
+	s := New(db, Config{
+		WorkspaceRoot: root,
+		HealPlan: func(taskID int64) {
+			order = append(order, "heal")
+			var done int
+			if err := db.QueryRow(`SELECT COALESCE(SUM(checkboxes_done), 0) FROM epic_phases WHERE workspace_task_id = ?`,
+				taskID).Scan(&done); err != nil {
+				t.Errorf("heal read: %v", err)
+			}
+			doneAtHeal = append(doneAtHeal, done)
+		},
+		NotifyPlan: func(int64) { order = append(order, "notify") },
+	})
+	if _, err := s.Scan(); err != nil {
+		t.Fatalf("scan 1: %v", err)
+	}
+	if _, err := s.Scan(); err != nil {
+		t.Fatalf("scan 2: %v", err)
+	}
+	if strings.Join(order, ",") != "heal,notify" {
+		t.Fatalf("after first + unchanged scan = %v, want [heal notify]", order)
+	}
+
+	raw, err := os.ReadFile(phaseDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(phaseDoc, []byte(strings.Replace(string(raw), "- [ ] a", "- [x] a", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Scan(); err != nil {
+		t.Fatalf("scan 3: %v", err)
+	}
+	if len(doneAtHeal) != 2 || doneAtHeal[1] != doneAtHeal[0]+1 {
+		t.Errorf("checkboxes_done seen by the heal = %v, want the flip already committed", doneAtHeal)
+	}
+}
+
+func TestSetDocStatus(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"replaces the header marker", "# P\nStatus: Pending\n**Repo:** x\n## Goal\nStatus: Pending\n",
+			"# P\nStatus: Skipped\n**Repo:** x\n## Goal\nStatus: Pending\n"},
+		{"replaces the bold form", "# P\n**Status:** In progress\n", "# P\nStatus: Skipped\n"},
+		{"inserts under the title", "# P\n**Repo:** x\n## Goal\n", "# P\nStatus: Skipped\n**Repo:** x\n## Goal\n"},
+		{"inserts at the top without a title", "**Repo:** x\n", "Status: Skipped\n**Repo:** x\n"},
+		{"a marker below a section is not the header's", "# P\n## T\nStatus: Done\n", "# P\nStatus: Skipped\n## T\nStatus: Done\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := SetDocStatus(c.in, "Skipped")
+			if got != c.want {
+				t.Fatalf("SetDocStatus =\n%q\nwant\n%q", got, c.want)
+			}
+			if DocStatusOf(got) != DocStatusSkipped {
+				t.Fatalf("DocStatusOf(result) = %q, want skipped", DocStatusOf(got))
+			}
+		})
 	}
 }

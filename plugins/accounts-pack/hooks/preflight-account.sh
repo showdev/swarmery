@@ -18,6 +18,9 @@
 # an estate with no store file, "no estate", or an empty `varsExpected` are all
 # HEALTHY and silent: a project may enable a dozen plugins that reference no
 # ${VAR} at all, and a hook that spoke on a count would fire at every start.
+# One INFORMATIONAL sentence rides along: the doctor's once-per-path
+# `first-sight` finding (a directory new under an estate root) is rendered as
+# the estate root plus the credential COUNT — never a name, never a value.
 #
 # Side output: ~/.swarmery/run/preflight/<session_id>.env (dir 0700, file 0600)
 # for the statusline — account=, estate=, varsExpected=, varsPresent= (the
@@ -40,12 +43,10 @@ command -v jq >/dev/null 2>&1 || exit 0
 # ValidKey does is the safe direction: every extra character this refuses
 # is exactly the class — whitespace, quotes, backticks, non-ASCII — that
 # turns a config-dir name into something that reads like an instruction
-# once it lands in additionalContext below. The failure mode is silence,
-# not injection: a real key Go would accept can be turned down here, the
-# same fail-open outcome as Go's Binding() returning "" for a key that
-# fails ValidKey — never the other way around for these characters. Cost:
-# an operator whose account key contains a non-ASCII character gets no
-# mismatch warning at all.
+# once it lands in additionalContext below. A key the gate refuses is left
+# OUT of the text — never printed, never injected — but it never silences
+# the warning: the doctor has already recorded a first sight by the time
+# this runs, so dropping the sentence would spend it unseen.
 valid_account_key() {
   case "${1:-}" in
     ''|'.'|'..')          return 1 ;;
@@ -86,17 +87,32 @@ esac
 # 3 s, not 2: `doctor --fast` resolves the path, and resolution now runs the
 # provenance probe (a `git ls-files`) at every rung that declares a binding.
 OUT_FILE="$(mktemp 2>/dev/null)" || exit 0
-trap 'rm -f "$OUT_FILE"' EXIT
-"$SWARMERY" account doctor --fast --json --path "$PROJECT_DIR" \
-  </dev/null >"$OUT_FILE" 2>/dev/null &
-DOCTOR_PID=$!
-# The watchdog's own stdio goes to /dev/null: a sleeper that inherited this
-# hook's stdout would hold Claude Code's pipe open for the full timeout.
-( sleep 3; kill -9 "$DOCTOR_PID" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
-WATCHDOG_PID=$!
-wait "$DOCTOR_PID" 2>/dev/null
-DOCTOR_RC=$?
-kill "$WATCHDOG_PID" 2>/dev/null
+ERR_FILE="$(mktemp 2>/dev/null)" || { rm -f "$OUT_FILE"; exit 0; }
+trap 'rm -f "$OUT_FILE" "$ERR_FILE"' EXIT
+# run_doctor [extra flags…] — one watchdogged doctor call; sets DOCTOR_RC.
+run_doctor() {
+  "$SWARMERY" account doctor --fast --json "$@" --path "$PROJECT_DIR" \
+    </dev/null >"$OUT_FILE" 2>"$ERR_FILE" &
+  DOCTOR_PID=$!
+  # The watchdog's own stdio goes to /dev/null: a sleeper that inherited this
+  # hook's stdout would hold Claude Code's pipe open for the full timeout.
+  ( sleep 3; kill -9 "$DOCTOR_PID" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+  WATCHDOG_PID=$!
+  wait "$DOCTOR_PID" 2>/dev/null
+  DOCTOR_RC=$?
+  kill "$WATCHDOG_PID" 2>/dev/null
+}
+# --timeout is the doctor's own inner bound, strictly below the watchdog. It is
+# checked between arms: the arms still to run are skipped and the report still
+# arrives before the kill -9, but an arm already running finishes first — one
+# that alone outlasts the watchdog loses the whole report, vars-missing too.
+run_doctor --timeout 2.5s
+# A swarmery built before the flag existed refuses it at once, through Go's
+# flag package: ask again without it rather than go silent while the plugin
+# is newer than the binary.
+if [ "$DOCTOR_RC" -ne 0 ] && grep -q 'flag provided but not defined: -timeout' "$ERR_FILE" 2>/dev/null; then
+  run_doctor
+fi
 [ "$DOCTOR_RC" -eq 0 ] || exit 0
 
 # One jq pass over the Report's camelCase fields — no alias for any of them.
@@ -112,13 +128,16 @@ FIELDS="$(jq -r '
       (arr(.varsPresent) | length | tostring),
       (if .launchedViaSwarmery == true then "1" else "0" end),
       (if .daemon == true then "1" else "0" end),
+      (if (arr(.findings) | map(select(type == "object" and .id == "first-sight")) | length) > 0 then "1" else "0" end),
+      (str(.estateRoot) | if startswith("/") then @json else "" end),
+      (if (.credentials | type) == "number" then (.credentials | floor | tostring) else "" end),
       (arr(.varsMissing) | map(select(type == "string")) | join("\u001e"))
     ] | join("\u001f")' "$OUT_FILE" 2>/dev/null)" || exit 0
 [ -n "$FIELDS" ] || exit 0
-IFS=$'\x1f' read -r ACCOUNT ESTATE N_EXPECTED N_PRESENT LAUNCHED DAEMON MISSING_RAW <<<"$FIELDS" || exit 0
+IFS=$'\x1f' read -r ACCOUNT ESTATE N_EXPECTED N_PRESENT LAUNCHED DAEMON FIRST_SIGHT ESTATE_ROOT N_CREDS MISSING_RAW <<<"$FIELDS" || exit 0
 
-valid_account_key "$ACCOUNT" || exit 0
-[ -z "$ESTATE" ] || valid_account_key "$ESTATE" || exit 0
+valid_account_key "$ACCOUNT" || ACCOUNT=""
+valid_account_key "$ESTATE" || ESTATE=""
 case "$N_EXPECTED$N_PRESENT" in ''|*[!0-9]*) exit 0 ;; esac
 
 # ── statusline cache: lengths and keys only, never a name or a value ──────────
@@ -147,19 +166,41 @@ IFS=$'\x1e' read -r -a RAW_NAMES <<<"$MISSING_RAW" || true
 for name in "${RAW_NAMES[@]+"${RAW_NAMES[@]}"}"; do
   valid_var_name "$name" && MISSING+=("$name")
 done
-[ "${#MISSING[@]}" -gt 0 ] || exit 0
+# ── the first-sight clause (D3): a path new under an estate root ──────────────
+# One sentence naming the estate root and the credential COUNT — never a name,
+# never a value. The doctor reports it once per path (its ledger) and has
+# already recorded it, so the sentence must not be dropped for an unusual
+# path: the root arrives as a JSON string literal (jq @json above) — quoted,
+# with quotes, backslashes and control characters escaped, non-ASCII and
+# spaces kept — so nothing in it can break out of the quotes or the one line.
+FIRST=""
+if [ "$FIRST_SIGHT" = "1" ] && [ -n "$ESTATE_ROOT" ]; then
+  case "$N_CREDS" in ''|*[!0-9]*) N_CREDS="" ;; esac
+  case "$ESTATE_ROOT" in
+    '"/'*'"') [ -n "$N_CREDS" ] && FIRST="First session in this directory: it sits under estate root ${ESTATE_ROOT} and inherits that estate's ${N_CREDS} credential(s). If this checkout is not yours to trust, move it out of the estate." ;;
+  esac
+fi
 
-NAMES="$(printf '%s, ' "${MISSING[@]}")"
-NAMES="${NAMES%, }"
-WHERE="account '${ACCOUNT}'"
-[ -n "$ESTATE" ] && WHERE="${WHERE}, estate '${ESTATE}'"
-CTX="Credential coverage gap: ${#MISSING[@]} of ${N_EXPECTED} MCP variable(s) referenced by this project's enabled plugins are unset in this session (${WHERE}): ${NAMES}."
-if [ "$DAEMON" = "1" ]; then
-  CTX="${CTX} This session runs in a swarmery daemon worktree, so the gap is in the daemon's spawn seam, not in a terminal: check the estate's credential store and the environment the daemon spawns with."
-elif [ "$LAUNCHED" != "1" ]; then
-  CTX="${CTX} This session was not launched through \`swarmery account exec\`. MCP env is read once at process start and cannot be repaired in-session: exit and open a new shell, then start claude again (or run \`swarmery account exec -- claude\`)."
-else
-  CTX="${CTX} The launch went through swarmery, so nothing supplies these names: add them to the estate's credential store (\`swarmery account estate show\`), then restart the session."
+[ "${#MISSING[@]}" -gt 0 ] || [ -n "$FIRST" ] || exit 0
+
+CTX=""
+if [ "${#MISSING[@]}" -gt 0 ]; then
+  NAMES="$(printf '%s, ' "${MISSING[@]}")"
+  NAMES="${NAMES%, }"
+  WHERE=""
+  [ -n "$ACCOUNT" ] && WHERE="account '${ACCOUNT}'"
+  [ -n "$ESTATE" ] && WHERE="${WHERE:+$WHERE, }estate '${ESTATE}'"
+  CTX="Credential coverage gap: ${#MISSING[@]} of ${N_EXPECTED} MCP variable(s) referenced by this project's enabled plugins are unset in this session${WHERE:+ (${WHERE})}: ${NAMES}."
+  if [ "$DAEMON" = "1" ]; then
+    CTX="${CTX} This session runs in a swarmery daemon worktree, so the gap is in the daemon's spawn seam, not in a terminal: check the estate's credential store and the environment the daemon spawns with."
+  elif [ "$LAUNCHED" != "1" ]; then
+    CTX="${CTX} This session was not launched through \`swarmery account exec\`. MCP env is read once at process start and cannot be repaired in-session: exit and open a new shell, then start claude again (or run \`swarmery account exec -- claude\`)."
+  else
+    CTX="${CTX} The launch went through swarmery, so nothing supplies these names: add them to the estate's credential store (\`swarmery account estate show\`), then restart the session."
+  fi
+fi
+if [ -n "$FIRST" ]; then
+  CTX="${CTX:+$CTX }${FIRST}"
 fi
 printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":%s}}\n' \
   "$(printf '%s' "$CTX" | jq -Rs .)"

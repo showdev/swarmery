@@ -37,7 +37,7 @@ import (
 // the flag" — Args emits only what is set — so an engine that never used a flag
 // keeps an argv byte-identical to the one it emitted before this package.
 type Spec struct {
-	Prompt      string // -p; passed as an argument (not stdin) so --session-id positioning is unambiguous
+	Prompt      string // the positional prompt; Args passes it last, after `--`, so it is never parsed as a flag
 	SessionUUID string // --session-id: the daemon-generated explicit run↔session link
 	Cwd         string // the process's working directory (a worktree, or a project path for planning)
 
@@ -85,6 +85,14 @@ type Spec struct {
 	// per-seam env tests (the runner_*estate/account tests), which assert the
 	// composed environment each seam actually hands its child.
 	Resolution claudeacct.Resolution
+
+	// Grant is the run's admission grant (Slots.Reserve); nil means no grant. With
+	// one, the session budget the child is told — test workers, memory, command
+	// timeout — and the budget the watchdog enforces are both built from it, once,
+	// at Start: the values written down at admission hold for the whole session,
+	// whatever the daemon's env or the pool's limits say later. Without one, Start
+	// resolves the budget per spawn exactly as before grants existed.
+	Grant *Grant
 
 	// ExtraArgs is appended verbatim after every flag above. No engine needs it
 	// today; it exists so a sixth frontend does not have to reopen Args.

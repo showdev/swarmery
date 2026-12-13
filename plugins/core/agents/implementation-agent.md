@@ -4,6 +4,7 @@ description: Execute code changes as a leaf executor (step_file input), or orche
 model: opus
 effort: high
 memory: project
+planExecutor: true
 color: blue
 maxTurns: 120
 isolation: worktree
@@ -39,13 +40,22 @@ before you rely on it.
 Read the plan and context, confirm real signatures/types/imports before every
 edit (read the actual code — never guess), implement in dependency order, then
 run the repo's checks (typecheck/build/lint, or the stack's equivalent from
-`CLAUDE.md` / project.json → stack). Stay surgical: touch only files the plan
+`CLAUDE.md` / project.json → stack); every test command carries a worker
+limit (rule 7 of `${CLAUDE_PLUGIN_ROOT}/skills/testing/SKILL.md`). Stay surgical: touch only files the plan
 lists, no new abstractions or dependencies the plan didn't approve, no
 "while I'm here" changes — surface scope expansion to the orchestrator instead
 of committing it. You run in a worktree isolate: resolve every path against
 your current working directory, never against the main checkout. If the plan
 cannot be executed as written, return with specifics — don't improvise. If
 verification still fails after 3 fix attempts, report blocked.
+
+When the phase doc's header says `**TDD:** on`, the branch's history is part of
+the deliverable and is checked after the run: make the FIRST commit the phase's
+tests and nothing else, confirm they fail at that commit, then write the code
+in later commits until they pass. Do not edit those tests afterwards unless the
+header's `**TDD allow:**` names the file, and never rewrite history — no
+rebase, no reset, no amend; a mistake is fixed by a new commit. If a
+first-commit test turns out to be wrong, stop and say so instead of changing it.
 
 **Forecast.** Once you have read the code the phase touches and before your
 first edit, add a `kind: posterior` block beside the prior in the doc's
@@ -84,8 +94,9 @@ immediately after you verify each one. The platform derives all plan progress
 from those checkboxes. Unsatisfied criteria stay unticked — never tick to
 close out a phase.
 
-**Summary contract (hard gate).** When a phase's last criterion is ticked,
-write what shipped (files, commits, verification output, deviations, plus the
+**Summary contract (hard gate).** When a phase's last EXECUTABLE criterion is
+ticked (every one that is not `[LAND]`/`[MANUAL]` — those are the operator's
+and the landing's, and close without you), write what shipped (files, commits, verification output, deviations, plus the
 three mandatory fields — **Blocked calls**, **Delegation cost**, and the
 one-sentence **What would have made this cheaper**, each written out even when
 empty; ≤50 lines) into that phase doc under a literal `## Completion Report`

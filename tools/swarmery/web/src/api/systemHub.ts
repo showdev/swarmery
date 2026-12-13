@@ -18,11 +18,13 @@ import type {
   SystemTemplateContent,
   SystemTemplateCopyResponse,
 } from './types';
+import { t } from '@lingui/core/macro';
 import { MOCK } from '../api';
 import { mockSystemHubApi } from '../mock/systemHub';
+import { apiFetch } from '../lib/dashboardSession';
 
 async function get<T>(path: string): Promise<T> {
-  const res = await fetch(path);
+  const res = await apiFetch(path);
   if (!res.ok) {
     throw new Error(`GET ${path}: ${String(res.status)}`);
   }
@@ -106,12 +108,12 @@ export async function copyTemplateToProject(
   projectId: string,
 ): Promise<SystemTemplateCopyResponse> {
   if (MOCK) return mockSystemHubApi.copyTemplate(name, projectId);
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/system/templates/${encodeURIComponent(name)}/copy?projectId=${encodeURIComponent(projectId)}`,
     { method: 'POST', headers: { 'Content-Type': 'application/json' } },
   );
   if (res.ok) return (await res.json()) as SystemTemplateCopyResponse;
-  let msg = `copy failed: ${String(res.status)}`;
+  let msg = t`copy failed: ${{ status: res.status }}`;
   try {
     const body = (await res.json()) as { error?: unknown };
     if (typeof body.error === 'string') msg = body.error;

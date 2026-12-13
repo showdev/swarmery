@@ -5,21 +5,24 @@
 // the previous window), the one sentence (with its honest fallback) and the
 // agent ranking.
 //
-// Dev-only suite. Run with
-//   npx vitest run src/pages/health
-// after `npm i --no-save vitest jsdom @testing-library/react @testing-library/dom`.
+// Runs with the rest of the web suite: `npm test` (vitest, also a swarmery-ci
+// step). On its own: `npx vitest run src/pages/health`.
 
 import { describe, expect, it } from 'vitest';
-import type { RetroAgentRow, RetroAgentsResp, RetroFrictionResp } from '../../api/types';
+import type { RetroAgentRow, RetroAgentsResp, RetroErrorGroup, RetroFrictionResp } from '../../api/types';
 import {
   FALLBACK_SENTENCE,
   HEALTH_PRESETS,
+  autoModeRow,
   countRecs,
   daysFromParam,
   frictionCount,
+  frictionRunCap,
   oneSentence,
   rangeFor,
   topAgents,
+  triageStateOf,
+  untriagedErrors,
   windowCell,
   windowCellText,
 } from './healthModel';
@@ -161,5 +164,110 @@ describe('counts', () => {
     >[0];
     expect(countRecs(recs, ['proposed'])).toBe(1);
     expect(countRecs(recs, ['accepted', 'adopted'])).toBe(1);
+  });
+});
+
+describe('autoModeRow', () => {
+  it('reads quiet when no check went without a verdict', () => {
+    expect(autoModeRow({ noVerdictLastHour: 0, sessionsLastHour: 0, lastAt: null, alerting: false }, null)).toEqual({
+      tone: 'quiet',
+      text: 'answering — no check went without a verdict in the last hour',
+    });
+  });
+
+  it('counts the last hour, its sessions and the last one seen', () => {
+    const one = { noVerdictLastHour: 1, sessionsLastHour: 1, lastAt: '2026-09-28T11:30:47.643Z', alerting: false };
+    expect(autoModeRow(one, '12 min ago')).toEqual({
+      tone: 'seen',
+      text: '1 check got no verdict in the last hour · in 1 session · last 12 min ago',
+    });
+  });
+
+  it('is alerting while the alert is open, whatever the count', () => {
+    const burst = { noVerdictLastHour: 9, sessionsLastHour: 2, lastAt: '2026-09-28T06:38:57.594Z', alerting: true };
+    expect(autoModeRow(burst, '1 min ago')).toEqual({
+      tone: 'alerting',
+      text: '9 checks got no verdict in the last hour · in 2 sessions · last 1 min ago',
+    });
+    expect(autoModeRow({ ...burst, noVerdictLastHour: 0, sessionsLastHour: 0, lastAt: null }, null).tone).toBe(
+      'alerting',
+    );
+  });
+});
+
+describe('triage', () => {
+  const g = (key: string, triage?: RetroErrorGroup['triage']): RetroErrorGroup => ({
+    key,
+    example: key,
+    count: 3,
+    last_ts: '',
+    sessions: [],
+    ...(triage !== undefined ? { triage } : {}),
+  });
+  const friction = (groups: RetroErrorGroup[]): RetroFrictionResp => ({
+    denied_tools: [{ tool: 'Bash', denied: 7, calls: 12, has_rule: false }],
+    error_groups: groups,
+    approvals: { resolved: 0, avg_resolve_sec: null, wait_total_min: 0, pending: 0 },
+    approx: false,
+  });
+
+  it('reads a group without a triage block as untriaged', () => {
+    expect(triageStateOf(g('a'))).toBe('untriaged');
+    expect(untriagedErrors(friction([g('a')])).map((x) => x.key)).toEqual(['a']);
+  });
+
+  it('does not count muted, tracked or fix_proposed groups, but still counts uncovered denials', () => {
+    const f = friction([
+      g('m', { state: 'muted' }),
+      g('t', { state: 'tracked', recommendationId: 1 }),
+      g('p', { state: 'fix_proposed', recommendationId: 2 }),
+    ]);
+    expect(untriagedErrors(f)).toEqual([]);
+    expect(frictionCount(f)).toBe(1);
+  });
+
+  it('reads a state this client does not know as untriaged, so it is still counted', () => {
+    // A newer daemon: the value is outside the union this client was built with.
+    const snoozed = g('s', { state: 'snoozed' } as unknown as RetroErrorGroup['triage']);
+    expect(triageStateOf(snoozed)).toBe('untriaged');
+    expect(frictionCount(friction([snoozed]))).toBe(2);
+  });
+});
+
+describe('frictionRunCap', () => {
+  const g = (key: string, count = 3, triage?: RetroErrorGroup['triage']): RetroErrorGroup => ({
+    key,
+    example: key,
+    count,
+    last_ts: '',
+    sessions: [],
+    ...(triage !== undefined ? { triage } : {}),
+  });
+  const friction = (groups: RetroErrorGroup[]): RetroFrictionResp => ({
+    denied_tools: [{ tool: 'Bash', denied: 7, calls: 12, has_rule: false }],
+    error_groups: groups,
+    approvals: { resolved: 0, avg_resolve_sec: null, wait_total_min: 0, pending: 0 },
+    approx: false,
+  });
+  const agents = (n: number): RetroAgentsResp =>
+    resp(Array.from({ length: n }, (_, i) => row(`agent-${String(i)}`, 10, 0.5, { runs: 0, rate: 0 })));
+
+  it('adds the untriaged groups to the agent rows; denials and triaged groups do not count', () => {
+    const f = friction([g('a'), g('b'), g('once', 1), g('m', 3, { state: 'muted' })]);
+    expect(frictionRunCap(f, agents(3))).toBe(5);
+  });
+
+  it('counts the agent rows alone when no group is untriaged', () => {
+    expect(frictionRunCap(friction([g('m', 3, { state: 'muted' })]), agents(4))).toBe(4);
+  });
+
+  it('assumes 25 agent rows while agents have not loaded', () => {
+    expect(frictionRunCap(friction([g('a')]), null)).toBe(26);
+    expect(frictionRunCap(null, null)).toBe(25);
+  });
+
+  it('never goes below 1', () => {
+    expect(frictionRunCap(friction([]), agents(0))).toBe(1);
+    expect(frictionRunCap(null, agents(0))).toBe(1);
   });
 });

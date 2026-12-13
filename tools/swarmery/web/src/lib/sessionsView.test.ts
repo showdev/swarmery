@@ -1,29 +1,39 @@
 // Unit tests for the Sessions page's arrangement rules (day-first timeline
 // redesign). Pure logic, no DOM.
 //
-// The web app ships no committed test runner (CI is `npm run build` only, and
-// the Go coverage gate excludes web/), so this suite is dev-only: run it with
-//   npx vitest run src/lib/sessionsView.test.ts
-// (vitest is fetched on demand; it is intentionally NOT a committed dependency.)
-// The file still type-checks under `tsc --noEmit` in the normal build.
+// Runs with the rest of the web suite: `npm test` (vitest, also a swarmery-ci
+// step). On its own: `npx vitest run src/lib/sessionsView.test.ts`.
+// web/tsconfig.json EXCLUDES *.test.ts, and vitest transpiles without type
+// checking, so NOTHING type-checks this file — treat its types as documentation.
 
 import { describe, expect, it } from 'vitest';
 import type { Session, SessionPlanGroup, SessionStatus } from '../api/types';
 import {
   buildDays,
-  countRuns,
-  countSessions,
+  linkSelection,
   matchesQuery,
   planRowNotes,
   planRowTag,
   planRowTitle,
+  planRunLine,
+  rowFlag,
   runsOnly,
+  tabOf,
+  type DayBucket,
+  type DayItem,
 } from './sessionsView';
 
 /** Every plan session carries the SAME boilerplate prompt as its title — that
  * is the whole reason the fan-out rows are labelled by role instead. */
 const BOILERPLATE =
   'You are the controller for an ENTIRE approved implementation plan. Read the plan…';
+
+/** What the buckets hold, read directly: the run cards, and the session rows they
+ * and the flat items render. */
+const items = (days: readonly DayBucket[]): DayItem[] => days.flatMap((d) => d.items);
+const runItems = (days: readonly DayBucket[]): DayItem[] => items(days).filter((it) => it.kind === 'run');
+const sessionRows = (days: readonly DayBucket[]): number =>
+  items(days).reduce((n, it) => n + (it.kind === 'run' ? it.group.rows.length : 1), 0);
 
 let nextId = 1;
 
@@ -136,13 +146,13 @@ describe('buildDays — status filtering keeps a run card whole (any-row rule)',
 
   it('includes the run when ANY row matches, and never splits the fan-out', () => {
     const days = buildDays(all, 'killed');
-    expect(countRuns(days)).toBe(1);
+    expect(runItems(days)).toHaveLength(1);
     const run = days[0]!.items[0]!;
     if (run.kind !== 'run') throw new Error('expected a run item');
     // All three rows survive — the card is the unit, not the row.
     expect(run.group.rows).toHaveLength(3);
     // The non-matching loose session IS dropped.
-    expect(countSessions(days)).toBe(3);
+    expect(sessionRows(days)).toBe(3);
   });
 
   it('drops the run when no row matches', () => {
@@ -152,8 +162,8 @@ describe('buildDays — status filtering keeps a run card whole (any-row rule)',
 
   it('keeps everything when no status filter is set', () => {
     const days = buildDays(all, null);
-    expect(countRuns(days)).toBe(1);
-    expect(countSessions(days)).toBe(4);
+    expect(runItems(days)).toHaveLength(1);
+    expect(sessionRows(days)).toBe(4);
   });
 });
 
@@ -173,11 +183,11 @@ describe('buildDays — infinite scroll appends', () => {
     ];
 
     const firstPass = buildDays(page1, null);
-    expect(countRuns(firstPass)).toBe(1);
-    expect(countSessions(firstPass)).toBe(2);
+    expect(runItems(firstPass)).toHaveLength(1);
+    expect(sessionRows(firstPass)).toBe(2);
 
     const appended = buildDays([...page1, ...page2], null);
-    expect(countRuns(appended)).toBe(1); // merged by taskId, NOT duplicated
+    expect(runItems(appended)).toHaveLength(1); // merged by taskId, NOT duplicated
     const run = appended[0]!.items[0]!;
     if (run.kind !== 'run') throw new Error('expected a run item');
     expect(run.group.rows).toHaveLength(4);
@@ -194,7 +204,7 @@ describe('buildDays — infinite scroll appends', () => {
       ],
       null,
     );
-    expect(countRuns(days)).toBe(2);
+    expect(runItems(days)).toHaveLength(2);
   });
 });
 
@@ -210,7 +220,7 @@ describe('runsOnly (the `plan runs` audit view)', () => {
     expect(days).toHaveLength(2);
     const audit = runsOnly(days);
     expect(audit).toHaveLength(1);
-    expect(countRuns(audit)).toBe(1);
+    expect(runItems(audit)).toHaveLength(1);
   });
 });
 
@@ -258,5 +268,108 @@ describe('planRowNotes', () => {
   it('leaves a single-attempt phase without a note', () => {
     const ph = makeSession({ planGroup: plan({ phaseSeq: 2 }) });
     expect(planRowNotes([ph]).size).toBe(0);
+  });
+});
+
+describe('linkSelection', () => {
+  const link = (controllable: boolean): Session['link'] => ({
+    status: 'working',
+    seenAt: '2026-08-02T10:00:00Z',
+    live: true,
+    contextPct: 10,
+    rateLimits: [],
+    costUsd: 0,
+    controllable,
+  });
+
+  it('offers only visible flat rows whose mod polls, and never sends a selection a filter hides', () => {
+    const a = makeSession({ status: 'active', link: link(true) });
+    const b = makeSession({ status: 'completed', link: link(true) });
+    const c = makeSession({ status: 'active', link: link(false) });
+    const inRun = makeSession({ status: 'active', link: link(true), planGroup: plan() });
+    const sorted = [a, b, c, inRun];
+
+    // Everything shown: a and b get checkboxes; c (not polling) and the run row do not.
+    const all = linkSelection(buildDays(sorted), [b.id, a.id]);
+    expect(all.selectable.map((s) => s.id)).toEqual([a.id, b.id]);
+    expect(all.visible).toEqual([b.id, a.id]);
+    expect(all.hidden).toBe(0);
+    expect(all.notPolling).toBe(0);
+
+    // c was selected while it polled and is still on screen: not hidden by a
+    // filter, counted as not polling, never sent.
+    const stale = linkSelection(buildDays(sorted), [a.id, c.id]);
+    expect(stale.visible).toEqual([a.id]);
+    expect(stale.hidden).toBe(0);
+    expect(stale.notPolling).toBe(1);
+
+    // A status filter hides b: it stays selected but is not sent.
+    const active = linkSelection(buildDays(sorted, 'active'), [b.id, a.id]);
+    expect(active.selectable.map((s) => s.id)).toEqual([a.id]);
+    expect(active.visible).toEqual([a.id]);
+    expect(active.hidden).toBe(1);
+    expect(active.notPolling).toBe(0);
+
+    // The runs-only view shows no flat rows at all.
+    const runs = linkSelection(runsOnly(buildDays(sorted)), [a.id]);
+    expect(runs.selectable).toEqual([]);
+    expect(runs.visible).toEqual([]);
+    expect(runs.hidden).toBe(1);
+  });
+});
+
+/* ----- artboard 2a on v4 (plan D-7) ---------------------------------------- */
+
+describe('rowFlag — one flag, worst first', () => {
+  const limit = (percentUsed: number): Session['link'] =>
+    ({ rateLimits: [{ kind: 'five_hour', percentUsed, resetsAt: null }] }) as unknown as Session['link'];
+
+  it('is null under every threshold', () => {
+    expect(rowFlag(makeSession({ contextTokens: 299_999, link: limit(79) }), false)).toBeNull();
+    expect(rowFlag(makeSession(), false)).toBeNull();
+  });
+
+  it('orders context, then conflict, then limit', () => {
+    const all = makeSession({ contextTokens: 300_000, link: limit(99) });
+    expect(rowFlag(all, true)).toBe('context');
+    const noContext = makeSession({ contextTokens: 10_000, link: limit(99) });
+    expect(rowFlag(noContext, true)).toBe('conflict');
+    expect(rowFlag(noContext, false)).toBe('limit');
+  });
+
+  it('reads the limit nearest exhaustion', () => {
+    const two = {
+      rateLimits: [
+        { kind: 'seven_day', percentUsed: 40, resetsAt: null },
+        { kind: 'five_hour', percentUsed: 80, resetsAt: null },
+      ],
+    } as unknown as Session['link'];
+    expect(rowFlag(makeSession({ link: two }), false)).toBe('limit');
+  });
+});
+
+describe('tabOf — the tab is the row state', () => {
+  it('maps every state to one of the four groups', () => {
+    expect(tabOf('needs')).toBe('needs');
+    expect(tabOf('working')).toBe('working');
+    expect(tabOf('pending')).toBe('working');
+    expect(tabOf('done')).toBe('done');
+    expect(tabOf('failed')).toBe('stopped');
+    expect(tabOf('stopped')).toBe('stopped');
+  });
+});
+
+describe('planRunLine', () => {
+  it('says the newest phase, the controller and the other sessions', () => {
+    const rows = [
+      makeSession({ planGroup: plan({ role: 'controller', phaseSeq: null, phaseId: null }) }),
+      makeSession({ planGroup: plan({ phaseSeq: 2 }), startedAt: '2026-08-02T10:00:00Z' }),
+      makeSession({ planGroup: plan({ phaseSeq: 3 }), startedAt: '2026-08-02T11:00:00Z' }),
+    ];
+    expect(planRunLine(rows)).toBe('phase 3 · controller + 2 sessions');
+  });
+
+  it('drops the controller and the phase when the run has neither', () => {
+    expect(planRunLine([makeSession({ planGroup: plan({ phaseSeq: null }) })])).toBe('1 session');
   });
 });

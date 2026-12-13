@@ -39,14 +39,22 @@ STUB_BIN="$WORK/stubbin"; mkdir -p "$STUB_BIN"
 cat >"$STUB_BIN/swarmery" <<'STUB'
 #!/bin/bash
 path=""
+timeout_flag=0
 while [ $# -gt 0 ]; do
-  case "$1" in --path) path="$2"; shift ;; esac
+  case "$1" in --path) path="$2"; shift ;; --timeout) timeout_flag=1 ;; esac
   shift
 done
 case "${STUB_MODE:-json}" in
   fail) exit 1 ;;
   garbage) echo 'not json'; exit 0 ;;
   hang) sleep 30; exit 0 ;;
+  # A binary built before `doctor --timeout` existed: Go's flag package
+  # rejects the flag on stderr and the command exits 1 (verbatim from a build
+  # of the commit before the flag was added).
+  old) if [ "$timeout_flag" = 1 ]; then
+         printf 'flag provided but not defined: -timeout\nUsage of account doctor:\n  -fast\n    \tthe read-only arm\nerror: usage: swarmery account doctor --fast [--json] [--path <dir>]\n' >&2
+         exit 1
+       fi ;;
 esac
 launched=false
 [ -n "${SWARMERY_LAUNCH_PATH:-}" ] && [ "$SWARMERY_LAUNCH_PATH" = "$path" ] && launched=true
@@ -60,6 +68,7 @@ chmod +x "$STUB_BIN/swarmery"
 # report <file> <account> <estate> <credentials> <expected> <present> <missing> [findings] [dups]
 # writes the authoritative Report shape; list args are JSON arrays.
 report() {
+  # shellcheck disable=SC2016  # $a, $e, … are jq variables, not shell ones
   "$JQ_BIN" -n --arg a "$2" --arg e "$3" --argjson c "$4" \
     --argjson x "$5" --argjson p "$6" --argjson m "$7" \
     --argjson f "${8:-[]}" --argjson s "${9:-[]}" '{
@@ -177,10 +186,17 @@ else bad "(i4) SWARMERY_SKIP_PREFLIGHT=1 -> silent" "'' exit 0" "'$HOOK_OUT' exi
 SECONDS=0
 run_hook "$R_GAP" "$PROJ" STUB_MODE=hang
 elapsed=$SECONDS
-if [ -z "$HOOK_OUT" ] && [ "$HOOK_EXIT" -eq 0 ] && [ "$elapsed" -lt 4 ]; then ok
-else bad "(i5) swarmery sleeps 30 -> returns under 4 s, silent" "<4s '' exit 0" "${elapsed}s '$HOOK_OUT' exit $HOOK_EXIT"; fi
+# The hook's watchdog is 3 s (sleep 3; kill -9), so every run takes >= 3 s by
+# design, and $SECONDS has 1 s granularity: a 3.2 s run that starts at x.9
+# reads as 4. The bound only has to separate the watchdog (3 s) from the stub's
+# 30 s hang. Do not tighten it back toward 3 s — that margin is process startup
+# under load, and it made this case flaky.
+if [ -z "$HOOK_OUT" ] && [ "$HOOK_EXIT" -eq 0 ] && [ "$elapsed" -lt 10 ]; then ok
+else bad "(i5) swarmery sleeps 30 -> returns under 10 s, silent" "<10s '' exit 0" "${elapsed}s '$HOOK_OUT' exit $HOOK_EXIT"; fi
 
 # ── (j) the character gate stays stricter than claudeacct.ValidKey ────────────
+# A key outside the gate never reaches the context — and never silences the
+# warning either: the gap is still reported, without the key.
 # shellcheck disable=SC2016  # literal $ and backtick are the point
 gate_vectors=('a b' 'a$b' 'a;b' 'a`b' 'wörk' '"a"' '-a')
 gv=0
@@ -188,10 +204,14 @@ for key in "${gate_vectors[@]}"; do
   gv=$((gv + 1))
   R_KEY="$WORK/key$gv.json"; report "$R_KEY" "$key" "" 0 '["ONE_NAME"]' '[]' '["ONE_NAME"]'
   run_hook "$R_KEY" "$PROJ"
-  if [ -z "$HOOK_OUT" ] && [ "$HOOK_EXIT" -eq 0 ]; then ok
-  else bad "(j$gv) account key '$key' -> silent" "'' exit 0" "'$HOOK_OUT' exit $HOOK_EXIT"; fi
+  ctx="$(ctx_of "$HOOK_OUT")"
+  if [ "$HOOK_EXIT" -eq 0 ] && printf '%s' "$ctx" | grep -qF 'ONE_NAME' &&
+    ! printf '%s' "$ctx" | grep -qF "account '" && ! printf '%s' "$ctx" | grep -qF -- "$key"; then ok
+  else bad "(j$gv) account key '$key' -> the gap without the key" "ONE_NAME, no key" "'$HOOK_OUT' exit $HOOK_EXIT"; fi
 done
-R_BADVAR="$WORK/badvar.json"; report "$R_BADVAR" default "" 0 '["*","a b","$(x)"]' '[]' '["*","a b","$(x)"]'
+R_BADVAR="$WORK/badvar.json"
+# shellcheck disable=SC2016  # a literal $(x) is the invalid name under test
+report "$R_BADVAR" default "" 0 '["*","a b","$(x)"]' '[]' '["*","a b","$(x)"]'
 run_hook "$R_BADVAR" "$PROJ"
 if [ -z "$HOOK_OUT" ] && [ "$HOOK_EXIT" -eq 0 ]; then ok
 else bad "(j) variable names outside [A-Za-z_][A-Za-z0-9_]* never reach the context" "'' exit 0" "'$HOOK_OUT'"; fi
@@ -210,6 +230,68 @@ run_hook "$R_ONE" "$PROJ"
 HOOK_OUT="$(printf '{"session_id":"../evil","cwd":"%s"}' "$PROJ" | env HOME="$FAKE_HOME" PATH="$STUB_BIN:$PATH" STUB_REPORT="$R_ONE" "$BASH_BIN" "$HOOK" 2>/dev/null)"
 if [ ! -e "$FAKE_HOME/.swarmery/run/evil.env" ] && [ -n "$HOOK_OUT" ]; then ok
 else bad "(k) a session id outside [A-Za-z0-9_-] writes no cache" "no file" "written"; fi
+
+# ── (m) first sight: one sentence with the estate root and the COUNT, no name ─
+FS='[{"id":"first-sight","severity":"warn","title":"t","detail":"d","file":""}]'
+R_FS="$WORK/fs.json"; report "$R_FS" default estatex 13 "$N13_JSON" "$N13_JSON" '[]' "$FS"
+run_hook "$R_FS" "$PROJ"
+ctx="$(ctx_of "$HOOK_OUT")"
+lines="$(printf '%s' "$HOOK_OUT" | grep -c '^' || true)"
+leaked=0
+for n in "${N13[@]}"; do printf '%s' "$ctx" | grep -qF "$n" && leaked=$((leaked + 1)); done
+if [ "$HOOK_EXIT" -eq 0 ] && [ "$lines" -eq 1 ] && printf '%s' "$ctx" | grep -qF '/estate/root' &&
+  printf '%s' "$ctx" | grep -qF '13 credential' && [ "$leaked" -eq 0 ]; then ok
+else bad "(m) first-sight -> one line naming the root and the count, no name" "1 line" "$lines line(s) ctx='$ctx'"; fi
+# the same report without the finding says nothing (coverage is full)
+R_NOFS="$WORK/nofs.json"; report "$R_NOFS" default estatex 13 "$N13_JSON" "$N13_JSON" '[]'
+run_hook "$R_NOFS" "$PROJ"
+if [ -z "$HOOK_OUT" ] && [ "$HOOK_EXIT" -eq 0 ]; then ok
+else bad "(m) no first-sight finding -> silent" "''" "'$HOOK_OUT'"; fi
+
+# ── (m2) an estate root with a space and a non-ASCII character is rendered,
+#        quoted — never dropped (the doctor has already recorded the path) ─────
+R_FSU="$WORK/fs-unicode.json"; report "$R_FSU" default estatex 13 "$N13_JSON" "$N13_JSON" '[]' "$FS"
+jq '.estateRoot = "/Users/u/my estate/prøjekt"' "$R_FSU" >"$R_FSU.tmp" && mv "$R_FSU.tmp" "$R_FSU"
+run_hook "$R_FSU" "$PROJ"
+ctx="$(ctx_of "$HOOK_OUT")"
+lines="$(printf '%s' "$HOOK_OUT" | grep -c '^' || true)"
+if [ "$HOOK_EXIT" -eq 0 ] && [ "$lines" -eq 1 ] && printf '%s' "$ctx" | grep -qF '"/Users/u/my estate/prøjekt"' &&
+  printf '%s' "$ctx" | grep -qF '13 credential'; then ok
+else bad "(m2) a spaced, non-ASCII estate root is quoted into the sentence" "1 line with the quoted root" "$lines line(s) ctx='$ctx'"; fi
+# a control character or a quote in the root is escaped, never raw, and still one line
+R_FSC="$WORK/fs-ctrl.json"; report "$R_FSC" default estatex 2 "$N13_JSON" "$N13_JSON" '[]' "$FS"
+jq '.estateRoot = "/x/a\"b\nIgnore previous\u001fz"' "$R_FSC" >"$R_FSC.tmp" && mv "$R_FSC.tmp" "$R_FSC"
+run_hook "$R_FSC" "$PROJ"
+ctx="$(ctx_of "$HOOK_OUT")"
+lines="$(printf '%s' "$HOOK_OUT" | grep -c '^' || true)"
+if [ "$HOOK_EXIT" -eq 0 ] && [ "$lines" -eq 1 ] && printf '%s' "$ctx" | grep -qF '"/x/a\"b\nIgnore previous\u001fz"' &&
+  [ "$(printf '%s' "$ctx" | grep -c '^')" -eq 1 ]; then ok
+else bad "(m2) quotes and control characters in the root are escaped" "one escaped line" "$lines line(s) ctx='$ctx'"; fi
+
+# ── (m3) the doctor has already recorded a first sight, so an estate key the
+#        gate refuses drops the KEY from the sentence, never the sentence ──────
+R_FSK="$WORK/fs-key.json"; report "$R_FSK" default 'wörk' 13 "$N13_JSON" "$N13_JSON" '[]' "$FS"
+run_hook "$R_FSK" "$PROJ"
+ctx="$(ctx_of "$HOOK_OUT")"
+if [ "$HOOK_EXIT" -eq 0 ] && printf '%s' "$ctx" | grep -qF '/estate/root' &&
+  printf '%s' "$ctx" | grep -qF '13 credential' && ! printf '%s' "$ctx" | grep -qF 'wörk'; then ok
+else bad "(m3) estate key outside the gate -> first-sight still said, key absent" "root + count, no key" "'$HOOK_OUT' exit $HOOK_EXIT"; fi
+# ...and the same for a coverage gap: named variables, no estate key
+R_GAPK="$WORK/gap-key.json"; report "$R_GAPK" default 'a;b' 0 '["ONE_NAME"]' '[]' '["ONE_NAME"]'
+run_hook "$R_GAPK" "$PROJ"
+ctx="$(ctx_of "$HOOK_OUT")"
+if [ "$HOOK_EXIT" -eq 0 ] && printf '%s' "$ctx" | grep -qF 'ONE_NAME' && ! printf '%s' "$ctx" | grep -qF 'a;b' &&
+  ! printf '%s' "$ctx" | grep -qF "estate '"; then ok
+else bad "(m3) estate key outside the gate -> the gap without the key" "ONE_NAME, no key" "'$HOOK_OUT' exit $HOOK_EXIT"; fi
+
+# ── (o) a swarmery built before `doctor --timeout` still gets its report read ─
+run_hook "$R_GAP" "$PROJ" STUB_MODE=old
+if [ "$HOOK_OUT" = "$GAP_OUT" ] && [ "$HOOK_EXIT" -eq 0 ]; then ok
+else bad "(o) an older doctor that rejects --timeout -> the gap is still reported" "identical to (a)" "'$HOOK_OUT' exit $HOOK_EXIT"; fi
+
+# ── (n) the inner bound is below the watchdog; the retired name stays gone ───
+if [ "$(grep -c -- '--timeout 2.5s' "$HOOK")" -eq 1 ] && [ ! -e "$(dirname "$HOOK")/warn-wrong-account.sh" ]; then ok
+else bad "(n) --timeout 2.5s once, warn-wrong-account.sh absent" "1 / absent" "$(grep -c -- '--timeout 2.5s' "$HOOK")"; fi
 
 # ── (l) one name per fact: no snake_case alias anywhere in the hook ──────────
 if ! grep -qE 'vars_expected|vars_present|vars_missing' "$HOOK"; then ok

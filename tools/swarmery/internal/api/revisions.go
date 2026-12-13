@@ -15,10 +15,12 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/atretyak1985/swarmery/tools/swarmery/internal/corrections"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/planning"
 	"github.com/atretyak1985/swarmery/tools/swarmery/internal/planrev"
 )
@@ -31,6 +33,36 @@ var revisionRescan func(planDir string)
 // AttachRevisionRescan wires the post-apply rescan callback. nil detaches
 // (tests); planrev.Apply treats nil as a no-op.
 func AttachRevisionRescan(fn func(planDir string)) { revisionRescan = fn }
+
+// revisionRelend, when attached, refreshes the lent copy of every doc an applied
+// revision wrote in any phase worktree that still holds one
+// (phaserun.Service.RelendDocs, wired by cmd/swarmery/main.go), so a leftover
+// worktree never keeps the pre-revision doc. nil ⇒ no-op.
+var revisionRelend func(docPaths []string) int
+
+// AttachRevisionRelend wires the post-apply re-lend callback. nil detaches.
+func AttachRevisionRelend(fn func(docPaths []string) int) { revisionRelend = fn }
+
+// relendRevision hands revisionRelend the absolute paths revision id wrote:
+// created, updated and renamed docs (a deleted one has nothing to lend).
+func (h *Handler) relendRevision(id int64) {
+	if revisionRelend == nil {
+		return
+	}
+	rev, err := planrev.Get(h.DB, id)
+	if err != nil || rev == nil {
+		return
+	}
+	var docs []string
+	for _, f := range rev.Files {
+		if f.Action != planrev.ActionDelete {
+			docs = append(docs, filepath.Join(rev.PlanDir, f.DocPath))
+		}
+	}
+	if len(docs) > 0 {
+		revisionRelend(docs)
+	}
+}
 
 // maxRevisionReasonLen bounds the operator's reason (prose, not a spec).
 const maxRevisionReasonLen = 8000
@@ -238,6 +270,7 @@ func (h *Handler) applyRevision(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	h.relendRevision(id)
 	writeJSON(w, map[string]any{"status": "applied", "files": n}, nil)
 }
 
@@ -270,7 +303,8 @@ func (h *Handler) rejectRevision(w http.ResponseWriter, r *http.Request) {
 		writeClientErr(w, http.StatusNotFound, "revision not found")
 		return
 	}
-	ts := time.Now().UTC().Format(time.RFC3339)
+	now := time.Now()
+	ts := now.UTC().Format(time.RFC3339)
 	won, err := planrev.Decide(h.DB, id, planrev.StatusRejected, "operator", ts)
 	if err != nil {
 		writeErr(w, err)
@@ -280,7 +314,8 @@ func (h *Handler) rejectRevision(w http.ResponseWriter, r *http.Request) {
 		writeClientErr(w, http.StatusConflict, "revision is not staged")
 		return
 	}
-	if note := strings.TrimSpace(body.Note); note != "" {
+	note := strings.TrimSpace(body.Note)
+	if note != "" {
 		if _, err := h.DB.Exec(
 			`UPDATE plan_revisions SET reason = reason || ? WHERE id = ?`,
 			"\n\nRejected: "+note, id); err != nil {
@@ -288,5 +323,14 @@ func (h *Handler) rejectRevision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// The reject is the operator overriding a staged revision: one ledger row
+	// (internal/corrections), `before` = what the revision set out to do, the
+	// note = the operator's reason. Never fails the reject.
+	corrections.Record(h.DB, corrections.Correction{
+		Source: corrections.SourceRevisionReject,
+		Ref:    "revision:" + strconv.FormatInt(id, 10),
+		Before: rev.Reason,
+		Reason: note,
+	}, now)
 	writeJSON(w, map[string]any{"status": "rejected"}, nil)
 }

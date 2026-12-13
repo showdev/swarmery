@@ -13,7 +13,14 @@
 // submit → {action:"answer"}. «answer in terminal →» is the {action:"terminal"}
 // no-decision handoff — NOT a plain approve, which would resolve the questions
 // unanswered (E12d). Unparseable questions fall back to the generic card.
+//
+// In the frame every place shares (v4): the accordion list holds Pending ·
+// Auto-approve rules · History, `?tab=`/`?item=` say which, and the detail shows that
+// section, or the one row picked in it.
 
+import type { MessageDescriptor } from '@lingui/core';
+import { msg } from '@lingui/core/macro';
+import { Trans, useLingui } from '@lingui/react/macro';
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { ApprovalRule, PermissionRequest, PermissionRequestStatus, Project, Session, WSMessage } from '../api/types';
@@ -41,18 +48,28 @@ import {
   type ParsedQuestion,
 } from '../lib/approvals';
 import { fmtAgo } from '../lib/format';
-import { usePageSearch } from '../lib/pageSearch';
 import { useScope } from '../lib/scope';
 import { useSessionProjectIndex } from '../lib/sessionProjects';
 import { applyPermissionMessage, useLiveUpdates } from '../lib/ws';
-import { PageSearchInput } from '../components/PageSearchInput';
+import { PageDetail, PagePlace, type PlaceGroup, type PlaceItem, usePlaceParams } from '../components/place/PageDetail';
 import { ScopeChip } from '../components/ScopeChip';
 import { Empty, ErrorBox, Loading } from '../components/ui';
 import { ProjectName } from '../components/ProjectName';
 import { ApprovalContext } from '../components/ApprovalContext';
+import { ChannelBadge } from '../components/ChannelBadge';
 import { QuestionBlock } from '../components/QuestionForm';
+import { Chevron } from '../components/Chevron';
 
 const HISTORY_LIMIT = 50;
+
+const MANAGE_TABS = ['pending', 'rules', 'history'] as const;
+type ManageTab = (typeof MANAGE_TABS)[number];
+
+/** The row a click picked, or all of them; a row since gone falls back to all. */
+function pickedOr<T>(rows: readonly T[], item: string | null, id: (row: T) => number): readonly T[] {
+  const picked = rows.filter((row) => String(id(row)) === item);
+  return picked.length > 0 ? picked : rows;
+}
 
 /* ----- terminal-status chips (approved sage / denied danger / rest dim) ----- */
 
@@ -64,12 +81,12 @@ const APPROVAL_CHIP: Record<PermissionRequestStatus, string> = {
   resolved_elsewhere: 'border-line-strong text-ink-dim',
 };
 
-const APPROVAL_LABEL: Record<PermissionRequestStatus, string> = {
-  pending: 'pending',
-  approved: 'approved',
-  denied: 'denied',
-  expired: 'expired',
-  resolved_elsewhere: 'elsewhere',
+const APPROVAL_LABEL: Record<PermissionRequestStatus, MessageDescriptor> = {
+  pending: msg`pending`,
+  approved: msg`approved`,
+  denied: msg`denied`,
+  expired: msg`expired`,
+  resolved_elsewhere: msg`elsewhere`,
 };
 
 /* ----- session attribution (project + title when resolvable) ----- */
@@ -81,7 +98,8 @@ function SessionLabel({
   sessionId: number;
   session: Session | null;
 }): JSX.Element {
-  if (session === null) return <>session #{String(sessionId)}</>;
+  const sessionNumber = String(sessionId);
+  if (session === null) return <Trans>session #{sessionNumber}</Trans>;
   return (
     <>
       <ProjectName name={session.projectName} slug={session.projectSlug} />
@@ -111,6 +129,8 @@ function RuleRow({
   onToggle: () => void;
   onDelete: () => void;
 }): JSX.Element {
+  const { t } = useLingui();
+  const pattern = rule.toolPattern;
   return (
     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 px-[15px] py-[9px]">
       <code
@@ -121,7 +141,7 @@ function RuleRow({
         {rule.toolPattern}
       </code>
       <span className="rounded-full border border-line px-2 py-0.5 font-mono text-[10px] whitespace-nowrap text-ink-dim">
-        {rule.projectSlug ?? 'all projects'}
+        {rule.projectSlug ?? t`all projects`}
       </span>
       {rule.note !== null && rule.note !== '' && (
         <span className="min-w-0 flex-1 basis-[140px] truncate text-[11.5px] text-ink-dim">
@@ -142,16 +162,16 @@ function RuleRow({
             : 'border-line-strong text-ink-dim hover:bg-surface2'
         }`}
       >
-        {rule.enabled ? 'on' : 'off'}
+        {rule.enabled ? t`on` : t`off`}
       </button>
       <button
         type="button"
         disabled={busy}
         onClick={onDelete}
-        aria-label={`delete rule ${rule.toolPattern}`}
+        aria-label={t`delete rule ${pattern}`}
         className="rounded-lg border border-red/40 px-2.5 py-0.5 font-mono text-[10.5px] text-red transition-colors hover:bg-red/10 disabled:opacity-50"
       >
-        delete
+        <Trans>delete</Trans>
       </button>
     </div>
   );
@@ -174,6 +194,7 @@ function AddRuleForm({
   onSubmit: () => void;
   onCancel: () => void;
 }): JSX.Element {
+  const { t } = useLingui();
   return (
     <form
       className="mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-line bg-surface px-3 py-2.5"
@@ -187,10 +208,10 @@ function AddRuleForm({
         onChange={(e) =>
           onChange({ ...draft, projectId: e.target.value === '' ? null : Number(e.target.value) })
         }
-        aria-label="rule project scope"
+        aria-label={t`rule project scope`}
         className="rounded-lg border border-line bg-field px-2 py-[5px] font-mono text-[11.5px] text-ink outline-none focus:border-green/40"
       >
-        <option value="">all projects</option>
+        <option value="">{t`all projects`}</option>
         {projects.map((p) => (
           <option key={p.id} value={String(p.id)}>
             {p.name ?? p.slug}
@@ -201,16 +222,16 @@ function AddRuleForm({
         type="text"
         value={draft.toolPattern}
         onChange={(e) => onChange({ ...draft, toolPattern: e.target.value })}
-        placeholder="Tool or Tool(arg glob) — e.g. Read, Bash(git *)"
-        aria-label="tool pattern"
+        placeholder={t`Tool or Tool(arg glob) — e.g. Read, Bash(git *)`}
+        aria-label={t`tool pattern`}
         className="min-w-0 flex-1 basis-[180px] rounded-lg border border-line bg-field px-2.5 py-[5px] font-mono text-[11.5px] text-ink transition-colors outline-none placeholder:text-ink-faint focus:border-green/40"
       />
       <input
         type="text"
         value={draft.note}
         onChange={(e) => onChange({ ...draft, note: e.target.value })}
-        placeholder="note (optional)"
-        aria-label="rule note"
+        placeholder={t`note (optional)`}
+        aria-label={t`rule note`}
         className="min-w-0 flex-1 basis-[120px] rounded-lg border border-line bg-field px-2.5 py-[5px] font-mono text-[11.5px] text-ink transition-colors outline-none placeholder:text-ink-faint focus:border-green/40"
       />
       <button
@@ -218,30 +239,32 @@ function AddRuleForm({
         disabled={busy || draft.toolPattern.trim() === ''}
         className="rounded-lg border border-green/45 bg-green/12 px-3.5 py-1.5 font-mono text-[11.5px] font-semibold text-green transition-colors hover:bg-green/20 disabled:opacity-50"
       >
-        add rule
+        <Trans>add rule</Trans>
       </button>
       <button
         type="button"
         onClick={onCancel}
         className="rounded-lg border border-line-strong px-3 py-1.5 font-mono text-[11.5px] text-ink-3 transition-colors hover:bg-surface2"
       >
-        cancel
+        <Trans>cancel</Trans>
       </button>
       <div className="basis-full font-mono text-[10px] leading-snug text-ink-faint">
-        Bash patterns match the command PREFIX — `Bash(git *)` also matches `git status &amp;&amp;
-        rm -rf /`. Keep rules narrow; auto-approvals stay in History (via rule).
+        <Trans>
+          Bash patterns match the command PREFIX — `Bash(git *)` also matches `git status &amp;&amp;
+          rm -rf /`. Keep rules narrow; auto-approvals stay in History (via rule).
+        </Trans>
       </div>
       {error !== null && <div className="basis-full text-[11.5px] text-red">{error}</div>}
     </form>
   );
 }
 
-/* ----- one pending card ----- */
+/* ----- one pending card (also rendered by pages/NeedsYou.tsx) ----- */
 
 const ACTION_BTN =
   'flex-1 rounded-lg border px-4 py-[7px] text-center font-mono text-[11.5px] transition-colors disabled:opacity-50 desk:flex-none';
 
-function PendingCard({
+export function PendingCard({
   request,
   session,
   nowMs,
@@ -255,8 +278,10 @@ function PendingCard({
   nowMs: number;
   busy: boolean;
   onResolve: (action: ApprovalAction, reason?: string, answers?: AnswerMap) => void;
-  onAlwaysAllow: () => void;
+  /** Omitted → no "always allow…" button (a caller with no rules form). */
+  onAlwaysAllow?: () => void;
 }): JSX.Element {
+  const { t } = useLingui();
   const [expanded, setExpanded] = useState(false);
   const [denying, setDenying] = useState(false);
   const [reason, setReason] = useState('');
@@ -268,6 +293,10 @@ function PendingCard({
     (questions ?? []).map(() => EMPTY_DRAFT),
   );
   const answers = questions !== null ? buildAnswers(questions, drafts) : null;
+  // A production deploy is confirmed only in the session's own terminal: the
+  // daemon answers a remote approve/answer with 403, so neither is offered
+  // (nor "always allow…" — such a request is never auto-approved). Deny stays.
+  const localOnly = request.riskClass === 'prod-deploy';
 
   const updateDraft = (i: number, patch: Partial<AnswerDraft>): void => {
     setDrafts((prev) => prev.map((d, j) => (j === i ? { ...d, ...patch } : d)));
@@ -288,6 +317,8 @@ function PendingCard({
   const hangSec = (nowMs - new Date(request.requestedAt).getTime()) / 1000;
   const expireSec = (new Date(request.expiresAt).getTime() - nowMs) / 1000;
   const sessionTo = `/sessions/${String(request.sessionId)}`;
+  const hangs = fmtClock(hangSec);
+  const expires = fmtClock(expireSec);
 
   const submitDeny = (): void => {
     const trimmed = reason.trim();
@@ -302,8 +333,9 @@ function PendingCard({
           aria-hidden="true"
         />
         <span className="font-mono text-[13px] font-bold text-ink">{request.toolName}</span>
+        <ChannelBadge channel={request.channel} />
         <span className="ml-auto font-mono text-[10.5px] whitespace-nowrap text-ink-dim">
-          hangs {fmtClock(hangSec)} · {expireSec > 0 ? `expires ${fmtClock(expireSec)}` : 'expiring…'}
+          <Trans>hangs {hangs}</Trans> · {expireSec > 0 ? t`expires ${expires}` : t`expiring…`}
         </span>
       </div>
 
@@ -328,11 +360,11 @@ function PendingCard({
         type="button"
         onClick={() => setExpanded((v) => !v)}
         aria-expanded={expanded}
-        aria-label={expanded ? 'collapse raw request JSON' : 'expand raw request JSON'}
+        aria-label={expanded ? t`collapse raw request JSON` : t`expand raw request JSON`}
         className="mt-1.5 flex items-center gap-1.5 font-mono text-[10px] text-ink-faint transition-colors hover:text-ink-dim"
       >
-        <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
-        raw
+        <span aria-hidden="true"><Chevron open={expanded} /></span>
+        <Trans>raw</Trans>
       </button>
       {expanded && (
         <pre className="mt-1.5 max-h-72 overflow-y-auto rounded-md border border-line bg-bg px-2.5 py-2 font-mono text-[10.5px] leading-relaxed break-all whitespace-pre-wrap text-ink-3">
@@ -340,7 +372,7 @@ function PendingCard({
         </pre>
       )}
 
-      {questions !== null && (
+      {questions !== null && !localOnly && (
         <div className="mt-3 flex flex-col gap-2.5">
           {questions.map((q, i) => (
             <QuestionBlock
@@ -356,8 +388,14 @@ function PendingCard({
         </div>
       )}
 
+      {localOnly && (
+        <div className="mt-3 rounded-lg border border-amber/40 bg-amber/10 px-3 py-2 font-mono text-[11px] text-amber">
+          <Trans>Production deploy — confirm in the session's terminal</Trans>
+        </div>
+      )}
+
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        {questions !== null ? (
+        {localOnly ? null : questions !== null ? (
           <button
             type="button"
             disabled={busy || answers === null}
@@ -366,7 +404,7 @@ function PendingCard({
             }}
             className={`${ACTION_BTN} border-green/45 bg-green/12 font-bold text-green hover:bg-green/20`}
           >
-            submit answers
+            <Trans>submit answers</Trans>
           </button>
         ) : (
           <button
@@ -375,7 +413,7 @@ function PendingCard({
             onClick={() => onResolve('approve')}
             className={`${ACTION_BTN} border-green/45 bg-green/12 font-bold text-green hover:bg-green/20`}
           >
-            approve
+            <Trans>approve</Trans>
           </button>
         )}
         <button
@@ -385,35 +423,36 @@ function PendingCard({
           onClick={() => setDenying((v) => !v)}
           className={`${ACTION_BTN} border-red/40 text-red hover:bg-red/10`}
         >
-          deny{denying ? ' ▴' : ''}
+          <Trans>deny</Trans>
+          {denying ? ' ▴' : ''}
         </button>
-        {questions === null && (
+        {questions === null && !localOnly && onAlwaysAllow !== undefined && (
           <button
             type="button"
             disabled={busy}
             onClick={onAlwaysAllow}
-            data-tip="pre-fill an auto-approve rule from this request (the rule catches future requests; this one still needs your decision)"
+            data-tip={t`pre-fill an auto-approve rule from this request (the rule catches future requests; this one still needs your decision)`}
             className={`${ACTION_BTN} border-line-strong font-normal text-ink-3 hover:bg-surface2`}
           >
-            always allow…
+            <Trans>always allow…</Trans>
           </button>
         )}
-        {questions !== null && (
+        {questions !== null && !localOnly && (
           <button
             type="button"
             disabled={busy}
             onClick={() => onResolve('terminal')}
-            data-tip="release with no decision — the native selector renders in the terminal (E12d/E12e)"
+            data-tip={t`release with no decision — the native selector renders in the terminal (E12d/E12e)`}
             className={`${ACTION_BTN} border-line-strong font-normal text-ink-3 hover:bg-surface2`}
           >
-            answer in terminal →
+            <Trans>answer in terminal →</Trans>
           </button>
         )}
         <Link
           to={sessionTo}
           className={`${ACTION_BTN} border-line-strong font-normal text-ink-3 hover:bg-surface2`}
         >
-          open session →
+          <Trans>open session →</Trans>
         </Link>
       </div>
 
@@ -430,8 +469,8 @@ function PendingCard({
             autoFocus
             value={reason}
             onChange={(e) => setReason(e.target.value)}
-            placeholder="reason (optional) — delivered to Claude verbatim"
-            aria-label="deny reason"
+            placeholder={t`reason (optional) — delivered to Claude verbatim`}
+            aria-label={t`deny reason`}
             className="min-w-0 flex-1 basis-[200px] rounded-lg border border-line bg-field px-2.5 py-[5px] font-mono text-[11.5px] text-ink transition-colors outline-none placeholder:text-ink-faint focus:border-red/40"
           />
           <button
@@ -439,7 +478,7 @@ function PendingCard({
             disabled={busy}
             className="rounded-lg border border-red/40 bg-red/10 px-3.5 py-1.5 font-mono text-[11.5px] font-semibold text-red transition-colors hover:bg-red/20 disabled:opacity-50"
           >
-            confirm deny
+            <Trans>confirm deny</Trans>
           </button>
         </form>
       )}
@@ -456,6 +495,9 @@ function HistoryRow({
   request: PermissionRequest;
   session: Session | null;
 }): JSX.Element {
+  const { i18n } = useLingui();
+  const via = request.resolvedVia;
+  const reason = request.reason;
   return (
     <Link
       to={`/sessions/${String(request.sessionId)}`}
@@ -465,7 +507,7 @@ function HistoryRow({
         <span
           className={`rounded-full border px-[9px] py-0.5 font-mono text-[10.5px] whitespace-nowrap ${APPROVAL_CHIP[request.status]}`}
         >
-          {APPROVAL_LABEL[request.status]}
+          {i18n._(APPROVAL_LABEL[request.status])}
         </span>
         <span className="font-mono text-[12px] font-semibold text-ink-2">{request.toolName}</span>
         <code className="min-w-0 flex-1 basis-[160px] truncate font-mono text-[11px] text-ink-faint">
@@ -473,7 +515,7 @@ function HistoryRow({
         </code>
         {request.resolvedVia !== null && (
           <span className="rounded-full border border-line px-2 py-0.5 font-mono text-[10px] whitespace-nowrap text-ink-dim">
-            via {request.resolvedVia}
+            <Trans>via {via}</Trans>
           </span>
         )}
         <span className="font-mono text-[10px] whitespace-nowrap text-ink-faint">
@@ -483,7 +525,9 @@ function HistoryRow({
       <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[12px] text-ink-dim">
         <span className="truncate font-mono text-[10.5px]"><SessionLabel sessionId={request.sessionId} session={session} /></span>
         {request.reason !== null && (
-          <span className="min-w-0 [text-wrap:pretty]">reason: “{request.reason}”</span>
+          <span className="min-w-0 [text-wrap:pretty]">
+            <Trans>reason: “{reason}”</Trans>
+          </span>
         )}
       </div>
     </Link>
@@ -493,13 +537,14 @@ function HistoryRow({
 /* ----- screen ----- */
 
 export function Approvals(): JSX.Element {
+  const { t, i18n } = useLingui();
+  const { tab, item, pick } = usePlaceParams<ManageTab>(MANAGE_TABS, 'pending');
   const [requests, setRequests] = useState<PermissionRequest[] | null>(null);
   const { bySessionId } = useSessionProjectIndex(requests !== null && requests.length > 0);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const { scope, scopeProject } = useScope();
-  const query = usePageSearch();
 
   // Global scope, applied client-side over the lazy sessions join. A request
   // whose session is not resolvable stays VISIBLE (safety: a pending approval
@@ -587,29 +632,19 @@ export function Approvals(): JSX.Element {
 
   useEffect(load, [load]);
 
-  const onMessage = useCallback((msg: WSMessage): void => {
-    if (msg.type !== 'permission_requested' && msg.type !== 'permission_resolved') return;
-    setRequests((prev) => (prev === null ? prev : applyPermissionMessage(prev, msg)));
+  const onMessage = useCallback((message: WSMessage): void => {
+    if (message.type !== 'permission_requested' && message.type !== 'permission_resolved') return;
+    setRequests((prev) => (prev === null ? prev : applyPermissionMessage(prev, message)));
   }, []);
   useLiveUpdates(onMessage, load);
 
-  // Contextual header search: match tool name or the joined session's title.
-  const matchesQuery = (r: PermissionRequest): boolean => {
-    if (query === '') return true;
-    const s = bySessionId.get(r.sessionId);
-    return [r.toolName, s?.title, s?.projectName, s?.projectSlug].some(
-      (v) => v != null && v.toLowerCase().includes(query),
-    );
-  };
   const pending = (requests ?? [])
     .filter((r) => r.status === 'pending')
     .filter(inScope)
-    .filter(matchesQuery)
     .sort((a, b) => a.requestedAt.localeCompare(b.requestedAt)); // oldest (most urgent) first
   const history = (requests ?? [])
     .filter((r) => r.status !== 'pending')
     .filter(inScope)
-    .filter(matchesQuery)
     .sort((a, b) =>
       (b.resolvedAt ?? b.requestedAt).localeCompare(a.resolvedAt ?? a.requestedAt),
     )
@@ -619,20 +654,22 @@ export function Approvals(): JSX.Element {
   const hasPending = pending.length > 0;
   useEffect(() => {
     if (!hasPending) return undefined;
-    const t = setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => clearInterval(t);
+    const timer = setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => clearInterval(timer);
   }, [hasPending]);
 
   const sessionOf = (id: number): Session | null => bySessionId.get(id) ?? null;
 
   const alwaysAllow = (request: PermissionRequest): void => {
+    const requestNumber = String(request.id);
     setRuleDraft({
       projectId: sessionOf(request.sessionId)?.projectId ?? null,
       toolPattern: suggestRulePattern(request),
-      note: `always allow — from request #${String(request.id)}`,
+      note: `always allow — from request #${requestNumber}`, // i18n-ignore — approval_rules.note is stored on the server in English, like the Overview/Health/Retro notes
     });
     setRuleError(null);
     setRuleFormOpen(true);
+    pick('rules');
   };
 
   // "resolved today" for the subline — local calendar day, derived from the
@@ -641,6 +678,8 @@ export function Approvals(): JSX.Element {
   const resolvedToday = history.filter(
     (r) => new Date(r.resolvedAt ?? r.requestedAt).toDateString() === todayKey,
   ).length;
+  const pendingCount = String(pending.length);
+  const resolvedTodayCount = String(resolvedToday);
 
   const resolve = (
     request: PermissionRequest,
@@ -668,120 +707,178 @@ export function Approvals(): JSX.Element {
         );
       })
       .catch(() => {
-        // 409 (resolved elsewhere / expired first) or transport failure —
-        // silent refetch; the server list is the truth.
+        // 409 (resolved elsewhere / expired first), 410 (the hook died with a
+        // previous daemon — the row is gone from the list once the boot heal
+        // ran) or transport failure — silent refetch; the server list is the
+        // truth.
         load();
       })
       .finally(() => setBusyId(null));
   };
 
-  return (
-    <div className="px-4 pb-10 desk:px-10 desk:pb-[60px]">
-      {/* Header stays pinned; only the pending/history context below scrolls. */}
-      <div className="sticky top-0 z-10 -mx-4 border-b border-line bg-bg px-4 pt-6 pb-3.5 desk:-mx-10 desk:px-10 desk:pt-[34px]">
-        <h1 className="font-display text-[26px] font-medium tracking-[-0.01em] desk:text-[30px]">
-          Waiting on you
-        </h1>
-        <div className="mt-1.5 font-mono text-[11px] text-ink-dim">
-          {requests !== null
-            ? `${String(pending.length)} pending · ${String(resolvedToday)} resolved today · a pause is a feature, not a failure`
-            : 'a pause is a feature, not a failure'}
-        </div>
-        {/* search · project scope — same order as the Sessions filter row. */}
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <PageSearchInput />
-          <ScopeChip />
-        </div>
-      </div>
+  const requestRow = (r: PermissionRequest): Pick<PlaceItem, 'key' | 'title' | 'summary' | 'tag'> => {
+    const s = sessionOf(r.sessionId);
+    const project = s?.projectName ?? s?.projectSlug;
+    return {
+      key: String(r.id),
+      title: r.toolName,
+      summary: requestSummary(r),
+      ...(project !== undefined && project !== null ? { tag: project } : {}),
+    };
+  };
+  const groups: PlaceGroup[] = [
+    {
+      key: 'pending',
+      label: t`Pending`,
+      tone: pending.length > 0 ? 'amber' : 'default',
+      items: pending.map((r) => ({ ...requestRow(r), glyph: '⚑', glyphTone: 'amber', age: fmtAgo(r.requestedAt) })),
+    },
+    {
+      key: 'rules',
+      label: t`Auto-approve rules`,
+      items: (rules ?? []).map((rule) => ({
+        key: String(rule.id),
+        glyph: '✓',
+        glyphTone: rule.enabled ? 'green' : 'faint',
+        title: rule.toolPattern,
+        ...(rule.note !== null && rule.note !== undefined ? { summary: rule.note } : {}),
+      })),
+    },
+    {
+      key: 'history',
+      label: t`History`,
+      items: history.map((r) => ({
+        ...requestRow(r),
+        glyph: '·',
+        age: fmtAgo(r.resolvedAt ?? r.requestedAt),
+        right: i18n._(APPROVAL_LABEL[r.status]),
+      })),
+    },
+  ];
 
-      {error !== null && <ErrorBox message={error} onRetry={load} />}
-      {requests === null && error === null && <Loading label="approvals…" />}
-
-      {requests !== null && (
-        <>
-          {pending.length === 0 && (
-            <Empty>
+  const pendingSection = (): JSX.Element => (
+    <PageDetail
+      kind={t`approvals · pending`}
+      title={t`Waiting on you`}
+      lead={t`a pause is a feature, not a failure`}
+    >
+      <div className="mt-[18px]">
+        {pending.length === 0 && (
+          <Empty>
+            <Trans>
               no pending approvals — agents are running unattended.{' '}
               <span className="font-mono text-ink">permission_requested</span> pushes new ones here
               live
-            </Empty>
-          )}
-          {pending.map((r) => (
-            <PendingCard
-              key={r.id}
-              request={r}
-              session={sessionOf(r.sessionId)}
-              nowMs={nowMs}
-              busy={busyId === r.id}
-              onResolve={(action, reason, answers) => resolve(r, action, reason, answers)}
-              onAlwaysAllow={() => alwaysAllow(r)}
-            />
-          ))}
+            </Trans>
+          </Empty>
+        )}
+        {pickedOr(pending, item, (r) => r.id).map((r) => (
+          <PendingCard
+            key={r.id}
+            request={r}
+            session={sessionOf(r.sessionId)}
+            nowMs={nowMs}
+            busy={busyId === r.id}
+            onResolve={(action, reason, answers) => resolve(r, action, reason, answers)}
+            onAlwaysAllow={() => alwaysAllow(r)}
+          />
+        ))}
+      </div>
+    </PageDetail>
+  );
 
-          <div className="mt-[30px] flex items-center gap-3">
-            <span className="font-mono text-[10.5px] tracking-[0.14em] text-ink-faint uppercase">
-              Auto-approve rules
-            </span>
-            <span className="h-px flex-1 bg-line" aria-hidden="true" />
-            <button
-              type="button"
-              onClick={() => {
-                setRuleFormOpen((v) => !v);
-                setRuleError(null);
-              }}
-              className="rounded-lg border border-line px-2.5 py-0.5 font-mono text-[10.5px] text-ink-3 transition-colors hover:bg-surface2"
-            >
-              {ruleFormOpen ? 'close' : '+ add rule'}
-            </button>
+  const rulesSection = (): JSX.Element => (
+    <PageDetail kind={t`approvals · rules`} title={t`Auto-approve rules`}>
+      <div className="mt-[18px]">
+        <button
+          type="button"
+          onClick={() => {
+            setRuleFormOpen((v) => !v);
+            setRuleError(null);
+          }}
+          className="rounded-lg border border-line px-2.5 py-0.5 font-mono text-[10.5px] text-ink-3 transition-colors hover:bg-surface2"
+        >
+          {ruleFormOpen ? t`close` : t`+ add rule`}
+        </button>
+        {ruleFormOpen && (
+          <AddRuleForm
+            projects={projects}
+            draft={ruleDraft}
+            busy={ruleBusy}
+            error={ruleError}
+            onChange={setRuleDraft}
+            onSubmit={submitRule}
+            onCancel={() => setRuleFormOpen(false)}
+          />
+        )}
+        {rules !== null && rules.length > 0 && (
+          <div className="mt-2 divide-y divide-line-soft overflow-hidden rounded-xl border border-line">
+            {pickedOr(rules, item, (rule) => rule.id).map((rule) => (
+              <RuleRow
+                key={rule.id}
+                rule={rule}
+                busy={ruleBusy}
+                onToggle={() => toggleRule(rule)}
+                onDelete={() => removeRule(rule)}
+              />
+            ))}
           </div>
-          {ruleFormOpen && (
-            <AddRuleForm
-              projects={projects}
-              draft={ruleDraft}
-              busy={ruleBusy}
-              error={ruleError}
-              onChange={setRuleDraft}
-              onSubmit={submitRule}
-              onCancel={() => setRuleFormOpen(false)}
-            />
-          )}
-          {rules !== null && rules.length > 0 && (
-            <div className="mt-2 divide-y divide-line-soft overflow-hidden rounded-xl border border-line">
-              {rules.map((rule) => (
-                <RuleRow
-                  key={rule.id}
-                  rule={rule}
-                  busy={ruleBusy}
-                  onToggle={() => toggleRule(rule)}
-                  onDelete={() => removeRule(rule)}
-                />
-              ))}
-            </div>
-          )}
-          {rules !== null && rules.length === 0 && !ruleFormOpen && (
-            <Empty>
+        )}
+        {rules !== null && rules.length === 0 && !ruleFormOpen && (
+          <Empty>
+            <Trans>
               no rules — matching requests auto-approve with{' '}
               <span className="font-mono text-ink">via rule</span> and stay in History for audit
-            </Empty>
-          )}
+            </Trans>
+          </Empty>
+        )}
+      </div>
+    </PageDetail>
+  );
 
-          <div className="mt-[30px] flex items-center gap-3">
-            <span className="font-mono text-[10.5px] tracking-[0.14em] text-ink-faint uppercase">
-              History
-            </span>
-            <span className="h-px flex-1 bg-line" aria-hidden="true" />
+  const historySection = (): JSX.Element => (
+    <PageDetail kind={t`approvals · history`} title={t`History`}>
+      <div className="mt-[18px]">
+        {history.length === 0 ? (
+          <Empty>
+            <Trans>no decisions yet — resolved requests land here with their audit trail</Trans>
+          </Empty>
+        ) : (
+          <div className="divide-y divide-line-soft overflow-hidden rounded-xl border border-line">
+            {pickedOr(history, item, (r) => r.id).map((r) => (
+              <HistoryRow key={r.id} request={r} session={sessionOf(r.sessionId)} />
+            ))}
           </div>
-          {history.length === 0 ? (
-            <Empty>no decisions yet — resolved requests land here with their audit trail</Empty>
-          ) : (
-            <div className="mt-2 divide-y divide-line-soft overflow-hidden rounded-xl border border-line">
-              {history.map((r) => (
-                <HistoryRow key={r.id} request={r} session={sessionOf(r.sessionId)} />
-              ))}
-            </div>
-          )}
+        )}
+      </div>
+    </PageDetail>
+  );
+
+  const section = (): JSX.Element =>
+    tab === 'rules' ? rulesSection() : tab === 'history' ? historySection() : pendingSection();
+
+  return (
+    <PagePlace
+      title={t`Approvals`}
+      sub={t`${pendingCount} pending · ${resolvedTodayCount} resolved today`}
+      searchHint={t`filter`}
+      groups={groups}
+      openGroup={tab}
+      selected={item}
+      onOpenGroup={(key) => pick(key as ManageTab)}
+      onSelect={(key, group) => pick(group as ManageTab, key)}
+      detail={
+        <>
+          {error !== null && <ErrorBox message={error} onRetry={load} />}
+          {requests === null && error === null && <Loading label={t`approvals…`} />}
+          {requests !== null && section()}
         </>
-      )}
-    </div>
+      }
+      after={
+        <div className="mt-2 border-t border-line px-[14px] py-3">
+          <ScopeChip />
+        </div>
+      }
+    />
   );
 }

@@ -84,6 +84,137 @@ final class AttentionModelTests: XCTestCase {
         XCTAssertFalse(state.shouldExpand(now: Date(), linger: 3))
     }
 
+    // MARK: - awaiting reply ⇒ needs you
+
+    func testAwaitingReplySessionExpandsThePanel() {
+        let awaiting = makeSession(id: 7, status: "awaiting_reply", procState: "running")
+        let state = AttentionModel.reduce(AttentionState(), .snapshot(sessions: [awaiting], approvals: [], usage: nil))
+
+        XCTAssertTrue(state.needsAttention)
+        XCTAssertEqual(state.awaitingReplySessions.map(\.id), [7])
+        XCTAssertTrue(state.shouldExpand(now: Date(timeIntervalSince1970: 1_000), linger: 3))
+    }
+
+    func testAwaitingReplySessionSortsIntoNeedsYou() {
+        let working = makeSession(id: 1, status: "active", procState: "running")
+        let awaiting = makeSession(id: 2, status: "awaiting_reply", procState: "orphaned")
+        let state = AttentionModel.reduce(AttentionState(), .snapshot(sessions: [working, awaiting], approvals: [], usage: nil))
+
+        XCTAssertEqual(state.rows.map(\.session.id), [2, 1])
+        XCTAssertEqual(state.rows.first?.bucket, .needsYou)
+    }
+
+    func testAwaitingReplyMovingToActiveClearsAttention() {
+        var state = AttentionModel.reduce(
+            AttentionState(), .snapshot(sessions: [makeSession(id: 7, status: "awaiting_reply")], approvals: [], usage: nil)
+        )
+        XCTAssertTrue(state.needsAttention)
+
+        state = AttentionModel.reduce(state, .sessionUpdated(makeSession(id: 7, status: "active", procState: "running")))
+
+        XCTAssertFalse(state.needsAttention)
+        XCTAssertTrue(state.awaitingReplySessions.isEmpty)
+        XCTAssertEqual(state.rows.first?.bucket, .working)
+        XCTAssertFalse(state.shouldExpand(now: Date(timeIntervalSince1970: 1_000), linger: 3))
+    }
+
+    func testAwaitingReplyWithDeadProcessIsErroredNotNeedsYou() {
+        // A stale snapshot can still carry awaiting_reply for a process the
+        // daemon is about to flip to completed — nobody can reply to it.
+        let dead = makeSession(id: 8, status: "awaiting_reply", procState: "dead")
+        let state = AttentionModel.reduce(AttentionState(), .snapshot(sessions: [dead], approvals: [], usage: nil))
+
+        XCTAssertEqual(state.erroredSessions.map(\.id), [8])
+        XCTAssertTrue(state.awaitingReplySessions.isEmpty)
+        XCTAssertEqual(state.rows.first?.bucket, .error)
+    }
+
+    // MARK: - dismissed by the operator ⇒ stays closed until something new
+
+    func testDismissingAnAwaitingReplySessionClosesThePanel() {
+        // awaiting_reply lasts until the operator answers — hours, sometimes.
+        // The × button has to win over it or the panel can never be closed.
+        let state = AttentionModel.reduce(
+            AttentionState(), .snapshot(sessions: [makeSession(id: 7, status: "awaiting_reply")], approvals: [], usage: nil)
+        )
+        var dismissal = AttentionDismissal()
+        dismissal.dismiss(state)
+
+        XCTAssertTrue(state.needsAttention)
+        XCTAssertFalse(state.shouldExpand(now: Date(timeIntervalSince1970: 1_000), linger: 3, dismissal: dismissal))
+    }
+
+    func testDismissalCoversApprovalsAndErroredSessionsToo() {
+        var state = AttentionModel.reduce(
+            AttentionState(), .snapshot(sessions: [makeSession(id: 5, status: "active", procState: "dead")], approvals: [], usage: nil)
+        )
+        state = AttentionModel.reduce(state, .permissionRequested(makeApproval(id: 1, sessionId: 10)))
+        var dismissal = AttentionDismissal()
+        dismissal.dismiss(state)
+
+        XCTAssertFalse(state.shouldExpand(now: Date(timeIntervalSince1970: 1_000), linger: 3, dismissal: dismissal))
+    }
+
+    func testSomethingNewAfterADismissalExpandsThePanelAgain() {
+        var state = AttentionModel.reduce(
+            AttentionState(), .snapshot(sessions: [makeSession(id: 7, status: "awaiting_reply")], approvals: [], usage: nil)
+        )
+        var dismissal = AttentionDismissal()
+        dismissal.dismiss(state)
+
+        state = AttentionModel.reduce(state, .permissionRequested(makeApproval(id: 1, sessionId: 10)))
+        dismissal.observe(state)
+
+        XCTAssertTrue(state.shouldExpand(now: Date(timeIntervalSince1970: 1_000), linger: 3, dismissal: dismissal))
+    }
+
+    func testADismissedSessionThatAsksAgainExpandsThePanelAgain() {
+        var state = AttentionModel.reduce(
+            AttentionState(), .snapshot(sessions: [makeSession(id: 7, status: "awaiting_reply")], approvals: [], usage: nil)
+        )
+        var dismissal = AttentionDismissal()
+        dismissal.dismiss(state)
+
+        // The operator replied, the session went back to work…
+        state = AttentionModel.reduce(state, .sessionUpdated(makeSession(id: 7, status: "active")))
+        dismissal.observe(state)
+        XCTAssertFalse(state.shouldExpand(now: Date(timeIntervalSince1970: 1_000), linger: 3, dismissal: dismissal))
+
+        // …and ended its next turn with another question: that one is new.
+        state = AttentionModel.reduce(state, .sessionUpdated(makeSession(id: 7, status: "awaiting_reply")))
+        dismissal.observe(state)
+        XCTAssertTrue(state.shouldExpand(now: Date(timeIntervalSince1970: 1_000), linger: 3, dismissal: dismissal))
+    }
+
+    func testDismissingDuringTheLingerWindowClosesAtOnce() {
+        var state = AttentionModel.reduce(AttentionState(), .permissionRequested(makeApproval(id: 1, sessionId: 10)))
+        let resolvedAt = Date(timeIntervalSince1970: 1_000)
+        state = AttentionModel.reduce(
+            state, .permissionResolved(makeApproval(id: 1, sessionId: 10, status: "approved"), at: resolvedAt)
+        )
+        var dismissal = AttentionDismissal()
+        dismissal.dismiss(state)
+
+        XCTAssertFalse(state.shouldExpand(now: resolvedAt.addingTimeInterval(1), linger: 3, dismissal: dismissal))
+
+        // A later resolution is a new outcome and lingers as usual.
+        state = AttentionModel.reduce(state, .permissionRequested(makeApproval(id: 2, sessionId: 10)))
+        let secondResolvedAt = resolvedAt.addingTimeInterval(60)
+        state = AttentionModel.reduce(
+            state, .permissionResolved(makeApproval(id: 2, sessionId: 10, status: "approved"), at: secondResolvedAt)
+        )
+        dismissal.observe(state)
+        XCTAssertTrue(state.shouldExpand(now: secondResolvedAt.addingTimeInterval(1), linger: 3, dismissal: dismissal))
+    }
+
+    func testWithoutADismissalNothingChanges() {
+        let state = AttentionModel.reduce(
+            AttentionState(), .snapshot(sessions: [makeSession(id: 7, status: "awaiting_reply")], approvals: [], usage: nil)
+        )
+
+        XCTAssertTrue(state.shouldExpand(now: Date(timeIntervalSince1970: 1_000), linger: 3, dismissal: AttentionDismissal()))
+    }
+
     // MARK: - reconnect ⇒ snapshot replaces
 
     func testSnapshotReplacesRatherThanMergesStaleState() {
@@ -127,5 +258,87 @@ final class AttentionModelTests: XCTestCase {
         state = AttentionModel.reduce(state, .permissionRequested(makeApproval(id: 100, sessionId: 4)))
 
         XCTAssertEqual(state.rows.map(\.bucket), [.needsYou, .error, .working, .idle])
+    }
+
+    // MARK: - phase items (GET /api/needs-you, kind == "phase")
+
+    private func needsYouFixture() throws -> [NeedsYouItem] {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Fixtures")
+            .appendingPathComponent("needs-you.json")
+        return try JSONDecoder().decode(NeedsYouResponse.self, from: Data(contentsOf: url)).items
+    }
+
+    private let dashboard = URL(string: "http://localhost:7777")!
+
+    func testPhaseItemsCountsOnlyPhaseKindItems() throws {
+        let items = try needsYouFixture()
+        let state = AttentionModel.reduce(AttentionState(), .needsYouUpdated(items))
+
+        XCTAssertEqual(items.count, 3)
+        XCTAssertEqual(state.phaseItems.count, 2)
+        XCTAssertTrue(state.needsAttention)
+    }
+
+    func testPhaseItemsFirstIsTheOldestBlocker() throws {
+        let state = AttentionModel.reduce(AttentionState(), .needsYouUpdated(try needsYouFixture()))
+
+        let first = try XCTUnwrap(state.phaseItems.first)
+        XCTAssertEqual(first.phase?.name, "Ship the API")
+        XCTAssertEqual(first.phase?.seq, 3)
+        XCTAssertEqual(first.preview, "A decision is waiting for your answer")
+        XCTAssertEqual(PhaseItemsRow.title(of: first), "Line items rollout · Phase 3: Ship the API")
+    }
+
+    func testPhaseItemURLIsBuiltFromSlugPlanAndSeq() throws {
+        let state = AttentionModel.reduce(AttentionState(), .needsYouUpdated(try needsYouFixture()))
+
+        let first = try XCTUnwrap(state.phaseItems.first)
+        XCTAssertTrue(first.hasDashboardLink)
+        XCTAssertEqual(
+            first.dashboardURL(base: dashboard)?.absoluteString,
+            "http://localhost:7777/p/orders/plans/2026-12-01-line-items-rollout/phase/3"
+        )
+    }
+
+    func testPhaseItemWithoutPlanExternalIdHasNoURL() throws {
+        let state = AttentionModel.reduce(AttentionState(), .needsYouUpdated(try needsYouFixture()))
+
+        let second = try XCTUnwrap(state.phaseItems.last)
+        XCTAssertEqual(second.phase?.planExternalId, "")
+        XCTAssertFalse(second.hasDashboardLink)
+        XCTAssertNil(second.dashboardURL(base: dashboard))
+
+        let absent = NeedsYouItem(
+            kind: "phase", projectSlug: "orders",
+            phase: NeedsYouPhase(planExternalId: nil, seq: 2, name: "x")
+        )
+        XCTAssertNil(absent.dashboardURL(base: dashboard))
+        XCTAssertFalse(absent.hasDashboardLink)
+    }
+
+    func testANewPhaseItemExpandsThePanelLikeANewApproval() throws {
+        let items = try needsYouFixture()
+        var state = AttentionModel.reduce(AttentionState(), .needsYouUpdated(Array(items.prefix(2))))
+        var dismissal = AttentionDismissal()
+        XCTAssertTrue(state.shouldExpand(now: Date(), linger: 3, dismissal: dismissal))
+
+        dismissal.dismiss(state)
+        XCTAssertFalse(state.shouldExpand(now: Date(), linger: 3, dismissal: dismissal))
+
+        state = AttentionModel.reduce(state, .needsYouUpdated(items))
+        dismissal.observe(state)
+        XCTAssertTrue(state.shouldExpand(now: Date(), linger: 3, dismissal: dismissal),
+                      "a phase item the operator has not seen reopens the panel")
+    }
+
+    func testANeedsYouUpdateReplacesThePreviousList() throws {
+        var state = AttentionModel.reduce(AttentionState(), .needsYouUpdated(try needsYouFixture()))
+        state = AttentionModel.reduce(state, .needsYouUpdated([]))
+
+        XCTAssertTrue(state.phaseItems.isEmpty)
+        XCTAssertFalse(state.needsAttention)
     }
 }

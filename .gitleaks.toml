@@ -21,6 +21,13 @@ regexes = [
 ]
 
 [[allowlists]]
+description = "RFC 6455's published sample WebSocket nonce (`the sample nonce`, base64). Sec-WebSocket-Key is a per-handshake random value, never a credential; live-daemon-hardening.sh (commit 01031e7d) sends this literal to exercise the proxy's upgrade fence. Scoped to this one literal so a real secret on the same line is still caught."
+regexTarget = "line"
+regexes = [
+  '''Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==''',
+]
+
+[[allowlists]]
 description = "planrev store tests — fixture doc filenames like `phase-3-api.md` inside a wantOrder slice trip generic-api-key (the literal `api` keyword next to a quoted string); nothing in this file is credential-shaped. Path-scoped so real secrets elsewhere are still caught."
 paths = [
   '''tools/swarmery/internal/planrev/store_test\.go''',
@@ -33,4 +40,33 @@ paths = [
   '''tools/swarmery/internal/usage/creds_test\.go''',
   '''tools/swarmery/internal/usage/testdata/credentials\.json''',
   '''tools/swarmery/internal/api/usage_test\.go''',
+]
+
+[[allowlists]]
+description = "repoprovider / phase-landing test fixtures — the VCS landing path stores and redacts gh/glab tokens, so its tests must carry `ghp_`/`glpat-`-shaped literals (e.g. `glpat-selfhostedselfhosted00`) to prove the credstore redactor scrubs them and that no token reaches a 422 body or a log line. Every value is a literal placeholder; the production redactor (credstore.go, api/redact.go) is what these tests pin. Scoped to *_test.go under repoprovider and the three api test files, so a real credential committed anywhere else is still caught."
+paths = [
+  '''tools/swarmery/internal/repoprovider/.*_test\.go''',
+  '''tools/swarmery/internal/api/phase_landing_test\.go''',
+  '''tools/swarmery/internal/api/vcs_test\.go''',
+  '''tools/swarmery/internal/api/tasks_review_test\.go''',
+]
+
+[[allowlists]]
+description = "guard-pack redaction test fixtures — the mod replaces secret-shaped values in tool results, so its test must carry `AKIA…`/`sk-ant-`-shaped literals (e.g. `AKIAABCDEFGHIJKLMNOP`) to prove each rule fires. Every value is a literal placeholder. Path-scoped to this one test file, so a real credential committed anywhere else is still caught."
+paths = [
+  '''plugins/guard-pack/hooks/redaction\.test\.ts''',
+]
+
+[[allowlists]]
+description = "RFC 6455's published sample WebSocket nonce as Go tests write it (`Header.Set(\"Sec-WebSocket-Key\", \"…\")` in api/term_test.go and api/exposed_session_code_test.go). Same literal as the entry above, which only matches the raw `Sec-WebSocket-Key: …` header form. A per-handshake random value, never a credential. Scoped to the one literal."
+regexTarget = "line"
+regexes = [
+  '''"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="''',
+]
+
+[[allowlists]]
+description = "The link-signing test vector key: the counting hex string 0123456789abcdef repeated four times (64 hex chars). Shared by the Go and Swift signers' tests (linksig/session_test.go, cmd/swarmery/open_cli_test.go, notch DaemonIdentityTests/LinkSignerTests) so both sides are pinned to the same HMAC vectors. It is a published constant in this repo, not a key any daemon uses. Scoped to that one literal, so a real key on another line is still caught."
+regexTarget = "line"
+regexes = [
+  '''"(0123456789abcdef){4}"''',
 ]

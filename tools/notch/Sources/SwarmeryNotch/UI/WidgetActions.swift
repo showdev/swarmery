@@ -18,6 +18,12 @@ public struct WidgetActions: Sendable {
     public let quit: @MainActor @Sendable () -> Void
     /// Usage panel: re-fetch `/api/usage` with the daemon cache bypassed.
     public let refreshUsage: @MainActor @Sendable () -> Void
+    /// The panel's × button: stop holding the panel open for what is asking
+    /// right now (see `AttentionDismissal`).
+    public let dismissAttention: @MainActor @Sendable () -> Void
+    /// The phase row: open the dashboard on that phase's page, where its one
+    /// action lives.
+    public let openPhase: @MainActor @Sendable (NeedsYouItem) -> Void
 
     public init(
         approve: @escaping @MainActor @Sendable (Int) -> Void,
@@ -26,8 +32,11 @@ public struct WidgetActions: Sendable {
         openDashboard: @escaping @MainActor @Sendable (Session) -> Void,
         stop: @escaping @MainActor @Sendable (Session) -> Void,
         quit: @escaping @MainActor @Sendable () -> Void,
-        refreshUsage: @escaping @MainActor @Sendable () -> Void = {}
+        refreshUsage: @escaping @MainActor @Sendable () -> Void = {},
+        dismissAttention: @escaping @MainActor @Sendable () -> Void = {},
+        openPhase: @escaping @MainActor @Sendable (NeedsYouItem) -> Void = { _ in }
     ) {
+        self.openPhase = openPhase
         self.approve = approve
         self.deny = deny
         self.focus = focus
@@ -35,5 +44,6 @@ public struct WidgetActions: Sendable {
         self.stop = stop
         self.quit = quit
         self.refreshUsage = refreshUsage
+        self.dismissAttention = dismissAttention
     }
 }
