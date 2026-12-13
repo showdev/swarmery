@@ -659,6 +659,21 @@ func (s *Service) runAndHandle(ctx context.Context, cancel context.CancelFunc, r
 // qualifier the contract adds is free-form to runcore.ClassifyEnd's matcher.
 const blockedSentinel = "PLAN BLOCKED at phase <n>"
 
+// planCounts is what the plan's phase docs say about their completion at one
+// instant: the summed wsingest.CriteriaCounts (Executable() is the total a plan
+// run is measured against — open [LAND] / [MANUAL] criteria are not its to
+// close) and the labels of the open criteria the controller can still close.
+type planCounts struct {
+	wsingest.CriteriaCounts
+	// Unticked is wsingest.UntickedExecutable over every doc: the [LAND] /
+	// [MANUAL] criteria are never in it, so a continuation never asks the
+	// controller to push a branch or look at production.
+	Unticked []string
+}
+
+// classOpen is how many open criteria carry a class marker.
+func (c planCounts) classOpen() int { return c.LandOpen + c.ManualOpen }
+
 // planCriteria aggregates the plan's acceptance criteria across every phase doc
 // AS THEY STAND ON DISK RIGHT NOW.
 //
@@ -672,7 +687,7 @@ const blockedSentinel = "PLAN BLOCKED at phase <n>"
 // Unticked labels are prefixed with their phase so the continuation message says
 // WHERE the work is — a bare criterion text is ambiguous across ten phase docs
 // that often word their gates identically ("typecheck passes").
-func planCriteria(phases []Phase) (done, total int, unticked []string, ok bool) {
+func planCriteria(phases []Phase) (c planCounts, ok bool) {
 	for _, p := range phases {
 		body, err := os.ReadFile(p.DocPath)
 		if err != nil {
@@ -680,13 +695,16 @@ func planCriteria(phases []Phase) (done, total int, unticked []string, ok bool) 
 			continue
 		}
 		ok = true
-		d, t := wsingest.CountCheckboxes(string(body))
-		done, total = done+d, total+t
-		for _, label := range wsingest.UntickedCheckboxes(string(body)) {
-			unticked = append(unticked, fmt.Sprintf("phase %d — %s", p.Seq, label))
+		cc := wsingest.CountCriteria(string(body))
+		c.Done += cc.Done
+		c.Total += cc.Total
+		c.LandOpen += cc.LandOpen
+		c.ManualOpen += cc.ManualOpen
+		for _, label := range wsingest.UntickedExecutable(string(body)) {
+			c.Unticked = append(c.Unticked, fmt.Sprintf("phase %d — %s", p.Seq, label))
 		}
 	}
-	return done, total, unticked, ok
+	return c, ok
 }
 
 // settle is the plan-run completion loop — phaserun.settle's twin, and
@@ -711,7 +729,7 @@ func (s *Service) settle(ctx context.Context, info planInfo, spec RunSpec, budge
 		stop := runcore.LastStopReason(s.DB, spec.SessionUUID)
 		refusalCat := runcore.RefusalCategory(s.DB, spec.SessionUUID)
 
-		done, total, unticked, ok := planCriteria(info.Phases)
+		c, ok := planCriteria(info.Phases)
 		if !ok {
 			if reason, blocked := runcore.BlockedOrRefused(text, stop, refusalCat); blocked {
 				s.event(info.TaskID, spec.SessionUUID, runcore.EventBlocked, 0, reason)
@@ -727,7 +745,16 @@ func (s *Service) settle(ctx context.Context, info planInfo, spec RunSpec, budge
 			return "partial", detail
 		}
 
-		end, reason := runcore.ClassifyRunEnd(text, stop, refusalCat, done, total)
+		// The class rule (settledOnExecutable) comes first: with every executable
+		// criterion ticked and only [LAND] / [MANUAL] open, a `PLAN BLOCKED … needs
+		// push` ending is the controller naming a step that is not its own, and the
+		// run is done. Otherwise the EFFECTIVE total decides, as in phaserun.
+		c, finished := s.settledOnExecutable(info.TaskID, spec.SessionUUID, info.Phases, c)
+		end, reason := runcore.EndDone, ""
+		if !finished {
+			end, reason = runcore.ClassifyRunEnd(text, stop, refusalCat, c.Done, c.Executable())
+		}
+		done, total, unticked := c.Done, c.Executable(), c.Unticked
 		d1.Observe(string(end), done)
 		switch end {
 		case runcore.EndBlocked:
@@ -740,6 +767,7 @@ func (s *Service) settle(ctx context.Context, info planInfo, spec RunSpec, budge
 			if attempt > 0 {
 				s.event(info.TaskID, spec.SessionUUID, runcore.EventDone, attempt, fmt.Sprintf("%d/%d criteria ticked after %d continuations", done, total, attempt))
 			}
+			s.awaitingOperator(info.TaskID, spec.SessionUUID, c)
 			return "done", ""
 		}
 

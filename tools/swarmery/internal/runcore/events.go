@@ -20,6 +20,10 @@ const (
 	// EventDone: every criterion is ticked. Recorded too, so a run's timeline
 	// reads end to end instead of starting only when something went sideways.
 	EventDone = "done"
+	// EventAwaitingOperator: the run settled `done` with `[LAND]` / `[MANUAL]`
+	// criteria still open — they are not the run's to close. detail carries the
+	// counts (`N [LAND], M [MANUAL] open`).
+	EventAwaitingOperator = "awaiting-operator"
 )
 
 // RecordRunEvent appends one decision of the completion loop to run_events.

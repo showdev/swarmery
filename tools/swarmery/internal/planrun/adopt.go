@@ -72,7 +72,7 @@ func (s *Service) settleAdopted(taskID int64, uuid string) (state, note string) 
 	if err != nil {
 		log.Printf("warning: planrun: adopted plan=%d phases unreadable at exit: %v", taskID, err)
 	}
-	done, total, _, ok := planCriteria(phases)
+	c, ok := planCriteria(phases)
 	if !ok {
 		if reason, blocked := runcore.BlockedOrRefused(text, stop, refusalCat); blocked {
 			s.event(taskID, uuid, runcore.EventBlocked, 0, reason)
@@ -84,15 +84,24 @@ func (s *Service) settleAdopted(taskID int64, uuid string) (state, note string) 
 		return "partial", note
 	}
 
-	switch end, reason := runcore.ClassifyRunEnd(text, stop, refusalCat, done, total); end {
+	// The class rule first, exactly as settle applies it (settledOnExecutable):
+	// an orphan that ticked every executable criterion and ended "PLAN BLOCKED …
+	// needs push" is done here too.
+	c, finished := s.settledOnExecutable(taskID, uuid, phases, c)
+	end, reason := runcore.EndDone, ""
+	if !finished {
+		end, reason = runcore.ClassifyRunEnd(text, stop, refusalCat, c.Done, c.Executable())
+	}
+	switch end {
 	case runcore.EndBlocked:
 		s.event(taskID, uuid, runcore.EventBlocked, 0, reason)
 		log.Printf("planrun: adopted plan=%d blocked: %s", taskID, reason)
 		return "blocked", reason
 	case runcore.EndDone:
+		s.awaitingOperator(taskID, uuid, c)
 		return "done", runcore.AdoptedExitNote
 	default:
-		note = fmt.Sprintf("%d of %d criteria ticked; %s", done, total, runcore.AdoptedNotContinuedNote)
+		note = fmt.Sprintf("%d of %d criteria ticked; %s", c.Done, c.Executable(), runcore.AdoptedNotContinuedNote)
 		s.event(taskID, uuid, runcore.EventPartial, 0, note)
 		log.Printf("planrun: adopted plan=%d partial: %s", taskID, note)
 		return "partial", note

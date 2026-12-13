@@ -158,6 +158,16 @@ Two things ship from this repository on separate clocks:
 
 ### Fixed
 
+- **Plan runs no longer end blocked over `[LAND]` / `[MANUAL]` criteria.** A
+  whole-plan run now counts only the criteria it can close, as a phase run
+  does. When every other criterion is ticked it settles `done`, even over a
+  `PLAN BLOCKED … needs push` ending, and records an `awaiting-operator` run
+  event with the open counts. A `kind: stop` block or a safeguard refusal still
+  settles `blocked`. Continuations list only the criteria the run can close.
+  An open, unmarked criterion worded as a landing step ("PR merged into main")
+  is marked `[LAND]` with an `(auto: land)` decision, as phase runs already do.
+  Both plan prompts now say these criteria are not the controller's.
+
 - **Stepping down from fable to opus is no longer blocked (core 3.14.1).**
   `lib/model-tier.sh` ranked fable and mythos level with opus and then compared
   generation numbers across families, so `claude-fable-5-1` → `claude-opus-5-5`

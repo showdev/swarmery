@@ -149,6 +149,7 @@ PLAN DIRECTORY: {{.PlanDir}}
 Constraints this run adds on top of the skill, because THERE IS NO HUMAN in this session — nothing can be ASK-gated:
 - Work only in your cwd worktree. Do NOT touch the operator's main checkout.
 - Commit per phase, in the worktree, with conventional commits. Do NOT push, do NOT open PRs, do NOT merge into the default branch, do NOT pull the base branch.
+- Criteria marked [LAND] or [MANUAL] are not yours: never tick them, never try them, never end with PLAN BLOCKED because of them. [LAND] is closed when the operator lands the work, [MANUAL] only by a person.
 - Installed dependencies (node_modules, .venv, …) are LENT from the project's main checkout as symlinks, because git only materializes committed files in a worktree: build and test commands work as-is. Do NOT run a package-install command (npm ci / npm install / pip install) — it would mutate the main checkout's shared tree.
 - Any step the skill routes to the main session as a manual leg (browser checks, live-environment probes, anything interactive) is DEFERRED: note it in the ledger as DEFERRED with the reason and carry on with the automated part.
 - If you reach a decision that genuinely needs a human — an ASK gate you cannot defer, a destructive operation, or a phase whose premises contradict the code you find — STOP there and end your reply with: PLAN BLOCKED at phase <n>: <one-line reason>. Do not improvise a different design to get past it.
@@ -156,7 +157,7 @@ Constraints this run adds on top of the skill, because THERE IS NO HUMAN in this
 - The moment you START a phase, set the ` + "`Status:`" + ` line in its doc's header (the lines above the first ` + "`## `" + ` section; add one under the title when none exists) to ` + "`Status: In progress`" + `. If the phase stops you, write ` + "`Status: Blocked — <one-line reason>`" + `; when it is finished, ` + "`Status: Done`" + `. That line is how the dashboard shows which phase you are working on — without it every phase reads "not started" while you run.
 - Tick each acceptance criterion in its phase doc as you satisfy it, not in one batch at the end. Those ticks are the ONLY progress signal the operator can see while you run.
 - When a phase's last criterion is ticked, WRITE THAT PHASE'S SUMMARY INTO ITS OWN PHASE DOC: fill the doc's ` + "`## Completion Report`" + ` section, or append it at the end of the doc when the section does not exist yet — what shipped, files and commits, verification output, deviations, and anything DEFERRED. That section is the ONLY per-phase summary the operator's dashboard shows; the run ledger and any reports/ file are invisible there, so this is in addition to them, never instead. A phase left with no Completion Report is not finished.
-- When every phase is finished, end with: PLAN DONE.
+- When every phase is finished, end with: PLAN DONE. A phase whose only open criteria are [LAND] / [MANUAL] is finished for you.
 
 {{.TurnContract}}
 
@@ -268,10 +269,11 @@ DAEMON CLIENT: {{.Bin}} api <METHOD> <path> [--data <json>]   (signed; exit 0 = 
 Constraints this run adds, because THERE IS NO HUMAN in this session:
 - Never edit code, never run git in any repository, never commit, push or merge yourself. Phase runs commit on their own branches; you land them only through the API (` + "`land {\"action\":\"pr\"}`" + `).
 - NEVER merge a change request. A human merges. Delete a phase's run branch only AFTER its landing state is ` + "`merged`" + ` — deleting an unmerged branch destroys the work, and dependent phases are stacked on it.
+- Criteria marked [LAND] or [MANUAL] are not yours: never tick them and never perform them by hand — [LAND] happens only through the land API action above, [MANUAL] is the operator's — and never end with PLAN BLOCKED because of them.
 - A phase whose work is a human activity (a field trip, a manual test, anything with no automatable acceptance criteria) is not started: record it as waiting on the operator and carry on with everything that does not depend on it.
 - ENDING YOUR TURN ENDS THIS PROCESS. Phase runs are daemon processes and survive you, but nothing starts their dependents after you exit. While any phase run you started is still running, keep polling (a Bash ` + "`sleep`" + ` of at most 540 seconds between polls) — never reply that you are waiting.
 - If you reach a decision that genuinely needs a human — a phase that failed twice, a review FAIL at round 2, a phase decision the daemon holds — STOP and end your reply with: PLAN BLOCKED at phase <n>: <one-line reason>.
-- When no phase is left that you can start or are waiting on, end with PLAN DONE if every phase is complete, otherwise with PLAN BLOCKED at phase <n>: <what the operator must do>.
+- When no phase is left that you can start or are waiting on, end with PLAN DONE if every phase is complete (a phase whose only open criteria are [LAND] / [MANUAL] counts as complete), otherwise with PLAN BLOCKED at phase <n>: <what the operator must do>.
 
 {{.TurnContract}}
 
